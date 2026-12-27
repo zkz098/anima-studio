@@ -164,6 +164,92 @@ mod cuda_impl {
             k: i32,
             stream: *mut c_void,
         ) -> i32;
+
+        fn anima_fused_rmsnorm_rope_3d_bshd_bf16(
+            x: *const c_void,
+            w: *const c_void,
+            cos_ptr: *const c_void,
+            sin_ptr: *const c_void,
+            out: *mut c_void,
+            b: i32,
+            s: i32,
+            h: i32,
+            d: i32,
+            x_row_stride: i32,
+            x_col_offset: i32,
+            eps: f32,
+            stream: *mut c_void,
+        ) -> i32;
+
+        fn anima_gelu_nvfp4_linear_bf16(
+            x_bf16: *const c_void,
+            w_fp4: *const c_void,
+            w_scale_blocked: *const c_void,
+            w_scale_2: f32,
+            y_bf16: *mut c_void,
+            m: i32,
+            n: i32,
+            k: i32,
+            stream: *mut c_void,
+        ) -> i32;
+
+        fn anima_adaln_nvfp4_linear_bf16(
+            x: *const c_void,
+            scale: *const c_void,
+            shift: *const c_void,
+            w_fp4: *const c_void,
+            w_scale_blocked: *const c_void,
+            w_scale_2: f32,
+            y_bf16: *mut c_void,
+            g: i32,
+            s: i32,
+            n: i32,
+            k: i32,
+            eps: f32,
+            stream: *mut c_void,
+        ) -> i32;
+
+        fn anima_adaln_nvfp4_qkv_bf16(
+            x: *const c_void,
+            scale: *const c_void,
+            shift: *const c_void,
+            wq: *const c_void,
+            wqs: *const c_void,
+            s2q: f32,
+            wk: *const c_void,
+            wks: *const c_void,
+            s2k: f32,
+            wv: *const c_void,
+            wvs: *const c_void,
+            s2v: f32,
+            out_q: *mut c_void,
+            out_k: *mut c_void,
+            out_v: *mut c_void,
+            g: i32,
+            s: i32,
+            n: i32,
+            k: i32,
+            eps: f32,
+            stream: *mut c_void,
+        ) -> i32;
+
+        fn anima_sage2pp_bshd_bf16(
+            q: *const c_void,
+            k: *const c_void,
+            v: *const c_void,
+            out: *mut c_void,
+            b: i32,
+            sq: i32,
+            sk: i32,
+            h: i32,
+            h_k: i32,
+            d: i32,
+            v_row_stride: i32,
+            v_col_offset: i32,
+            sm_scale: f32,
+            is_causal: i32,
+            stream: *mut c_void,
+        ) -> i32;
     }
 
     pub struct CudaGraphExec {
@@ -1325,6 +1411,755 @@ mod cuda_impl {
         out_dims.push(n);
         y2.reshape(out_dims)
     }
+
+    struct Fa2BshdStridedVAttnOp {
+        v_row_stride: usize,
+        v_col_offset: usize,
+        scale: f32,
+        is_causal: bool,
+    }
+
+    impl CustomOp3 for Fa2BshdStridedVAttnOp {
+        fn name(&self) -> &'static str {
+            "anima_fa2_bshd_strided_v_bf16"
+        }
+
+        fn cpu_fwd(
+            &self,
+            _s1: &CpuStorage,
+            _l1: &Layout,
+            _s2: &CpuStorage,
+            _l2: &Layout,
+            _s3: &CpuStorage,
+            _l3: &Layout,
+        ) -> Result<(CpuStorage, Shape)> {
+            bail!("anima_fa2_bshd_strided_v_bf16 is CUDA-only")
+        }
+
+        fn cuda_fwd(
+            &self,
+            s_q: &CudaStorage,
+            l_q: &Layout,
+            s_k: &CudaStorage,
+            l_k: &Layout,
+            s_v: &CudaStorage,
+            l_v: &Layout,
+        ) -> Result<(CudaStorage, Shape)> {
+            let (b, sq, h, d) = l_q.shape().dims4()?;
+            let (bk, sk, h_k, dk) = l_k.shape().dims4()?;
+            if bk != b || dk != d || h_k == 0 || h % h_k != 0 || (d != 64 && d != 128) {
+                bail!(
+                    "anima_fa2_bshd_strided_v_bf16 invalid shapes: q={:?}, k={:?}, v={:?}",
+                    l_q.shape(),
+                    l_k.shape(),
+                    l_v.shape()
+                );
+            }
+            if self.v_col_offset % 8 != 0 || self.v_row_stride % 8 != 0 {
+                bail!(
+                    "anima_fa2_bshd_strided_v_bf16 requires 16-byte aligned V offset/stride (offset={}, stride={})",
+                    self.v_col_offset,
+                    self.v_row_stride
+                );
+            }
+
+            let dev = s_q.device.clone();
+            let stream = dev.cuda_stream();
+            let out_slice = unsafe { dev.alloc::<bf16>(b * sq * h * d) }?;
+
+            let (qp, _gq) = bf16_ptr(s_q, l_q, &stream)?;
+            let (kp, _gk) = bf16_ptr(s_k, l_k, &stream)?;
+            let (vp_base, _gv) = bf16_ptr(s_v, l_v, &stream)?;
+            let vp = vp_base + (self.v_col_offset * 2) as u64;
+
+            let rc = {
+                let (op, _go) = out_slice.device_ptr(&stream);
+                unsafe {
+                    anima_fa2_bf16(
+                        qp as *const c_void,
+                        kp as *const c_void,
+                        vp as *const c_void,
+                        op as *mut c_void,
+                        b as i32,
+                        h as i32,
+                        h_k as i32,
+                        sq as i32,
+                        sk as i32,
+                        d as i32,
+                        (sq * h * d) as u32,
+                        (sk * h_k * d) as u32,
+                        (sk * self.v_row_stride) as u32,
+                        (sq * h * d) as u32,
+                        (h * d) as u32,
+                        (h_k * d) as u32,
+                        self.v_row_stride as u32,
+                        (h * d) as u32,
+                        d as u32,
+                        d as u32,
+                        d as u32,
+                        d as u32,
+                        self.scale,
+                        i32::from(self.is_causal),
+                        stream.cu_stream() as *mut c_void,
+                    )
+                }
+            };
+            if rc != 0 {
+                bail!("anima_fa2_bshd_strided_v_bf16 failed with error code {rc}");
+            }
+
+            let out_storage = CudaStorage {
+                slice: CudaStorageSlice::BF16(out_slice),
+                device: dev,
+            };
+            Ok((out_storage, Shape::from_dims(&[b, sq, h, d])))
+        }
+    }
+
+    pub fn flash_attn_fa2_bshd_strided_v(
+        q: &Tensor,
+        k: &Tensor,
+        v_packed: &Tensor,
+        v_row_stride: usize,
+        v_col_offset: usize,
+        scale: f32,
+        is_causal: bool,
+    ) -> Result<Tensor> {
+        let q = q.contiguous()?;
+        let k = k.contiguous()?;
+        let v_packed = v_packed.contiguous()?;
+        q.apply_op3_no_bwd(
+            &k,
+            &v_packed,
+            &Fa2BshdStridedVAttnOp {
+                v_row_stride,
+                v_col_offset,
+                scale,
+                is_causal,
+            },
+        )
+    }
+
+    struct FusedRmsNormRope3dOp<'a> {
+        weight: &'a Tensor,
+        b: usize,
+        s: usize,
+        h: usize,
+        d: usize,
+        x_row_stride: usize,
+        x_col_offset: usize,
+        eps: f32,
+    }
+
+    impl CustomOp3 for FusedRmsNormRope3dOp<'_> {
+        fn name(&self) -> &'static str {
+            "anima_fused_rmsnorm_rope_3d_bshd_bf16"
+        }
+
+        fn cpu_fwd(
+            &self,
+            _s1: &CpuStorage,
+            _l1: &Layout,
+            _s2: &CpuStorage,
+            _l2: &Layout,
+            _s3: &CpuStorage,
+            _l3: &Layout,
+        ) -> Result<(CpuStorage, Shape)> {
+            bail!("anima_fused_rmsnorm_rope_3d_bshd_bf16 is CUDA-only")
+        }
+
+        fn cuda_fwd(
+            &self,
+            s_x: &CudaStorage,
+            l_x: &Layout,
+            s_cos: &CudaStorage,
+            l_cos: &Layout,
+            s_sin: &CudaStorage,
+            l_sin: &Layout,
+        ) -> Result<(CudaStorage, Shape)> {
+            let dev = s_x.device.clone();
+            let stream = dev.cuda_stream();
+            let out_slice = unsafe { dev.alloc::<bf16>(self.b * self.s * self.h * self.d) }?;
+            let (ws, wl) = self.weight.storage_and_layout();
+            let Storage::Cuda(wc) = &*ws else {
+                bail!("fused_rmsnorm_rope_3d_bshd_bf16 requires CUDA weight");
+            };
+            let (xp, _gx) = bf16_ptr(s_x, l_x, &stream)?;
+            let (wp, _gw) = bf16_ptr(wc, wl, &stream)?;
+            let (cp, _gc) = bf16_ptr(s_cos, l_cos, &stream)?;
+            let (sp, _gs) = bf16_ptr(s_sin, l_sin, &stream)?;
+            let rc = {
+                let (op, _go) = out_slice.device_ptr(&stream);
+                unsafe {
+                    anima_fused_rmsnorm_rope_3d_bshd_bf16(
+                        xp as *const c_void,
+                        wp as *const c_void,
+                        cp as *const c_void,
+                        sp as *const c_void,
+                        op as *mut c_void,
+                        self.b as i32,
+                        self.s as i32,
+                        self.h as i32,
+                        self.d as i32,
+                        self.x_row_stride as i32,
+                        self.x_col_offset as i32,
+                        self.eps,
+                        stream.cu_stream() as *mut c_void,
+                    )
+                }
+            };
+            if rc != 0 {
+                bail!("anima_fused_rmsnorm_rope_3d_bshd_bf16 failed with error code {rc}");
+            }
+            let out_storage = CudaStorage {
+                slice: CudaStorageSlice::BF16(out_slice),
+                device: dev,
+            };
+            Ok((out_storage, Shape::from_dims(&[self.b, self.s, self.h, self.d])))
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn fused_rmsnorm_rope_3d_bshd_bf16(
+        x: &Tensor,
+        weight: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+        h: usize,
+        d: usize,
+        x_row_stride: usize,
+        x_col_offset: usize,
+        eps: f32,
+    ) -> Result<Tensor> {
+        let dims = x.dims();
+        let (b, s) = (dims[0], dims[1]);
+        let x = x.contiguous()?;
+        let w = weight.contiguous()?;
+        let cos = cos.reshape((s, d))?.contiguous()?;
+        let sin = sin.reshape((s, d))?.contiguous()?;
+        x.apply_op3_no_bwd(
+            &cos,
+            &sin,
+            &FusedRmsNormRope3dOp {
+                weight: &w,
+                b,
+                s,
+                h,
+                d,
+                x_row_stride,
+                x_col_offset,
+                eps,
+            },
+        )
+    }
+
+    struct GeluNvfp4LinearOp {
+        scale_2: f32,
+    }
+
+    impl CustomOp3 for GeluNvfp4LinearOp {
+        fn name(&self) -> &'static str {
+            "anima_gelu_nvfp4_linear_bf16"
+        }
+
+        fn cpu_fwd(
+            &self,
+            _s1: &CpuStorage,
+            _l1: &Layout,
+            _s2: &CpuStorage,
+            _l2: &Layout,
+            _s3: &CpuStorage,
+            _l3: &Layout,
+        ) -> Result<(CpuStorage, Shape)> {
+            bail!("anima_gelu_nvfp4_linear_bf16 is CUDA-only")
+        }
+
+        fn cuda_fwd(
+            &self,
+            s_x: &CudaStorage,
+            l_x: &Layout,
+            s_w: &CudaStorage,
+            l_w: &Layout,
+            s_ws: &CudaStorage,
+            l_ws: &Layout,
+        ) -> Result<(CudaStorage, Shape)> {
+            let (m, k) = l_x.shape().dims2()?;
+            let (n, _packed_k) = l_w.shape().dims2()?;
+            let dev = s_x.device.clone();
+            let stream = dev.cuda_stream();
+            let out_slice = unsafe { dev.alloc::<bf16>(m * n) }?;
+
+            let (xp, _gx) = bf16_ptr(s_x, l_x, &stream)?;
+            let (wp, _gw) = u8_ptr(s_w, l_w, &stream)?;
+            let (wsp, _gws) = u8_ptr(s_ws, l_ws, &stream)?;
+
+            let rc = {
+                let (op, _go) = out_slice.device_ptr(&stream);
+                unsafe {
+                    anima_gelu_nvfp4_linear_bf16(
+                        xp as *const c_void,
+                        wp as *const c_void,
+                        wsp as *const c_void,
+                        self.scale_2,
+                        op as *mut c_void,
+                        m as i32,
+                        n as i32,
+                        k as i32,
+                        stream.cu_stream() as *mut c_void,
+                    )
+                }
+            };
+            if rc != 0 {
+                bail!("anima_gelu_nvfp4_linear_bf16 failed with error code {rc}");
+            }
+
+            let out_storage = CudaStorage {
+                slice: CudaStorageSlice::BF16(out_slice),
+                device: dev,
+            };
+            Ok((out_storage, Shape::from_dims(&[m, n])))
+        }
+    }
+
+    pub fn gelu_nvfp4_linear(
+        x: &Tensor,
+        w_fp4: &Tensor,
+        w_scale_blocked: &Tensor,
+        w_scale_2: f32,
+    ) -> Result<Tensor> {
+        let dims = x.dims();
+        let k = dims[dims.len() - 1];
+        let m: usize = dims[..dims.len() - 1].iter().product();
+        let x2 = x.to_dtype(DType::BF16)?.contiguous()?.reshape((m, k))?;
+        let y2 = x2.apply_op3_no_bwd(
+            w_fp4,
+            w_scale_blocked,
+            &GeluNvfp4LinearOp { scale_2: w_scale_2 },
+        )?;
+        let n = y2.dims()[1];
+        let mut out_dims = dims[..dims.len() - 1].to_vec();
+        out_dims.push(n);
+        let out = y2.reshape(out_dims)?;
+        if out.dtype() != x.dtype() {
+            out.to_dtype(x.dtype())
+        } else {
+            Ok(out)
+        }
+    }
+
+    struct AdalnNvfp4LinearOp<'a> {
+        w_fp4: &'a Tensor,
+        w_scale: &'a Tensor,
+        scale_2: f32,
+        g: usize,
+        s: usize,
+        k: usize,
+        eps: f32,
+    }
+
+    impl CustomOp3 for AdalnNvfp4LinearOp<'_> {
+        fn name(&self) -> &'static str {
+            "anima_adaln_nvfp4_linear_bf16"
+        }
+
+        fn cpu_fwd(
+            &self,
+            _s1: &CpuStorage,
+            _l1: &Layout,
+            _s2: &CpuStorage,
+            _l2: &Layout,
+            _s3: &CpuStorage,
+            _l3: &Layout,
+        ) -> Result<(CpuStorage, Shape)> {
+            bail!("anima_adaln_nvfp4_linear_bf16 is CUDA-only")
+        }
+
+        fn cuda_fwd(
+            &self,
+            s_x: &CudaStorage,
+            l_x: &Layout,
+            s_sc: &CudaStorage,
+            l_sc: &Layout,
+            s_sh: &CudaStorage,
+            l_sh: &Layout,
+        ) -> Result<(CudaStorage, Shape)> {
+            let m = self.g * self.s;
+            let (ws_s, ws_l) = self.w_fp4.storage_and_layout();
+            let (wss_s, wss_l) = self.w_scale.storage_and_layout();
+            let (Storage::Cuda(wc), Storage::Cuda(wsc)) = (&*ws_s, &*wss_s) else {
+                bail!("adaln_nvfp4_linear requires CUDA weights");
+            };
+            let n = ws_l.dims()[0];
+            let dev = s_x.device.clone();
+            let stream = dev.cuda_stream();
+            let out_slice = unsafe { dev.alloc::<bf16>(m * n) }?;
+
+            let (xp, _gx) = bf16_ptr(s_x, l_x, &stream)?;
+            let (scp, _gsc) = bf16_ptr(s_sc, l_sc, &stream)?;
+            let (shp, _gsh) = bf16_ptr(s_sh, l_sh, &stream)?;
+            let (wp, _gw) = u8_ptr(wc, ws_l, &stream)?;
+            let (wsp, _gws) = u8_ptr(wsc, wss_l, &stream)?;
+
+            let rc = {
+                let (op, _go) = out_slice.device_ptr(&stream);
+                unsafe {
+                    anima_adaln_nvfp4_linear_bf16(
+                        xp as *const c_void,
+                        scp as *const c_void,
+                        shp as *const c_void,
+                        wp as *const c_void,
+                        wsp as *const c_void,
+                        self.scale_2,
+                        op as *mut c_void,
+                        self.g as i32,
+                        self.s as i32,
+                        n as i32,
+                        self.k as i32,
+                        self.eps,
+                        stream.cu_stream() as *mut c_void,
+                    )
+                }
+            };
+            if rc != 0 {
+                bail!("anima_adaln_nvfp4_linear_bf16 failed with error code {rc}");
+            }
+
+            let out_storage = CudaStorage {
+                slice: CudaStorageSlice::BF16(out_slice),
+                device: dev,
+            };
+            Ok((out_storage, Shape::from_dims(&[m, n])))
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn adaln_nvfp4_linear(
+        x: &Tensor,
+        scale: &Tensor,
+        shift: &Tensor,
+        w_fp4: &Tensor,
+        w_scale_blocked: &Tensor,
+        w_scale_2: f32,
+        eps: f32,
+        leading_dims: &[usize],
+    ) -> Result<Tensor> {
+        let (g, k) = scale.dims2()?;
+        let s = x.elem_count() / (g * k);
+        let x = x.contiguous()?;
+        let scale = scale.contiguous()?;
+        let shift = shift.contiguous()?;
+        let y2 = x.apply_op3_no_bwd(
+            &scale,
+            &shift,
+            &AdalnNvfp4LinearOp {
+                w_fp4,
+                w_scale: w_scale_blocked,
+                scale_2: w_scale_2,
+                g,
+                s,
+                k,
+                eps,
+            },
+        )?;
+        let n = y2.dims()[1];
+        let mut out_dims = leading_dims.to_vec();
+        out_dims.push(n);
+        y2.reshape(out_dims)
+    }
+
+    struct AdalnNvfp4QkvOp<'a> {
+        wq: &'a Tensor,
+        wqs: &'a Tensor,
+        s2q: f32,
+        wk: &'a Tensor,
+        wks: &'a Tensor,
+        s2k: f32,
+        wv: &'a Tensor,
+        wvs: &'a Tensor,
+        s2v: f32,
+        g: usize,
+        s: usize,
+        k: usize,
+        eps: f32,
+    }
+
+    impl CustomOp3 for AdalnNvfp4QkvOp<'_> {
+        fn name(&self) -> &'static str {
+            "anima_adaln_nvfp4_qkv_bf16"
+        }
+
+        fn cpu_fwd(
+            &self,
+            _s1: &CpuStorage,
+            _l1: &Layout,
+            _s2: &CpuStorage,
+            _l2: &Layout,
+            _s3: &CpuStorage,
+            _l3: &Layout,
+        ) -> Result<(CpuStorage, Shape)> {
+            bail!("anima_adaln_nvfp4_qkv_bf16 is CUDA-only")
+        }
+
+        fn cuda_fwd(
+            &self,
+            s_x: &CudaStorage,
+            l_x: &Layout,
+            s_sc: &CudaStorage,
+            l_sc: &Layout,
+            s_sh: &CudaStorage,
+            l_sh: &Layout,
+        ) -> Result<(CudaStorage, Shape)> {
+            let m = self.g * self.s;
+            let (wq_s, wq_l) = self.wq.storage_and_layout();
+            let (wqs_s, wqs_l) = self.wqs.storage_and_layout();
+            let (wk_s, wk_l) = self.wk.storage_and_layout();
+            let (wks_s, wks_l) = self.wks.storage_and_layout();
+            let (wv_s, wv_l) = self.wv.storage_and_layout();
+            let (wvs_s, wvs_l) = self.wvs.storage_and_layout();
+            let (
+                Storage::Cuda(wqc),
+                Storage::Cuda(wqsc),
+                Storage::Cuda(wkc),
+                Storage::Cuda(wksc),
+                Storage::Cuda(wvc),
+                Storage::Cuda(wvsc),
+            ) = (&*wq_s, &*wqs_s, &*wk_s, &*wks_s, &*wv_s, &*wvs_s)
+            else {
+                bail!("adaln_nvfp4_qkv requires CUDA weights");
+            };
+            let n = wq_l.dims()[0];
+            let dev = s_x.device.clone();
+            let stream = dev.cuda_stream();
+            let out_slice = unsafe { dev.alloc::<bf16>(3 * m * n) }?;
+
+            let (xp, _gx) = bf16_ptr(s_x, l_x, &stream)?;
+            let (scp, _gsc) = bf16_ptr(s_sc, l_sc, &stream)?;
+            let (shp, _gsh) = bf16_ptr(s_sh, l_sh, &stream)?;
+            let (wqp, _gwq) = u8_ptr(wqc, wq_l, &stream)?;
+            let (wqsp, _gwqs) = u8_ptr(wqsc, wqs_l, &stream)?;
+            let (wkp, _gwk) = u8_ptr(wkc, wk_l, &stream)?;
+            let (wksp, _gwks) = u8_ptr(wksc, wks_l, &stream)?;
+            let (wvp, _gwv) = u8_ptr(wvc, wv_l, &stream)?;
+            let (wvsp, _gwvs) = u8_ptr(wvsc, wvs_l, &stream)?;
+
+            let rc = {
+                let (op_base, _go) = out_slice.device_ptr(&stream);
+                let plane_bytes = (m * n * 2) as u64;
+                unsafe {
+                    anima_adaln_nvfp4_qkv_bf16(
+                        xp as *const c_void,
+                        scp as *const c_void,
+                        shp as *const c_void,
+                        wqp as *const c_void,
+                        wqsp as *const c_void,
+                        self.s2q,
+                        wkp as *const c_void,
+                        wksp as *const c_void,
+                        self.s2k,
+                        wvp as *const c_void,
+                        wvsp as *const c_void,
+                        self.s2v,
+                        op_base as *mut c_void,
+                        (op_base + plane_bytes) as *mut c_void,
+                        (op_base + 2 * plane_bytes) as *mut c_void,
+                        self.g as i32,
+                        self.s as i32,
+                        n as i32,
+                        self.k as i32,
+                        self.eps,
+                        stream.cu_stream() as *mut c_void,
+                    )
+                }
+            };
+            if rc != 0 {
+                bail!("anima_adaln_nvfp4_qkv_bf16 failed with error code {rc}");
+            }
+
+            let out_storage = CudaStorage {
+                slice: CudaStorageSlice::BF16(out_slice),
+                device: dev,
+            };
+            Ok((out_storage, Shape::from_dims(&[3, m, n])))
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn adaln_nvfp4_qkv(
+        x: &Tensor,
+        scale: &Tensor,
+        shift: &Tensor,
+        wq: &Tensor,
+        wqs: &Tensor,
+        s2q: f32,
+        wk: &Tensor,
+        wks: &Tensor,
+        s2k: f32,
+        wv: &Tensor,
+        wvs: &Tensor,
+        s2v: f32,
+        eps: f32,
+        b: usize,
+        sq: usize,
+    ) -> Result<(Tensor, Tensor, Tensor)> {
+        let (g, k) = scale.dims2()?;
+        let s = x.elem_count() / (g * k);
+        let x = x.contiguous()?;
+        let scale = scale.contiguous()?;
+        let shift = shift.contiguous()?;
+        let packed = x.apply_op3_no_bwd(
+            &scale,
+            &shift,
+            &AdalnNvfp4QkvOp {
+                wq,
+                wqs,
+                s2q,
+                wk,
+                wks,
+                s2k,
+                wv,
+                wvs,
+                s2v,
+                g,
+                s,
+                k,
+                eps,
+            },
+        )?;
+        let n = packed.dims()[2];
+        let q = packed.narrow(0, 0, 1)?.reshape((b, sq, n))?;
+        let k_t = packed.narrow(0, 1, 1)?.reshape((b, sq, n))?;
+        let v = packed.narrow(0, 2, 1)?.reshape((b, sq, n))?;
+        Ok((q, k_t, v))
+    }
+
+    struct Sage2ppBshdAttnOp {
+        v_row_stride: usize,
+        v_col_offset: usize,
+        scale: f32,
+        is_causal: bool,
+    }
+
+    impl CustomOp3 for Sage2ppBshdAttnOp {
+        fn name(&self) -> &'static str {
+            "anima_sage2pp_bshd_bf16"
+        }
+
+        fn cpu_fwd(
+            &self,
+            _s1: &CpuStorage,
+            _l1: &Layout,
+            _s2: &CpuStorage,
+            _l2: &Layout,
+            _s3: &CpuStorage,
+            _l3: &Layout,
+        ) -> Result<(CpuStorage, Shape)> {
+            bail!("anima_sage2pp_bshd_bf16 is CUDA-only")
+        }
+
+        fn cuda_fwd(
+            &self,
+            s_q: &CudaStorage,
+            l_q: &Layout,
+            s_k: &CudaStorage,
+            l_k: &Layout,
+            s_v: &CudaStorage,
+            l_v: &Layout,
+        ) -> Result<(CudaStorage, Shape)> {
+            let (b, sq, h, d) = l_q.shape().dims4()?;
+            let (bk, sk, h_k, dk) = l_k.shape().dims4()?;
+            if bk != b || dk != d || h_k == 0 || h % h_k != 0 || (d != 64 && d != 128) {
+                bail!(
+                    "anima_sage2pp_bshd_bf16 invalid shapes: q={:?}, k={:?}, v={:?}",
+                    l_q.shape(),
+                    l_k.shape(),
+                    l_v.shape()
+                );
+            }
+            let dev = s_q.device.clone();
+            let stream = dev.cuda_stream();
+            let out_slice = unsafe { dev.alloc::<bf16>(b * sq * h * d) }?;
+            let (qp, _gq) = bf16_ptr(s_q, l_q, &stream)?;
+            let (kp, _gk) = bf16_ptr(s_k, l_k, &stream)?;
+            let (vp, _gv) = bf16_ptr(s_v, l_v, &stream)?;
+            let rc = {
+                let (op, _go) = out_slice.device_ptr(&stream);
+                unsafe {
+                    anima_sage2pp_bshd_bf16(
+                        qp as *const c_void,
+                        kp as *const c_void,
+                        vp as *const c_void,
+                        op as *mut c_void,
+                        b as i32,
+                        sq as i32,
+                        sk as i32,
+                        h as i32,
+                        h_k as i32,
+                        d as i32,
+                        self.v_row_stride as i32,
+                        self.v_col_offset as i32,
+                        self.scale,
+                        i32::from(self.is_causal),
+                        stream.cu_stream() as *mut c_void,
+                    )
+                }
+            };
+            if rc != 0 {
+                bail!("anima_sage2pp_bshd_bf16 failed with error code {rc}");
+            }
+            let out_storage = CudaStorage {
+                slice: CudaStorageSlice::BF16(out_slice),
+                device: dev,
+            };
+            Ok((out_storage, Shape::from_dims(&[b, sq, h, d])))
+        }
+    }
+
+    pub fn sage2pp_bshd_bf16(
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        scale: f32,
+        is_causal: bool,
+    ) -> Result<Tensor> {
+        let (_b, _sk, h_k, d) = k.dims4()?;
+        let q = q.contiguous()?;
+        let k = k.contiguous()?;
+        let v = v.contiguous()?;
+        q.apply_op3_no_bwd(
+            &k,
+            &v,
+            &Sage2ppBshdAttnOp {
+                v_row_stride: h_k * d,
+                v_col_offset: 0,
+                scale,
+                is_causal,
+            },
+        )
+    }
+
+    pub fn sage2pp_bshd_strided_v_bf16(
+        q: &Tensor,
+        k: &Tensor,
+        v_packed: &Tensor,
+        v_row_stride: usize,
+        v_col_offset: usize,
+        scale: f32,
+        is_causal: bool,
+    ) -> Result<Tensor> {
+        let q = q.contiguous()?;
+        let k = k.contiguous()?;
+        let v_packed = v_packed.contiguous()?;
+        q.apply_op3_no_bwd(
+            &k,
+            &v_packed,
+            &Sage2ppBshdAttnOp {
+                v_row_stride,
+                v_col_offset,
+                scale,
+                is_causal,
+            },
+        )
+    }
 }
 
 #[cfg(feature = "cuda")]
@@ -1363,10 +2198,11 @@ pub fn nvfp4_linear(
     }
 }
 
-/// Selectable BF16 attention backend controlled via `ANIMA_ATTN=fa2|wmma|sdpa`
+/// Selectable BF16 attention backend controlled via `ANIMA_ATTN=sage|fa2|wmma|sdpa`
 /// (or legacy `ANIMA_DISABLE_FLASH_ATTN=1` -> `Sdpa`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttnBackend {
+    Sage,
     Fa2,
     Wmma,
     Sdpa,
@@ -1377,14 +2213,15 @@ pub fn selected_attn_backend() -> AttnBackend {
         return AttnBackend::Sdpa;
     }
     match std::env::var("ANIMA_ATTN")
-        .unwrap_or_else(|_| "fa2".to_string())
+        .unwrap_or_else(|_| "sage".to_string())
         .to_ascii_lowercase()
         .as_str()
     {
+        "sage" | "sage2" | "sage2pp" | "sageattn" => AttnBackend::Sage,
         "fa2" | "flash" | "flash2" => AttnBackend::Fa2,
         "wmma" => AttnBackend::Wmma,
         "sdpa" | "cublas" | "off" => AttnBackend::Sdpa,
-        _ => AttnBackend::Fa2,
+        _ => AttnBackend::Sage,
     }
 }
 
@@ -1434,7 +2271,7 @@ pub fn flash_attn_bf16(
     is_causal: bool,
 ) -> Result<Tensor> {
     match selected_attn_backend() {
-        AttnBackend::Fa2 => flash_attn_fa2(q, k, v, scale, is_causal),
+        AttnBackend::Sage | AttnBackend::Fa2 => flash_attn_fa2(q, k, v, scale, is_causal),
         AttnBackend::Wmma => flash_attn_wmma_bf16(q, k, v, scale, is_causal),
         AttnBackend::Sdpa => {
             candle_core::bail!("flash_attn_bf16 called while ANIMA_ATTN=sdpa")
@@ -1442,7 +2279,7 @@ pub fn flash_attn_bf16(
     }
 }
 
-/// Returns true when a fused FlashAttention backend (`fa2` or `wmma`) should be dispatched.
+/// Returns true when a fused FlashAttention backend (`sage`, `fa2`, or `wmma`) should be dispatched.
 pub fn supports_flash_attn(q: &Tensor) -> bool {
     cfg!(feature = "cuda")
         && selected_attn_backend() != AttnBackend::Sdpa
@@ -1452,14 +2289,97 @@ pub fn supports_flash_attn(q: &Tensor) -> bool {
         && matches!(q.dims()[3], 64 | 128)
 }
 
-/// Returns true when a `[B, S, H, D]` tensor should dispatch to zero-transpose BSHD FA2.
+/// Returns true when a `[B, S, H, D]` tensor should dispatch to BSHD Sage2++ / FA2.
 pub fn supports_flash_attn_bshd(q: &Tensor) -> bool {
     cfg!(feature = "cuda")
-        && selected_attn_backend() == AttnBackend::Fa2
+        && matches!(selected_attn_backend(), AttnBackend::Sage | AttnBackend::Fa2)
         && q.device().is_cuda()
         && q.dtype() == DType::BF16
         && q.rank() == 4
         && matches!(q.dims()[3], 64 | 128)
+}
+
+pub fn sage2pp_bshd_bf16(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    scale: f32,
+    is_causal: bool,
+) -> Result<Tensor> {
+    #[cfg(feature = "cuda")]
+    {
+        return cuda_impl::sage2pp_bshd_bf16(q, k, v, scale, is_causal);
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (q, k, v, scale, is_causal);
+        candle_core::bail!("anima-cuda-ops compiled without `cuda` feature")
+    }
+}
+
+pub fn sage2pp_bshd_strided_v_bf16(
+    q: &Tensor,
+    k: &Tensor,
+    v_packed: &Tensor,
+    v_row_stride: usize,
+    v_col_offset: usize,
+    scale: f32,
+    is_causal: bool,
+) -> Result<Tensor> {
+    #[cfg(feature = "cuda")]
+    {
+        return cuda_impl::sage2pp_bshd_strided_v_bf16(
+            q,
+            k,
+            v_packed,
+            v_row_stride,
+            v_col_offset,
+            scale,
+            is_causal,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (q, k, v_packed, v_row_stride, v_col_offset, scale, is_causal);
+        candle_core::bail!("anima-cuda-ops compiled without `cuda` feature")
+    }
+}
+
+/// Auto-routed `[B, S, H, D]` attention: uses SageAttention 2++ for long sequences
+/// (`Sq >= 2048 && Sk >= 2048`) when `ANIMA_ATTN=sage`, otherwise lossless FA2.
+pub fn attn_bshd_auto(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    scale: f32,
+    is_causal: bool,
+) -> Result<Tensor> {
+    let sq = q.dims()[1];
+    let sk = k.dims()[1];
+    if selected_attn_backend() == AttnBackend::Sage && sq >= 2048 && sk >= 2048 {
+        sage2pp_bshd_bf16(q, k, v, scale, is_causal)
+    } else {
+        flash_attn_fa2_bshd(q, k, v, scale, is_causal)
+    }
+}
+
+/// Auto-routed `[B, S, H, D]` attention with strided packed V (for fused QKV).
+pub fn attn_bshd_strided_v_auto(
+    q: &Tensor,
+    k: &Tensor,
+    v_packed: &Tensor,
+    v_row_stride: usize,
+    v_col_offset: usize,
+    scale: f32,
+    is_causal: bool,
+) -> Result<Tensor> {
+    let sq = q.dims()[1];
+    let sk = k.dims()[1];
+    if selected_attn_backend() == AttnBackend::Sage && sq >= 2048 && sk >= 2048 {
+        sage2pp_bshd_strided_v_bf16(q, k, v_packed, v_row_stride, v_col_offset, scale, is_causal)
+    } else {
+        flash_attn_fa2_bshd_strided_v(q, k, v_packed, v_row_stride, v_col_offset, scale, is_causal)
+    }
 }
 
 /// Pre-quantized NVFP4 activation produced by `adaln_quantize_nvfp4_bf16`
@@ -1576,6 +2496,146 @@ pub fn nvfp4_linear_prequant(
     #[cfg(not(feature = "cuda"))]
     {
         let _ = (xq, w_fp4, w_scale_blocked, w_scale_2, leading_dims);
+        candle_core::bail!("anima-cuda-ops compiled without `cuda` feature")
+    }
+}
+
+pub fn flash_attn_fa2_bshd_strided_v(
+    q: &Tensor,
+    k: &Tensor,
+    v_packed: &Tensor,
+    v_row_stride: usize,
+    v_col_offset: usize,
+    scale: f32,
+    is_causal: bool,
+) -> Result<Tensor> {
+    #[cfg(feature = "cuda")]
+    {
+        return cuda_impl::flash_attn_fa2_bshd_strided_v(
+            q,
+            k,
+            v_packed,
+            v_row_stride,
+            v_col_offset,
+            scale,
+            is_causal,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (q, k, v_packed, v_row_stride, v_col_offset, scale, is_causal);
+        candle_core::bail!("anima-cuda-ops compiled without `cuda` feature")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn fused_rmsnorm_rope_3d_bshd_bf16(
+    x: &Tensor,
+    weight: &Tensor,
+    cos: &Tensor,
+    sin: &Tensor,
+    h: usize,
+    d: usize,
+    x_row_stride: usize,
+    x_col_offset: usize,
+    eps: f32,
+) -> Result<Tensor> {
+    #[cfg(feature = "cuda")]
+    {
+        return cuda_impl::fused_rmsnorm_rope_3d_bshd_bf16(
+            x,
+            weight,
+            cos,
+            sin,
+            h,
+            d,
+            x_row_stride,
+            x_col_offset,
+            eps,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (x, weight, cos, sin, h, d, x_row_stride, x_col_offset, eps);
+        candle_core::bail!("anima-cuda-ops compiled without `cuda` feature")
+    }
+}
+
+pub fn gelu_nvfp4_linear(
+    x: &Tensor,
+    w_fp4: &Tensor,
+    w_scale_blocked: &Tensor,
+    w_scale_2: f32,
+) -> Result<Tensor> {
+    #[cfg(feature = "cuda")]
+    {
+        return cuda_impl::gelu_nvfp4_linear(x, w_fp4, w_scale_blocked, w_scale_2);
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (x, w_fp4, w_scale_blocked, w_scale_2);
+        candle_core::bail!("anima-cuda-ops compiled without `cuda` feature")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn adaln_nvfp4_linear(
+    x: &Tensor,
+    scale: &Tensor,
+    shift: &Tensor,
+    w_fp4: &Tensor,
+    w_scale_blocked: &Tensor,
+    w_scale_2: f32,
+    eps: f32,
+    leading_dims: &[usize],
+) -> Result<Tensor> {
+    #[cfg(feature = "cuda")]
+    {
+        return cuda_impl::adaln_nvfp4_linear(
+            x,
+            scale,
+            shift,
+            w_fp4,
+            w_scale_blocked,
+            w_scale_2,
+            eps,
+            leading_dims,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (x, scale, shift, w_fp4, w_scale_blocked, w_scale_2, eps, leading_dims);
+        candle_core::bail!("anima-cuda-ops compiled without `cuda` feature")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn adaln_nvfp4_qkv(
+    x: &Tensor,
+    scale: &Tensor,
+    shift: &Tensor,
+    wq: &Tensor,
+    wqs: &Tensor,
+    s2q: f32,
+    wk: &Tensor,
+    wks: &Tensor,
+    s2k: f32,
+    wv: &Tensor,
+    wvs: &Tensor,
+    s2v: f32,
+    eps: f32,
+    b: usize,
+    sq: usize,
+) -> Result<(Tensor, Tensor, Tensor)> {
+    #[cfg(feature = "cuda")]
+    {
+        return cuda_impl::adaln_nvfp4_qkv(
+            x, scale, shift, wq, wqs, s2q, wk, wks, s2k, wv, wvs, s2v, eps, b, sq,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (x, scale, shift, wq, wqs, s2q, wk, wks, s2k, wv, wvs, s2v, eps, b, sq);
         candle_core::bail!("anima-cuda-ops compiled without `cuda` feature")
     }
 }
@@ -1712,10 +2772,34 @@ mod tests {
         }
         dev.synchronize()?;
         let sdpa_ms = t0.elapsed().as_secs_f64() * 1000.0 / 5.0;
+        // Verify SageAttention 2++ accuracy & speed vs Official FA2 in [B, S, H, D] layout
+        let q_bshd = q.transpose(1, 2)?.contiguous()?;
+        let k_bshd = k.transpose(1, 2)?.contiguous()?;
+        let v_bshd = v.transpose(1, 2)?.contiguous()?;
+        let sage_out = sage2pp_bshd_bf16(&q_bshd, &k_bshd, &v_bshd, scale, false)?
+            .transpose(1, 2)?
+            .contiguous()?
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let cos_sage_fa2 = cosine_sim(&sage_out, &fa2_out);
+        println!("Sage2++ vs Official FA2 [2, 16, 4096, 128]: cos={cos_sage_fa2:.6}");
+        assert!(cos_sage_fa2 > 0.99, "Sage2++ vs FA2 mismatch: {cos_sage_fa2}");
+
+        // Warmup SageAttention 2++
+        let _ = sage2pp_bshd_bf16(&q_bshd, &k_bshd, &v_bshd, scale, false)?;
+        dev.synchronize()?;
+        let t0 = Instant::now();
+        for _ in 0..10 {
+            let _ = sage2pp_bshd_bf16(&q_bshd, &k_bshd, &v_bshd, scale, false)?;
+        }
+        dev.synchronize()?;
+        let sage_ms = t0.elapsed().as_secs_f64() * 1000.0 / 10.0;
+
         println!(
-            "Attn bench [2, 16, 4096, 128]: FA2 = {fa2_ms:.2} ms | WMMA (reg-O) = {wmma_ms:.2} ms | BF16 SDPA = {sdpa_ms:.2} ms | FA2 speedup = {:.2}x vs SDPA, {:.2}x vs WMMA",
-            sdpa_ms / fa2_ms,
-            wmma_ms / fa2_ms
+            "Attn bench [2, 16, 4096, 128]: Sage2++ = {sage_ms:.2} ms | FA2 = {fa2_ms:.2} ms | WMMA (reg-O) = {wmma_ms:.2} ms | BF16 SDPA = {sdpa_ms:.2} ms | Sage2++ speedup = {:.2}x vs FA2, {:.2}x vs SDPA",
+            fa2_ms / sage_ms,
+            sdpa_ms / sage_ms
         );
         Ok(())
     }
@@ -1999,6 +3083,152 @@ mod tests {
             let cos = cosine_sim(&got, &ref_out);
             println!("adaln_quantize_nvfp4_bf16 + prequant vs fused_adaln + nvfp4_linear: cos={cos:.6}");
             assert!(cos > 0.999, "AdaLN NVFP4 prequant cos too low: {cos}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn fused_rmsnorm_rope_strided_v_and_gelu_adaln_nvfp4() -> Result<()> {
+        let dev = Device::new_cuda(0)?;
+        let eps = 1e-6f32;
+
+        // 1. fused_rmsnorm_rope_3d_bshd_bf16 (contiguous & packed 3*H*D QKV stride)
+        {
+            let (b, s, h, d) = (2usize, 64usize, 16usize, 128usize);
+            let inner = h * d;
+            let qkv = Tensor::randn(0.0f32, 0.5, (b, s, 3 * inner), &dev)?.to_dtype(DType::BF16)?;
+            let w = Tensor::randn(1.0f32, 0.2, (d,), &dev)?.to_dtype(DType::BF16)?;
+            let ang = Tensor::randn(0.0f32, 1.0, (1, 1, s, d / 2), &dev)?;
+            let ch = ang.cos()?;
+            let sh = ang.sin()?;
+            let cos_t = Tensor::cat(&[&ch, &ch], 3)?.to_dtype(DType::BF16)?;
+            let sin_t = Tensor::cat(&[&sh, &sh], 3)?.to_dtype(DType::BF16)?;
+
+            // Q slice (offset=0, stride=3*inner)
+            let q_packed =
+                fused_rmsnorm_rope_3d_bshd_bf16(&qkv, &w, &cos_t, &sin_t, h, d, 3 * inner, 0, eps)?;
+            let q_slice = qkv.narrow(2, 0, inner)?.contiguous()?.reshape((b, s, h, d))?;
+            let q_contig =
+                fused_rmsnorm_rope_3d_bshd_bf16(&q_slice, &w, &cos_t, &sin_t, h, d, inner, 0, eps)?;
+            let q_ref = fused_rope_3d_bshd_bf16(&fused_rmsnorm_bf16(&q_slice, &w, eps)?, &cos_t, &sin_t)?;
+
+            let gp = q_packed.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+            let gc = q_contig.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+            let rf = q_ref.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+            let cos_p = cosine_sim(&gp, &rf);
+            let cos_c = cosine_sim(&gc, &rf);
+            let max_err = gp.iter().zip(rf.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            println!("fused_rmsnorm_rope_3d Q: packed cos={cos_p:.6} contig cos={cos_c:.6} max_err={max_err:.5}");
+            // Note: max_err=0.03125 is 1 BF16 ULP at |x|>=4.0 (fused skips intermediate BF16 rounding).
+            assert!(cos_p > 0.99999 && cos_c > 0.99999 && max_err < 0.05);
+
+            // K slice (offset=inner, stride=3*inner)
+            let k_packed = fused_rmsnorm_rope_3d_bshd_bf16(
+                &qkv, &w, &cos_t, &sin_t, h, d, 3 * inner, inner, eps,
+            )?;
+            let k_slice = qkv
+                .narrow(2, inner, inner)?
+                .contiguous()?
+                .reshape((b, s, h, d))?;
+            let k_ref = fused_rope_3d_bshd_bf16(&fused_rmsnorm_bf16(&k_slice, &w, eps)?, &cos_t, &sin_t)?;
+            let kp = k_packed.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+            let kr = k_ref.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+            let cos_k = cosine_sim(&kp, &kr);
+            println!("fused_rmsnorm_rope_3d K packed: cos={cos_k:.6}");
+            assert!(cos_k > 0.99999);
+
+            // 2. flash_attn_fa2_bshd_strided_v (offset=2*inner, stride=3*inner)
+            let v_slice = qkv
+                .narrow(2, 2 * inner, inner)?
+                .contiguous()?
+                .reshape((b, s, h, d))?;
+            let scale = (d as f64).powf(-0.5) as f32;
+            let out_sv =
+                flash_attn_fa2_bshd_strided_v(&q_packed, &k_packed, &qkv, 3 * inner, 2 * inner, scale, false)?
+                    .to_dtype(DType::F32)?
+                    .flatten_all()?
+                    .to_vec1::<f32>()?;
+            let out_ref = flash_attn_fa2_bshd(&q_packed, &k_packed, &v_slice, scale, false)?
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            let cos_sv = cosine_sim(&out_sv, &out_ref);
+            println!("flash_attn_fa2_bshd_strided_v vs BSHD: cos={cos_sv:.6}");
+            assert!(cos_sv > 0.99999);
+        }
+
+        // 3. gelu_nvfp4_linear, adaln_nvfp4_linear, adaln_nvfp4_qkv
+        let fp4_path = Path::new("/home/zkz098/ComfyUI/models/diffusion_models/MiaoMiao RealSkin _Anima2.9b_v1_n_nvfp4.safetensors");
+        if fp4_path.exists() {
+            let f4_file = File::open(fp4_path)?;
+            let f4_mmap = unsafe { MmapOptions::new().map(&f4_file)? };
+            let f4_st = SafeTensors::deserialize(&f4_mmap).unwrap();
+            let load_f4 = |base: &str| -> Result<(Tensor, Tensor, f32)> {
+                let wv = f4_st.tensor(&format!("{base}.weight")).unwrap();
+                let sv = f4_st.tensor(&format!("{base}.weight_scale")).unwrap();
+                let s2v = f4_st.tensor(&format!("{base}.weight_scale_2")).unwrap();
+                let s2 = f32::from_le_bytes(s2v.data().try_into().unwrap());
+                Ok((
+                    Tensor::from_raw_buffer(wv.data(), DType::U8, wv.shape(), &dev)?,
+                    Tensor::from_raw_buffer(sv.data(), DType::U8, sv.shape(), &dev)?,
+                    s2,
+                ))
+            };
+
+            let (wq, wqs, s2q) = load_f4("net.blocks.2.self_attn.q_proj")?;
+            let (wk, wks, s2k) = load_f4("net.blocks.2.self_attn.k_proj")?;
+            let (wv, wvs, s2v) = load_f4("net.blocks.2.self_attn.v_proj")?;
+            let (wl2, wl2s, s2l2) = load_f4("net.blocks.2.mlp.layer2")?;
+
+            // gelu_nvfp4_linear (K=8192 -> N=2048)
+            let h = Tensor::randn(0.0f32, 1.0, (2, 150, 8192), &dev)?.to_dtype(DType::BF16)?;
+            let y_gelu = gelu_nvfp4_linear(&h, &wl2, &wl2s, s2l2)?
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            let y_gelu_ref = nvfp4_linear(&h.gelu_erf()?, &wl2, &wl2s, s2l2)?
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            let cos_gelu = cosine_sim(&y_gelu, &y_gelu_ref);
+            println!("gelu_nvfp4_linear vs gelu_erf + nvfp4_linear: cos={cos_gelu:.6}");
+            assert!(cos_gelu > 0.999, "gelu_nvfp4_linear cos too low: {cos_gelu}");
+
+            // adaln_nvfp4_linear & adaln_nvfp4_qkv
+            let (g, s, d) = (2usize, 150usize, 2048usize);
+            let x = Tensor::randn(0.0f32, 1.0, (g, s, d), &dev)?.to_dtype(DType::BF16)?;
+            let scale = Tensor::randn(0.0f32, 0.3, (g, d), &dev)?.to_dtype(DType::BF16)?;
+            let shift = Tensor::randn(0.0f32, 0.3, (g, d), &dev)?.to_dtype(DType::BF16)?;
+            let mod_ref = fused_adaln_layernorm_bf16(&x, &scale, &shift, eps)?;
+
+            let y_lin = adaln_nvfp4_linear(&x, &scale, &shift, &wq, &wqs, s2q, eps, &[g, s])?
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            let q_ref = nvfp4_linear(&mod_ref, &wq, &wqs, s2q)?
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            let k_ref = nvfp4_linear(&mod_ref, &wk, &wks, s2k)?
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            let v_ref = nvfp4_linear(&mod_ref, &wv, &wvs, s2v)?
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            let cos_lin = cosine_sim(&y_lin, &q_ref);
+            println!("adaln_nvfp4_linear vs fused_adaln + nvfp4_linear: cos={cos_lin:.6}");
+            assert!(cos_lin > 0.999);
+
+            let (qo, ko, vo) = adaln_nvfp4_qkv(
+                &x, &scale, &shift, &wq, &wqs, s2q, &wk, &wks, s2k, &wv, &wvs, s2v, eps, g, s,
+            )?;
+            let cq = cosine_sim(&qo.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?, &q_ref);
+            let ck = cosine_sim(&ko.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?, &k_ref);
+            let cv = cosine_sim(&vo.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?, &v_ref);
+            println!("adaln_nvfp4_qkv vs separate: cos_q={cq:.6} cos_k={ck:.6} cos_v={cv:.6}");
+            assert!(cq > 0.999 && ck > 0.999 && cv > 0.999);
         }
         Ok(())
     }

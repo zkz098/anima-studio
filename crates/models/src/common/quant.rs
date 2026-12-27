@@ -55,6 +55,72 @@ impl LinearLayer {
         matches!(self, LinearLayer::Nvfp4 { .. })
     }
 
+    pub fn nvfp4_parts(&self) -> Option<(&Tensor, &Tensor, f32)> {
+        match self {
+            LinearLayer::Nvfp4 {
+                weight,
+                scale,
+                scale_2,
+            } => Some((weight, scale, *scale_2)),
+            _ => None,
+        }
+    }
+
+    pub fn forward_after_gelu(&self, x: &Tensor) -> candle_core::Result<Tensor> {
+        if let LinearLayer::Nvfp4 {
+            weight,
+            scale,
+            scale_2,
+        } = self
+            && anima_cuda_ops::cuda_available()
+            && x.device().is_cuda()
+            && x.dtype() == DType::BF16
+        {
+            return anima_cuda_ops::gelu_nvfp4_linear(x, weight, scale, *scale_2);
+        }
+        self.forward(&x.gelu_erf()?)
+    }
+
+    /// Fuse 3 parallel projections (e.g. Q/K/V sharing the same input) into one GEMM
+    /// for Dense (bias-free) and MXFP8 (when `out_dim % 128 == 0` so `to_blocked` rows align).
+    /// Returns `Ok(None)` for NVFP4 (which uses `adaln_nvfp4_qkv` directly).
+    pub fn fuse_three(a: &Self, b: &Self, c: &Self) -> candle_core::Result<Option<Self>> {
+        match (a, b, c) {
+            (LinearLayer::Dense(la), LinearLayer::Dense(lb), LinearLayer::Dense(lc)) => {
+                if la.bias().is_some() || lb.bias().is_some() || lc.bias().is_some() {
+                    return Ok(None);
+                }
+                let w = Tensor::cat(&[la.weight(), lb.weight(), lc.weight()], 0)?.contiguous()?;
+                Ok(Some(LinearLayer::Dense(Linear::new(w, None))))
+            }
+            (
+                LinearLayer::Mxfp8 {
+                    weight: wa,
+                    scale: sa,
+                },
+                LinearLayer::Mxfp8 {
+                    weight: wb,
+                    scale: sb,
+                },
+                LinearLayer::Mxfp8 {
+                    weight: wc,
+                    scale: sc,
+                },
+            ) => {
+                let ra = wa.dims()[0];
+                let rb = wb.dims()[0];
+                let rc = wc.dims()[0];
+                if ra % 128 != 0 || rb % 128 != 0 || rc % 128 != 0 {
+                    return Ok(None);
+                }
+                let w = Tensor::cat(&[wa, wb, wc], 0)?.contiguous()?;
+                let s = Tensor::cat(&[sa, sb, sc], 0)?.contiguous()?;
+                Ok(Some(LinearLayer::Mxfp8 { weight: w, scale: s }))
+            }
+            _ => Ok(None),
+        }
+    }
+
     pub fn forward_nvfp4_prequant(
         &self,
         xq: &anima_cuda_ops::Nvfp4Quantized,

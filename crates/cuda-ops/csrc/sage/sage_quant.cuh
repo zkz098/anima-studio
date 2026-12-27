@@ -1,0 +1,318 @@
+#pragma once
+
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <cuda_runtime.h>
+#include <cstdint>
+
+#include "cp_async.cuh"
+#include "numeric_conversion.cuh"
+#include "reduction_utils.cuh"
+
+namespace sage_quant {
+
+template <typename T>
+__device__ __forceinline__ float convert_to_float(T val) {
+    if constexpr (std::is_same<T, half>::value) {
+        return __half2float(val);
+    } else {
+        return __bfloat162float(val);
+    }
+}
+
+// Compute per-(batch, kv_head) sequence mean km[b, h_k, d] = mean_s(k[b, s, h_k, d]).
+template <uint32_t HEAD_DIM>
+__global__ void compute_k_mean_bshd_bf16_kernel(
+    const nv_bfloat16* __restrict__ k,
+    nv_bfloat16* __restrict__ km,
+    int S,
+    int H_k
+) {
+    int h = blockIdx.x;
+    int b = blockIdx.y;
+    int d = threadIdx.x;
+    if (d >= static_cast<int>(HEAD_DIM)) return;
+
+    const size_t base = static_cast<size_t>(b) * S * H_k * HEAD_DIM + h * HEAD_DIM + d;
+    const size_t stride = static_cast<size_t>(H_k) * HEAD_DIM;
+
+    float sum = 0.0f;
+    for (int s = 0; s < S; ++s) {
+        sum += __bfloat162float(k[base + static_cast<size_t>(s) * stride]);
+    }
+    km[(static_cast<size_t>(b) * H_k + h) * HEAD_DIM + d] =
+        __float2bfloat16_rn(sum / static_cast<float>(S));
+}
+
+template <uint32_t head_dim, uint32_t BLOCK_SIZE, uint32_t num_pack_per_thread = 1, bool sub_mean = false, typename T>
+__global__ void QuantInt8Kernel(
+    const T* __restrict__ input,
+    const T* __restrict__ mean,
+    int8_t* __restrict__ output,
+    float* __restrict__ scale,
+    uint32_t num_tokens,
+    uint32_t stride_bz_input,
+    uint32_t stride_seq_input,
+    uint32_t stride_h_input,
+    uint32_t stride_bz_mean,
+    uint32_t stride_h_mean,
+    uint32_t stride_bz_output,
+    uint32_t stride_seq_output,
+    uint32_t stride_h_output,
+    uint32_t stride_bz_scale,
+    uint32_t stride_h_scale
+) {
+    constexpr uint32_t pack_size = 8;
+    constexpr uint32_t num_threads_per_token = head_dim / pack_size;
+
+    T x_val[num_pack_per_thread][8];
+    T mean_val[8];
+    float x_val_float[num_pack_per_thread][8];
+    float mean_val_float[8];
+
+    uint32_t bx = blockIdx.x;
+    uint32_t head_id = blockIdx.y;
+    uint32_t batch_id = blockIdx.z;
+    uint32_t thread_id = threadIdx.x;
+
+    uint32_t thread_base_token = bx * BLOCK_SIZE + thread_id / num_threads_per_token;
+    const T* input_ptr_base = input + static_cast<size_t>(batch_id) * stride_bz_input
+                            + static_cast<size_t>(head_id) * stride_h_input
+                            + static_cast<size_t>(thread_base_token) * stride_seq_input
+                            + (thread_id % num_threads_per_token) * pack_size;
+    const T* mean_ptr_base = mean + static_cast<size_t>(batch_id) * stride_bz_mean
+                           + static_cast<size_t>(head_id) * stride_h_mean
+                           + (thread_id % num_threads_per_token) * pack_size;
+    int8_t* output_ptr_base = output + static_cast<size_t>(batch_id) * stride_bz_output
+                            + static_cast<size_t>(head_id) * stride_h_output
+                            + static_cast<size_t>(thread_base_token) * stride_seq_output
+                            + (thread_id % num_threads_per_token) * pack_size;
+    float* scale_ptr_base = scale + static_cast<size_t>(batch_id) * stride_bz_scale
+                          + static_cast<size_t>(head_id) * stride_h_scale + bx;
+
+    if constexpr (sub_mean) {
+        *reinterpret_cast<float4*>(&mean_val[0]) = *reinterpret_cast<const float4*>(mean_ptr_base);
+        #pragma unroll
+        for (uint32_t j = 0; j < 8; ++j) {
+            mean_val_float[j] = convert_to_float(mean_val[j]);
+        }
+    }
+
+    constexpr uint32_t iter_stride = BLOCK_SIZE / num_pack_per_thread;
+    for (uint32_t i = 0; i < num_pack_per_thread; ++i) {
+        if (thread_base_token + i * iter_stride < num_tokens) {
+            *reinterpret_cast<float4*>(&x_val[i][0]) =
+                *reinterpret_cast<const float4*>(input_ptr_base + static_cast<size_t>(i * iter_stride) * stride_seq_input);
+            #pragma unroll
+            for (uint32_t j = 0; j < 8; ++j) {
+                x_val_float[i][j] = convert_to_float(x_val[i][j]);
+            }
+            if constexpr (sub_mean) {
+                #pragma unroll
+                for (uint32_t j = 0; j < 8; ++j) {
+                    x_val_float[i][j] -= mean_val_float[j];
+                }
+            }
+        } else {
+            #pragma unroll
+            for (uint32_t j = 0; j < 8; ++j) {
+                x_val_float[i][j] = 0.0f;
+            }
+        }
+    }
+
+    float amax_val = 1e-7f;
+    #pragma unroll
+    for (uint32_t i = 0; i < num_pack_per_thread; ++i) {
+        #pragma unroll
+        for (uint32_t j = 0; j < 8; ++j) {
+            amax_val = fmaxf(amax_val, fabsf(x_val_float[i][j]));
+        }
+    }
+
+    __shared__ float s_amax;
+    const float block_amax_val = vllm::blockReduceMax(amax_val);
+    if (thread_id == 0) {
+        s_amax = block_amax_val;
+        scale_ptr_base[0] = s_amax / 127.0f;
+    }
+    __syncthreads();
+
+    float tmp_scale = 127.0f / s_amax;
+    char4 o_val[num_pack_per_thread][2];
+    #pragma unroll
+    for (uint32_t i = 0; i < num_pack_per_thread; ++i) {
+        #pragma unroll
+        for (uint32_t j = 0; j < 2; ++j) {
+            o_val[i][j] = make_char4(
+                float_to_int8_rn(x_val_float[i][j * 4 + 0] * tmp_scale),
+                float_to_int8_rn(x_val_float[i][j * 4 + 1] * tmp_scale),
+                float_to_int8_rn(x_val_float[i][j * 4 + 2] * tmp_scale),
+                float_to_int8_rn(x_val_float[i][j * 4 + 3] * tmp_scale)
+            );
+        }
+    }
+
+    #pragma unroll
+    for (uint32_t i = 0; i < num_pack_per_thread; ++i) {
+        if (thread_base_token + i * iter_stride < num_tokens) {
+            *reinterpret_cast<float2*>(output_ptr_base + static_cast<size_t>(i * iter_stride) * stride_seq_output) =
+                *reinterpret_cast<float2*>(&o_val[i][0]);
+        }
+    }
+}
+
+template <uint32_t head_dim, uint32_t CTA_SIZE, bool pad_zero = true, typename T>
+__global__ void TransposePadPermuteKernel(
+    const T* __restrict__ input,
+    T* __restrict__ output,
+    uint32_t num_tokens,
+    uint32_t stride_bz_input,
+    uint32_t stride_seq_input,
+    uint32_t stride_h_input,
+    uint32_t stride_bz_output,
+    uint32_t stride_d_output,
+    uint32_t stride_h_output
+) {
+    constexpr uint32_t pack_size = 8;
+    uint32_t num_threads_per_token = head_dim / pack_size;
+    uint32_t num_threads_per_cta = CTA_SIZE / pack_size;
+
+    uint32_t bx = blockIdx.x;
+    uint32_t head_id = blockIdx.y;
+    uint32_t batch_id = blockIdx.z;
+    uint32_t thread_id = threadIdx.x;
+
+    uint32_t thread_base_token = bx * CTA_SIZE + thread_id / num_threads_per_token;
+
+    const T* input_ptr_base = input + static_cast<size_t>(batch_id) * stride_bz_input
+                            + static_cast<size_t>(head_id) * stride_h_input
+                            + static_cast<size_t>(thread_base_token) * stride_seq_input
+                            + (thread_id % num_threads_per_token) * pack_size;
+    T* output_ptr_base = output + static_cast<size_t>(batch_id) * stride_bz_output
+                       + static_cast<size_t>(head_id) * stride_h_output
+                       + bx * CTA_SIZE
+                       + (thread_id % num_threads_per_cta) * pack_size
+                       + static_cast<size_t>(thread_id / num_threads_per_cta) * stride_d_output;
+
+    __shared__ T shared_load[CTA_SIZE][head_dim];
+    __shared__ T shared_store[head_dim][CTA_SIZE];
+
+    uint32_t smem_load_row_base = ((thread_id / num_threads_per_token) / 16) * 16;
+    uint32_t smem_load_row_mod = (thread_id / num_threads_per_token) % 16;
+    uint32_t smem_load_row = smem_load_row_base
+                           + (smem_load_row_mod / 8) * 2
+                           + ((smem_load_row_mod / 2) % 4) * 4
+                           + (smem_load_row_mod % 2);
+
+    constexpr cp_async::SharedMemFillMode fill_mode =
+        pad_zero ? cp_async::SharedMemFillMode::kFillZero : cp_async::SharedMemFillMode::kNoFill;
+    cp_async::pred_load_128b<cp_async::PrefetchMode::kNoPrefetch, fill_mode>(
+        shared_load[smem_load_row] + (thread_id % num_threads_per_token) * pack_size,
+        const_cast<T*>(input_ptr_base),
+        thread_base_token < num_tokens
+    );
+    cp_async::commit_group();
+    cp_async::wait_group<0>();
+    __syncthreads();
+
+    uint32_t smem_row_base = thread_id % CTA_SIZE;
+    uint32_t smem_col_base = thread_id / CTA_SIZE;
+    uint32_t smem_col_stride = head_dim / 8;
+
+    #pragma unroll
+    for (uint32_t i = 0; i < 8; ++i) {
+        shared_store[smem_col_base + i * smem_col_stride][smem_row_base] =
+            shared_load[smem_row_base][smem_col_base + i * smem_col_stride];
+    }
+    __syncthreads();
+
+    *reinterpret_cast<float4*>(output_ptr_base) =
+        *reinterpret_cast<float4*>(&shared_store[thread_id / num_threads_per_cta][(thread_id % num_threads_per_cta) * pack_size]);
+}
+
+template <uint32_t pad_size, typename T>
+__global__ void ScaleFuseQuantKernel(
+    const T* __restrict__ input,
+    int8_t* __restrict__ output,
+    float* __restrict__ scale,
+    float scale_max,
+    uint32_t num_tokens,
+    uint32_t stride_bz_input,
+    uint32_t stride_d_input,
+    uint32_t stride_h_input,
+    uint32_t stride_bz_output,
+    uint32_t stride_d_output,
+    uint32_t stride_h_output,
+    uint32_t stride_bz_scale,
+    uint32_t stride_h_scale
+) {
+    constexpr uint32_t pack_size = 8;
+
+    uint32_t head_id = blockIdx.x;
+    uint32_t batch_id = blockIdx.y;
+    uint32_t d_id = blockIdx.z;
+    uint32_t thread_id = threadIdx.x;
+
+    uint32_t num_threads = blockDim.x;
+    uint32_t gmem_stride = num_threads * pack_size;
+    uint32_t fp8_padded_num_tokens = (num_tokens + 15) / 16 * 16;
+    uint32_t num_iters = fp8_padded_num_tokens / gmem_stride
+                       + ((fp8_padded_num_tokens % gmem_stride) > thread_id * pack_size);
+
+    const T* input_ptr_base = input + static_cast<size_t>(batch_id) * stride_bz_input
+                            + static_cast<size_t>(head_id) * stride_h_input
+                            + static_cast<size_t>(d_id) * stride_d_input
+                            + thread_id * pack_size;
+    int8_t* output_ptr_base = output + static_cast<size_t>(batch_id) * stride_bz_output
+                            + static_cast<size_t>(head_id) * stride_h_output
+                            + static_cast<size_t>(d_id) * stride_d_output
+                            + thread_id * pack_size;
+
+    T x_val[8];
+    float x_val_float[8];
+    uint32_t x_val_fp8[2];
+
+    float max_val = -1e20f;
+    float min_val = 1e20f;
+    for (uint32_t i = 0; i < num_iters; ++i) {
+        *reinterpret_cast<float4*>(&x_val[0]) =
+            *reinterpret_cast<const float4*>(input_ptr_base + static_cast<size_t>(i) * gmem_stride);
+        #pragma unroll
+        for (uint32_t j = 0; j < 8; ++j) {
+            float t = convert_to_float(x_val[j]);
+            max_val = fmaxf(max_val, t);
+            min_val = fminf(min_val, t);
+        }
+    }
+
+    __shared__ float s_amax_val;
+    float block_max = vllm::blockReduceMax(max_val);
+    float block_min = vllm::blockReduceMin(min_val);
+    if (thread_id == 0) {
+        s_amax_val = fmaxf(fmaxf(fabsf(block_max), fabsf(block_min)), 1e-6f);
+        scale[static_cast<size_t>(batch_id) * stride_bz_scale
+            + static_cast<size_t>(head_id) * stride_h_scale + d_id] = s_amax_val / scale_max;
+    }
+    __syncthreads();
+
+    float recp_scale = scale_max / s_amax_val;
+    uint32_t padded_num_tokens = (num_tokens + pad_size - 1) / pad_size * pad_size;
+    num_iters = padded_num_tokens / gmem_stride
+              + ((padded_num_tokens % gmem_stride) > thread_id * pack_size);
+
+    for (uint32_t i = 0; i < num_iters; ++i) {
+        *reinterpret_cast<float4*>(&x_val[0]) =
+            *reinterpret_cast<const float4*>(input_ptr_base + static_cast<size_t>(i) * gmem_stride);
+        #pragma unroll
+        for (uint32_t j = 0; j < 8; ++j) {
+            x_val_float[j] = convert_to_float(x_val[j]) * recp_scale;
+        }
+        floatx4_to_e4m3x4(x_val_fp8, x_val_float, x_val_float + 2);
+        floatx4_to_e4m3x4(x_val_fp8 + 1, x_val_float + 4, x_val_float + 6);
+        *reinterpret_cast<uint2*>(output_ptr_base + static_cast<size_t>(i) * gmem_stride) =
+            *reinterpret_cast<uint2*>(&x_val_fp8[0]);
+    }
+}
+
+}  // namespace sage_quant
