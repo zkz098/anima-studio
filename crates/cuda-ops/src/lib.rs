@@ -7,8 +7,8 @@ mod cuda_impl {
     use candle_core::cuda_backend::CudaStorageSlice;
     use candle_core::cuda_backend::cudarc::driver::DevicePtr;
     use candle_core::{
-        CpuStorage, CudaStorage, CustomOp2, CustomOp3, DType, Device, Layout, Result, Shape,
-        Storage, Tensor, bail,
+        CpuStorage, CudaStorage, CustomOp1, CustomOp2, CustomOp3, DType, Device, Layout, Result,
+        Shape, Storage, Tensor, bail,
     };
     use half::bf16;
 
@@ -368,6 +368,14 @@ mod cuda_impl {
             b: i32,
             h: i32,
             w: i32,
+            stream: *mut c_void,
+        ) -> i32;
+
+        fn anima_rescale_fp8_e4m3_u8(
+            in_u8: *const c_void,
+            out_u8: *mut c_void,
+            ratio: f32,
+            n: usize,
             stream: *mut c_void,
         ) -> i32;
     }
@@ -3157,6 +3165,56 @@ mod cuda_impl {
         Ok((w, h, bytes))
     }
 
+    struct RescaleFp8E4m3Op {
+        ratio: f32,
+    }
+
+    impl CustomOp1 for RescaleFp8E4m3Op {
+        fn name(&self) -> &'static str {
+            "anima_rescale_fp8_e4m3_u8"
+        }
+
+        fn cpu_fwd(&self, _s: &CpuStorage, _l: &Layout) -> Result<(CpuStorage, Shape)> {
+            bail!("anima_rescale_fp8_e4m3_u8 is CUDA-only")
+        }
+
+        fn cuda_fwd(&self, s_in: &CudaStorage, l_in: &Layout) -> Result<(CudaStorage, Shape)> {
+            let n = l_in.shape().elem_count();
+            let dev = s_in.device.clone();
+            let stream = dev.cuda_stream();
+            let out_slice = unsafe { dev.alloc::<u8>(n) }?;
+            let (ip, _gi) = u8_ptr(s_in, l_in, &stream)?;
+            let rc = {
+                let (op, _go) = out_slice.device_ptr(&stream);
+                unsafe {
+                    anima_rescale_fp8_e4m3_u8(
+                        ip as *const c_void,
+                        op as *mut c_void,
+                        self.ratio,
+                        n,
+                        stream.cu_stream() as *mut c_void,
+                    )
+                }
+            };
+            if rc != 0 {
+                bail!("anima_rescale_fp8_e4m3_u8 failed with error code {rc}");
+            }
+            let out_storage = CudaStorage {
+                slice: CudaStorageSlice::U8(out_slice),
+                device: dev,
+            };
+            Ok((out_storage, l_in.shape().clone()))
+        }
+    }
+
+    pub fn rescale_fp8_e4m3_u8(x: &Tensor, ratio: f32) -> Result<Tensor> {
+        if x.dtype() != DType::U8 {
+            bail!("rescale_fp8_e4m3_u8 expected U8 tensor, got {:?}", x.dtype());
+        }
+        let x = x.contiguous()?;
+        x.apply_op1_no_bwd(&RescaleFp8E4m3Op { ratio })
+    }
+
     pub fn sage2pp_bshd_strided_v_bf16(
         q: &Tensor,
         k: &Tensor,
@@ -3531,6 +3589,18 @@ pub fn vae_nchw_to_rgb_u8(x_nchw_bf16: &Tensor) -> Result<(usize, usize, Vec<u8>
     #[cfg(not(feature = "cuda"))]
     {
         let _ = x_nchw_bf16;
+        candle_core::bail!("anima-cuda-ops compiled without `cuda` feature")
+    }
+}
+
+pub fn rescale_fp8_e4m3_u8(x: &Tensor, ratio: f32) -> Result<Tensor> {
+    #[cfg(feature = "cuda")]
+    {
+        return cuda_impl::rescale_fp8_e4m3_u8(x, ratio);
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (x, ratio);
         candle_core::bail!("anima-cuda-ops compiled without `cuda` feature")
     }
 }
@@ -4606,6 +4676,37 @@ mod tests {
             .unwrap_or(0);
         println!("vae_nchw_to_rgb_u8: max_px_diff={max_px_diff}");
         assert!(max_px_diff <= 1);
+
+        // Verify rescale_fp8_e4m3_u8 over all 256 byte values (ratio = 0.64)
+        let all_bytes: Vec<u8> = (0..=255u8).collect();
+        let t_in = Tensor::from_vec(all_bytes.clone(), (256,), &dev)?;
+        let ratio = 0.64f32;
+        let got = rescale_fp8_e4m3_u8(&t_in, ratio)?.to_vec1::<u8>()?;
+        let fp8_to_f32 = |b: u8| -> f32 {
+            let sign = if (b & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
+            let exp = ((b >> 3) & 0x0F) as i32;
+            let mant = (b & 0x07) as f32;
+            if exp == 0 {
+                sign * (mant / 8.0) * 2.0f32.powi(-6)
+            } else if exp == 15 && (b & 0x07) == 7 {
+                f32::NAN
+            } else {
+                sign * (1.0 + mant / 8.0) * 2.0f32.powi(exp - 7)
+            }
+        };
+        for &b in &all_bytes {
+            if (b & 0x7F) == 0x7F {
+                assert_eq!(got[b as usize], b);
+                continue;
+            }
+            let expected_f = fp8_to_f32(b) * ratio;
+            let got_f = fp8_to_f32(got[b as usize]);
+            let err = (got_f - expected_f).abs();
+            // Within half an FP8 E4M3FN ULP at expected_f magnitude
+            let tol = expected_f.abs() * 0.08 + 0.001;
+            assert!(err <= tol, "byte={b:#x} expected={expected_f} got={got_f} err={err}");
+        }
+        println!("rescale_fp8_e4m3_u8: all 256 byte values verified (ratio={ratio})");
         Ok(())
     }
 }

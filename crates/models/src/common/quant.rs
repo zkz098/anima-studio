@@ -153,13 +153,22 @@ impl LinearLayer {
                     if (ratio - 1.0).abs() < 1e-7 {
                         return Ok(t.clone());
                     }
+                    if anima_cuda_ops::cuda_available() && t.device().is_cuda() {
+                        return anima_cuda_ops::rescale_fp8_e4m3_u8(t, ratio);
+                    }
+                    let mut lut = [0u8; 256];
+                    for byte in 0u16..256u16 {
+                        let b = byte as u8;
+                        lut[byte as usize] = if b == 0 || b == 0x80 || (b & 0x7F) == 0x7F {
+                            b
+                        } else {
+                            f32_to_fp8_e4m3(fp8_e4m3_to_f32(b) * ratio)
+                        };
+                    }
                     let shape = t.shape().clone();
                     let dev = t.device();
                     let raw = t.flatten_all()?.to_vec1::<u8>()?;
-                    let scaled: Vec<u8> = raw
-                        .into_iter()
-                        .map(|byte| f32_to_fp8_e4m3(fp8_e4m3_to_f32(byte) * ratio))
-                        .collect();
+                    let scaled: Vec<u8> = raw.into_iter().map(|b| lut[b as usize]).collect();
                     Tensor::from_vec(scaled, shape, dev)
                 };
                 let sa_r = rescale_fp8(sa, *s2a)?;

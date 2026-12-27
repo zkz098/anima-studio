@@ -3130,3 +3130,86 @@ extern "C" int anima_vae_nchw_to_rgb_u8(
     );
     return static_cast<int>(cudaGetLastError());
 }
+
+// ============================================================================
+// Vectorized GPU FP8 E4M3 scale rescaling (zero DtoH/HtoD sync on NVFP4 QKV fusion)
+// ============================================================================
+__global__ void rescale_fp8_e4m3_u8_kernel(
+    const uint8_t* __restrict__ in_u8,
+    uint8_t* __restrict__ out_u8,
+    float ratio,
+    size_t n
+) {
+    size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
+    size_t n_vec = n >> 4;
+    if ((reinterpret_cast<uintptr_t>(in_u8) & 15) == 0 &&
+        (reinterpret_cast<uintptr_t>(out_u8) & 15) == 0) {
+        const uint4* iv = reinterpret_cast<const uint4*>(in_u8);
+        uint4* ov = reinterpret_cast<uint4*>(out_u8);
+        for (size_t i = tid; i < n_vec; i += stride) {
+            uint4 pack = iv[i];
+            const uint8_t* ib = reinterpret_cast<const uint8_t*>(&pack);
+            uint8_t ob[16];
+            #pragma unroll
+            for (int k = 0; k < 16; ++k) {
+                uint8_t b = ib[k];
+                if (b == 0 || b == 0x80 || (b & 0x7F) == 0x7F) {
+                    ob[k] = b;
+                } else {
+                    __nv_fp8_e4m3 q;
+                    *reinterpret_cast<uint8_t*>(&q) = b;
+                    float scaled = static_cast<float>(q) * ratio;
+                    __nv_fp8_e4m3 qo(scaled);
+                    ob[k] = *reinterpret_cast<const uint8_t*>(&qo);
+                }
+            }
+            ov[i] = *reinterpret_cast<const uint4*>(ob);
+        }
+        for (size_t idx = (n_vec << 4) + tid; idx < n; idx += stride) {
+            uint8_t b = in_u8[idx];
+            if (b == 0 || b == 0x80 || (b & 0x7F) == 0x7F) {
+                out_u8[idx] = b;
+            } else {
+                __nv_fp8_e4m3 q;
+                *reinterpret_cast<uint8_t*>(&q) = b;
+                __nv_fp8_e4m3 qo(static_cast<float>(q) * ratio);
+                out_u8[idx] = *reinterpret_cast<const uint8_t*>(&qo);
+            }
+        }
+    } else {
+        for (size_t idx = tid; idx < n; idx += stride) {
+            uint8_t b = in_u8[idx];
+            if (b == 0 || b == 0x80 || (b & 0x7F) == 0x7F) {
+                out_u8[idx] = b;
+            } else {
+                __nv_fp8_e4m3 q;
+                *reinterpret_cast<uint8_t*>(&q) = b;
+                __nv_fp8_e4m3 qo(static_cast<float>(q) * ratio);
+                out_u8[idx] = *reinterpret_cast<const uint8_t*>(&qo);
+            }
+        }
+    }
+}
+
+extern "C" int anima_rescale_fp8_e4m3_u8(
+    const void* in_u8,
+    void* out_u8,
+    float ratio,
+    size_t n,
+    void* stream_ptr
+) {
+    if (n == 0) return 0;
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    size_t n_vec = (n + 15) >> 4;
+    int threads = 256;
+    int blocks = static_cast<int>(min(static_cast<size_t>(4096), (n_vec + threads - 1) / threads));
+    if (blocks < 1) blocks = 1;
+    rescale_fp8_e4m3_u8_kernel<<<blocks, threads, 0, stream>>>(
+        reinterpret_cast<const uint8_t*>(in_u8),
+        reinterpret_cast<uint8_t*>(out_u8),
+        ratio,
+        n
+    );
+    return static_cast<int>(cudaGetLastError());
+}
