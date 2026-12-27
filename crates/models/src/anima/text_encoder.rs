@@ -233,12 +233,15 @@ struct Qwen3Attention {
     n_heads: usize,
     n_kv_heads: usize,
     head_dim: usize,
+    rms_norm_eps: f64,
     q_proj: Linear,
     k_proj: Linear,
     v_proj: Linear,
     o_proj: Linear,
     q_norm: RmsNorm,
+    q_norm_w: Tensor,
     k_norm: RmsNorm,
+    k_norm_w: Tensor,
 }
 
 impl Qwen3Attention {
@@ -246,16 +249,21 @@ impl Qwen3Attention {
         let h = cfg.hidden_size;
         let q_dim = cfg.num_attention_heads * cfg.head_dim;
         let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
+        let q_norm_w = vb.pp("q_norm").get(cfg.head_dim, "weight")?;
+        let k_norm_w = vb.pp("k_norm").get(cfg.head_dim, "weight")?;
         Ok(Self {
             n_heads: cfg.num_attention_heads,
             n_kv_heads: cfg.num_key_value_heads,
             head_dim: cfg.head_dim,
+            rms_norm_eps: cfg.rms_norm_eps,
             q_proj: linear_no_bias(h, q_dim, vb.pp("q_proj"))?,
             k_proj: linear_no_bias(h, kv_dim, vb.pp("k_proj"))?,
             v_proj: linear_no_bias(h, kv_dim, vb.pp("v_proj"))?,
             o_proj: linear_no_bias(q_dim, h, vb.pp("o_proj"))?,
             q_norm: rms_norm(cfg.head_dim, cfg.rms_norm_eps, vb.pp("q_norm"))?,
+            q_norm_w,
             k_norm: rms_norm(cfg.head_dim, cfg.rms_norm_eps, vb.pp("k_norm"))?,
+            k_norm_w,
         })
     }
 
@@ -271,20 +279,50 @@ impl Qwen3Attention {
             .q_proj
             .forward(x)?
             .reshape((b, s, self.n_heads, self.head_dim))?;
-        let q = self.q_norm.forward(&q)?.transpose(1, 2)?.contiguous()?;
-
         let k = self
             .k_proj
             .forward(x)?
             .reshape((b, s, self.n_kv_heads, self.head_dim))?;
-        let k = self.k_norm.forward(&k)?.transpose(1, 2)?.contiguous()?;
-
         let v = self
             .v_proj
             .forward(x)?
-            .reshape((b, s, self.n_kv_heads, self.head_dim))?
-            .transpose(1, 2)?
-            .contiguous()?;
+            .reshape((b, s, self.n_kv_heads, self.head_dim))?;
+        let scale = (self.head_dim as f64).powf(-0.5);
+
+        // Zero-transpose [B, S, H, D] FA2 fast path with native GQA (zero repeat_kv, zero causal mask!).
+        if b == 1 && anima_cuda_ops::supports_flash_attn_bshd(&q) {
+            let cos_s = cos.narrow(0, 0, 1)?;
+            let sin_s = sin.narrow(0, 0, 1)?;
+            let q = anima_cuda_ops::fused_rmsnorm_rope_3d_bshd_bf16(
+                &q,
+                &self.q_norm_w,
+                &cos_s,
+                &sin_s,
+                self.n_heads,
+                self.head_dim,
+                self.n_heads * self.head_dim,
+                0,
+                self.rms_norm_eps as f32,
+            )?;
+            let k = anima_cuda_ops::fused_rmsnorm_rope_3d_bshd_bf16(
+                &k,
+                &self.k_norm_w,
+                &cos_s,
+                &sin_s,
+                self.n_kv_heads,
+                self.head_dim,
+                self.n_kv_heads * self.head_dim,
+                0,
+                self.rms_norm_eps as f32,
+            )?;
+            let out = anima_cuda_ops::flash_attn_fa2_bshd(&q, &k, &v, scale as f32, true)?;
+            let out = out.reshape((b, s, self.n_heads * self.head_dim))?;
+            return self.o_proj.forward(&out);
+        }
+
+        let q = self.q_norm.forward(&q)?.transpose(1, 2)?.contiguous()?;
+        let k = self.k_norm.forward(&k)?.transpose(1, 2)?.contiguous()?;
+        let v = v.transpose(1, 2)?.contiguous()?;
 
         let q = apply_rotary_pos_emb(&q, cos, sin)?;
         let k = apply_rotary_pos_emb(&k, cos, sin)?;
@@ -293,7 +331,6 @@ impl Qwen3Attention {
         let k = repeat_kv(&k, n_rep)?;
         let v = repeat_kv(&v, n_rep)?;
 
-        let scale = (self.head_dim as f64).powf(-0.5);
         let out = if anima_cuda_ops::supports_flash_attn(&q) {
             anima_cuda_ops::flash_attn_bf16(&q, &k, &v, scale as f32, true)?
         } else {
@@ -439,7 +476,15 @@ impl Qwen3TextEncoder {
         let (b, s) = input_ids.dims2()?;
         let mut x = self.embed_tokens.forward(input_ids)?;
         let (cos, sin) = self.rope.forward(b, s, x.device(), self.dtype)?;
-        let mask = Self::build_causal_mask(s, self.dtype, x.device())?;
+        let use_fa2 = anima_cuda_ops::cuda_available()
+            && x.device().is_cuda()
+            && self.dtype == DType::BF16
+            && anima_cuda_ops::selected_attn_backend() != anima_cuda_ops::AttnBackend::Sdpa;
+        let mask = if use_fa2 {
+            None
+        } else {
+            Self::build_causal_mask(s, self.dtype, x.device())?
+        };
 
         for layer in &self.layers {
             x = layer.forward(x, &cos, &sin, mask.as_ref())?;

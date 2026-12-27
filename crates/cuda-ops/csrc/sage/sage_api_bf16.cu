@@ -28,9 +28,6 @@ struct SageScratch {
     float* k_scale = nullptr;
     size_t k_scale_cap = 0;
 
-    nv_bfloat16* v_t = nullptr;
-    size_t v_t_cap = 0;
-
     int8_t* v_fp8 = nullptr;
     size_t v_fp8_cap = 0;
 
@@ -69,7 +66,6 @@ struct SageScratch {
             && ensure_buf(&q_scale, &q_scale_cap, n_qs)
             && ensure_buf(&k_int8, &k_int8_cap, n_k)
             && ensure_buf(&k_scale, &k_scale_cap, n_ks)
-            && ensure_buf(&v_t, &v_t_cap, n_vt)
             && ensure_buf(&v_fp8, &v_fp8_cap, n_vt)
             && ensure_buf(&v_scale, &v_scale_cap, n_vs);
     }
@@ -109,10 +105,10 @@ void launch_sage2pp_impl(
     const uint32_t n_k_scales = (static_cast<uint32_t>(Sk) + CTA_K - 1) / CTA_K;
     const uint32_t num_kv_groups = static_cast<uint32_t>(H / H_k);
 
-    // 1. K mean for smooth_k: km[B, H_k, D]
+    // 1. Parallel K mean for smooth_k: km[B, H_k, D]
     {
         dim3 grid(H_k, B);
-        dim3 block(HEAD_DIM);
+        dim3 block(HEAD_DIM, 4);
         sage_quant::compute_k_mean_bshd_bf16_kernel<HEAD_DIM><<<grid, block, 0, stream>>>(
             k_ptr, sc.km, Sk, H_k
         );
@@ -152,7 +148,21 @@ void launch_sage2pp_impl(
         );
     }
 
-    // 4. Transpose + pad64 + FP8 permute V (supports strided packed QKV via v_row_stride / v_col_offset)
+    // 4. Per-channel V scale directly from BSHD (scale_max = 2.25f for fp32+fp16 PV accumulator)
+    {
+        dim3 grid(H_k, B);
+        dim3 block(HEAD_DIM, 4);
+        sage_quant::compute_v_scale_bshd_bf16_kernel<HEAD_DIM><<<grid, block, 0, stream>>>(
+            v_ptr + v_col_offset,
+            sc.v_scale,
+            Sk,
+            H_k,
+            static_cast<uint32_t>(v_row_stride),
+            2.25f
+        );
+    }
+
+    // 5. Fused transpose + pad64 + permute + FP8 quantize V directly into sc.v_fp8 (zero BF16 v_t round-trip!)
     {
         dim3 grid(padded_k / CTA_K, H_k, B);
         dim3 block(CTA_K * (HEAD_DIM / 8));
@@ -162,29 +172,14 @@ void launch_sage2pp_impl(
         const uint32_t out_stride_h = padded_k;
         const uint32_t out_stride_d = static_cast<uint32_t>(H_k) * padded_k;
         const uint32_t out_stride_bz = HEAD_DIM * out_stride_d;
-        sage_quant::TransposePadPermuteKernel<HEAD_DIM, CTA_K, true, nv_bfloat16><<<grid, block, 0, stream>>>(
+        sage_quant::TransposePadPermuteQuantFp8Kernel<HEAD_DIM, CTA_K, true, nv_bfloat16><<<grid, block, 0, stream>>>(
             v_ptr + v_col_offset,
-            sc.v_t,
+            sc.v_scale,
+            sc.v_fp8,
             static_cast<uint32_t>(Sk),
             in_stride_bz, in_stride_seq, in_stride_h,
-            out_stride_bz, out_stride_d, out_stride_h
-        );
-    }
-
-    // 5. Per-channel FP8 quantize V (scale_max = 2.25f for fp32+fp16 PV accumulator)
-    {
-        dim3 grid(H_k, B, HEAD_DIM);
-        dim3 block(256);
-        const uint32_t stride_h = padded_k;
-        const uint32_t stride_d = static_cast<uint32_t>(H_k) * padded_k;
-        const uint32_t stride_bz = HEAD_DIM * stride_d;
-        sage_quant::ScaleFuseQuantKernel<64, nv_bfloat16><<<grid, block, 0, stream>>>(
-            sc.v_t, sc.v_fp8, sc.v_scale,
-            2.25f,
-            static_cast<uint32_t>(Sk),
-            stride_bz, stride_d, stride_h,
-            stride_bz, stride_d, stride_h,
-            static_cast<uint32_t>(H_k) * HEAD_DIM, HEAD_DIM
+            out_stride_bz, out_stride_d, out_stride_h,
+            static_cast<uint32_t>(H_k)
         );
     }
 

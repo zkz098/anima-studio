@@ -142,22 +142,33 @@ fn main() -> Result<()> {
             true
         },
     )?;
+    #[cfg(feature = "cuda")]
+    device.synchronize()?;
     drop(dit);
     println!("sampling completed in {:.2}s", t0.elapsed().as_secs_f32());
 
-    // 3. Decode latent with Wan2.1 16ch VAE.
+    // 3. Decode latent with Wan2.1 16ch VAE (GPU NCHW->U8 postprocess + separate timing).
     let vae_path = models_dir.join("vae").join(&vae_name);
-    let t0 = Instant::now();
+    let t_vae_load = Instant::now();
     println!("loading Wan2.1 VAE: {}", vae_path.display());
     let vae = Wan21VaeDecoder::from_safetensors(&vae_path, &device, dtype)?;
+    let vae_load_s = t_vae_load.elapsed().as_secs_f32();
+    let t_vae_dec = Instant::now();
     let latent_fmt = Wan21LatentFormat::default();
     let latent_unscaled = latent_fmt.process_out(&latent)?;
-    let image = vae.decode_to_image(&latent_unscaled, None)?;
-    save_image_tensor(&image, &out_path)?;
+    let (img_w, img_h, rgb_bytes) = vae.decode_to_rgb_u8(&latent_unscaled, None)?;
+    #[cfg(feature = "cuda")]
+    device.synchronize()?;
+    let vae_dec_s = t_vae_dec.elapsed().as_secs_f32();
+    let t_save = Instant::now();
+    let rgb = RgbImage::from_raw(img_w as u32, img_h as u32, rgb_bytes)
+        .ok_or_else(|| anyhow::anyhow!("invalid RGB u8 buffer size for {img_w}x{img_h}"))?;
+    rgb.save(&out_path)?;
+    let save_s = t_save.elapsed().as_secs_f32();
+    let _ = save_image_tensor;
     println!(
-        "decoded & saved {} in {:.2}s (total {:.2}s)",
+        "VAE load={vae_load_s:.2}s decode={vae_dec_s:.2}s save={save_s:.2}s | saved {} (total {:.2}s)",
         out_path.display(),
-        t0.elapsed().as_secs_f32(),
         total_t0.elapsed().as_secs_f32()
     );
     Ok(())

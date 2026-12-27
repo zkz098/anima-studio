@@ -369,14 +369,68 @@ impl DiTAttention {
         b_sq: (usize, usize),
     ) -> Result<Tensor> {
         let (b, sq) = b_sq;
+        let inner = self.n_heads * self.head_dim;
+        let scale = (self.head_dim as f64).powf(-0.5) as f32;
+
+        // Fast fused N=6144 QKV GEMM path when NVFP4 Q/K/V weights were unified at load time.
+        if std::env::var_os("ANIMA_NO_NVFP4_FUSED_QKV").is_none()
+            && let Some(ref qkv_layer) = self.qkv_fused
+            && let Some((wqkv, wqkvs, s2qkv)) = qkv_layer.nvfp4_parts()
+            && anima_cuda_ops::cuda_available()
+            && x.device().is_cuda()
+            && x.dtype() == DType::BF16
+            && matches!(
+                anima_cuda_ops::selected_attn_backend(),
+                anima_cuda_ops::AttnBackend::Sage | anima_cuda_ops::AttnBackend::Fa2
+            )
+            && matches!(self.head_dim, 64 | 128)
+            && inner % 8 == 0
+        {
+            let qkv = anima_cuda_ops::adaln_nvfp4_linear_packed(
+                x, mod_sum, wqkv, wqkvs, s2qkv, 1e-6, &[b, sq],
+            )?; // [B, S, 3*inner]
+            let (cos, sin) = rope;
+            let q = anima_cuda_ops::fused_rmsnorm_rope_3d_bshd_bf16(
+                &qkv,
+                &self.q_norm_w,
+                cos,
+                sin,
+                self.n_heads,
+                self.head_dim,
+                3 * inner,
+                0,
+                1e-6,
+            )?;
+            let k = anima_cuda_ops::fused_rmsnorm_rope_3d_bshd_bf16(
+                &qkv,
+                &self.k_norm_w,
+                cos,
+                sin,
+                self.n_heads,
+                self.head_dim,
+                3 * inner,
+                inner,
+                1e-6,
+            )?;
+            let out = anima_cuda_ops::attn_bshd_strided_v_auto(
+                &q,
+                &k,
+                &qkv,
+                3 * inner,
+                2 * inner,
+                scale,
+                false,
+            )?;
+            let out = out.reshape((b, sq, inner))?;
+            return self.output_proj.forward(&out);
+        }
+
         let (wq, wqs, s2q) = self.q_proj.nvfp4_parts().expect("NVFP4 q_proj");
         let (wk, wks, s2k) = self.k_proj.nvfp4_parts().expect("NVFP4 k_proj");
         let (wv, wvs, s2v) = self.v_proj.nvfp4_parts().expect("NVFP4 v_proj");
         let (q_lin, k_lin, v_lin) = anima_cuda_ops::adaln_nvfp4_qkv_packed(
             x, mod_sum, wq, wqs, s2q, wk, wks, s2k, wv, wvs, s2v, 1e-6, b, sq,
         )?;
-        let inner = self.n_heads * self.head_dim;
-        let scale = (self.head_dim as f64).powf(-0.5) as f32;
         let q_bshd = q_lin.reshape((b, sq, self.n_heads, self.head_dim))?;
         let k_bshd = k_lin.reshape((b, sq, self.n_heads, self.head_dim))?;
         let v_bshd = v_lin.reshape((b, sq, self.n_heads, self.head_dim))?;
@@ -803,32 +857,36 @@ impl DiTBlock {
                         .reshape((b, t, h, w, d))?
                 }
             };
-            x = anima_cuda_ops::fused_residual_gate_packed_bf16(&x, &sa_out, &mod_sa)?;
 
-            // 2. Cross-Attention (uses cached K/V when available + packed modulation)
+            // 2. Fused SA ResidualGate + CA AdaLN -> Cross-Attention
             let mod_ca = self
                 .adaln_cross_attn
                 .forward_from_silu(emb_silu)?
                 .broadcast_add(adaln_lora)?
                 .reshape((b * t, 3 * d))?;
-            let ca_out = if let Some((wq, wqs, s2q)) = self.cross_attn.q_proj.nvfp4_parts() {
-                let q_pre = anima_cuda_ops::adaln_nvfp4_linear_packed(
-                    &x, &mod_ca, wq, wqs, s2q, 1e-6, &[b, sq],
+            let (x_after_sa, ca_out) = if let Some((wq, wqs, s2q)) = self.cross_attn.q_proj.nvfp4_parts() {
+                let (x_new, q_pre) = anima_cuda_ops::residual_gate_adaln_nvfp4_linear_packed(
+                    &x, &sa_out, &mod_sa, &mod_ca, wq, wqs, s2q, 1e-6, &[b, sq],
                 )?;
-                self.cross_attn
+                let out = self
+                    .cross_attn
                     .forward_with_prequant(
-                        &x,
+                        &x_new,
                         Some(q_pre),
                         Some(crossattn_emb),
                         cached_cross_kv,
                         None,
                         (b, sq),
                     )?
-                    .reshape((b, t, h, w, d))?
+                    .reshape((b, t, h, w, d))?;
+                (x_new, out)
             } else {
-                let ca_in = anima_cuda_ops::fused_adaln_layernorm_packed_bf16(&x, &mod_ca, 1e-6)?
-                    .reshape((b, sq, d))?;
-                self.cross_attn
+                let (x_new, ca_in) = anima_cuda_ops::residual_gate_adaln_layernorm_packed_bf16(
+                    &x, &sa_out, &mod_sa, &mod_ca, 1e-6,
+                )?;
+                let ca_in = ca_in.reshape((b, sq, d))?;
+                let out = self
+                    .cross_attn
                     .forward_with_prequant(
                         &ca_in,
                         None,
@@ -837,19 +895,22 @@ impl DiTBlock {
                         None,
                         (b, sq),
                     )?
-                    .reshape((b, t, h, w, d))?
+                    .reshape((b, t, h, w, d))?;
+                (x_new, out)
             };
-            x = anima_cuda_ops::fused_residual_gate_packed_bf16(&x, &ca_out, &mod_ca)?;
+            x = x_after_sa;
 
-            // 3. MLP (AdaLN -> NVFP4 -> layer1 -> fused GELU -> NVFP4 -> layer2)
+            // 3. Fused CA ResidualGate + MLP AdaLN -> MLP (layer1 -> fused GELU -> layer2)
             let mod_mlp = self
                 .adaln_mlp
                 .forward_from_silu(emb_silu)?
                 .broadcast_add(adaln_lora)?
                 .reshape((b * t, 3 * d))?;
-            let mlp_out = if let Some((w1, w1s, s2_1)) = self.mlp.layer1.nvfp4_parts() {
-                let h_pre = anima_cuda_ops::adaln_nvfp4_linear_packed(
+            let (x_after_ca, mlp_out) = if let Some((w1, w1s, s2_1)) = self.mlp.layer1.nvfp4_parts() {
+                let (x_new, h_pre) = anima_cuda_ops::residual_gate_adaln_nvfp4_linear_packed(
                     &x,
+                    &ca_out,
+                    &mod_ca,
                     &mod_mlp,
                     w1,
                     w1s,
@@ -857,12 +918,16 @@ impl DiTBlock {
                     1e-6,
                     &[b, t, h, w],
                 )?;
-                self.mlp.layer2.forward_after_gelu(&h_pre)?
+                let out = self.mlp.layer2.forward_after_gelu(&h_pre)?;
+                (x_new, out)
             } else {
-                let mlp_in = anima_cuda_ops::fused_adaln_layernorm_packed_bf16(&x, &mod_mlp, 1e-6)?;
-                self.mlp.forward(&mlp_in)?
+                let (x_new, mlp_in) = anima_cuda_ops::residual_gate_adaln_layernorm_packed_bf16(
+                    &x, &ca_out, &mod_ca, &mod_mlp, 1e-6,
+                )?;
+                let out = self.mlp.forward(&mlp_in)?;
+                (x_new, out)
             };
-            return anima_cuda_ops::fused_residual_gate_packed_bf16(&x, &mlp_out, &mod_mlp);
+            return anima_cuda_ops::fused_residual_gate_packed_bf16(&x_after_ca, &mlp_out, &mod_mlp);
         }
 
         // Non-CUDA fallback path

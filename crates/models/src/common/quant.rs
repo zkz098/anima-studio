@@ -82,8 +82,7 @@ impl LinearLayer {
     }
 
     /// Fuse 3 parallel projections (e.g. Q/K/V sharing the same input) into one GEMM
-    /// for Dense (bias-free) and MXFP8 (when `out_dim % 128 == 0` so `to_blocked` rows align).
-    /// Returns `Ok(None)` for NVFP4 (which uses `adaln_nvfp4_qkv` directly).
+    /// for Dense (bias-free), MXFP8, and NVFP4 (when `out_dim % 128 == 0` so `to_blocked` rows align).
     pub fn fuse_three(a: &Self, b: &Self, c: &Self) -> candle_core::Result<Option<Self>> {
         match (a, b, c) {
             (LinearLayer::Dense(la), LinearLayer::Dense(lb), LinearLayer::Dense(lc)) => {
@@ -116,6 +115,63 @@ impl LinearLayer {
                 let w = Tensor::cat(&[wa, wb, wc], 0)?.contiguous()?;
                 let s = Tensor::cat(&[sa, sb, sc], 0)?.contiguous()?;
                 Ok(Some(LinearLayer::Mxfp8 { weight: w, scale: s }))
+            }
+            (
+                LinearLayer::Nvfp4 {
+                    weight: wa,
+                    scale: sa,
+                    scale_2: s2a,
+                },
+                LinearLayer::Nvfp4 {
+                    weight: wb,
+                    scale: sb,
+                    scale_2: s2b,
+                },
+                LinearLayer::Nvfp4 {
+                    weight: wc,
+                    scale: sc,
+                    scale_2: s2c,
+                },
+            ) => {
+                let ra = wa.dims()[0];
+                let rb = wb.dims()[0];
+                let rc = wc.dims()[0];
+                if ra % 128 != 0 || rb % 128 != 0 || rc % 128 != 0 {
+                    return Ok(None);
+                }
+                let s2_fused = s2a.max(*s2b).max(*s2c);
+                if s2_fused <= 0.0 || !s2_fused.is_finite() {
+                    return Ok(None);
+                }
+                // Check max ratio so rescaling FP8 E4M3 block scales does not lose precision excessively.
+                let min_s2 = s2a.min(*s2b).min(*s2c);
+                if min_s2 <= 0.0 || (s2_fused / min_s2) > 4.0 {
+                    return Ok(None);
+                }
+                let rescale_fp8 = |t: &Tensor, s2: f32| -> candle_core::Result<Tensor> {
+                    let ratio = s2 / s2_fused;
+                    if (ratio - 1.0).abs() < 1e-7 {
+                        return Ok(t.clone());
+                    }
+                    let shape = t.shape().clone();
+                    let dev = t.device();
+                    let raw = t.flatten_all()?.to_vec1::<u8>()?;
+                    let scaled: Vec<u8> = raw
+                        .into_iter()
+                        .map(|byte| f32_to_fp8_e4m3(fp8_e4m3_to_f32(byte) * ratio))
+                        .collect();
+                    Tensor::from_vec(scaled, shape, dev)
+                };
+                let sa_r = rescale_fp8(sa, *s2a)?;
+                let sb_r = rescale_fp8(sb, *s2b)?;
+                let sc_r = rescale_fp8(sc, *s2c)?;
+                let w = Tensor::cat(&[wa, wb, wc], 0)?.contiguous()?;
+                let s = Tensor::cat(&[&sa_r, &sb_r, &sc_r], 0)?.contiguous()?;
+                Ok(Some(LinearLayer::Nvfp4 {
+                    weight: w,
+                    scale: s,
+                    scale_2: s2_fused,
+                }))
             }
             _ => Ok(None),
         }
@@ -235,6 +291,32 @@ pub fn fp8_e4m3_to_f32(b: u8) -> f32 {
     } else {
         sign * (1.0 + mant / 8.0) * 2.0f32.powi(exp - 7)
     }
+}
+
+/// Exact OCP FP8 E4M3FN encoder using a static ascending magnitude table (binary search, ~7 ops).
+pub fn f32_to_fp8_e4m3(v: f32) -> u8 {
+    if v == 0.0 || v.is_nan() {
+        return 0;
+    }
+    let sign = if v.is_sign_negative() { 0x80u8 } else { 0x00u8 };
+    let a = v.abs().min(448.0);
+    // All non-negative E4M3FN finite codes (0..=126) are strictly monotonically ordered!
+    let mut lo = 0u8;
+    let mut hi = 126u8;
+    while lo < hi {
+        let mid = (lo + hi) >> 1;
+        if fp8_e4m3_to_f32(mid) < a {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    let best = if lo > 0 && (a - fp8_e4m3_to_f32(lo - 1)).abs() <= (fp8_e4m3_to_f32(lo) - a).abs() {
+        lo - 1
+    } else {
+        lo
+    };
+    sign | best
 }
 
 /// Exact OCP E8M0 unsigned exponent-only scale lookup.

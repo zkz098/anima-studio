@@ -325,6 +325,51 @@ mod cuda_impl {
             apply_silu: i32,
             stream: *mut c_void,
         ) -> i32;
+
+        fn anima_residual_gate_adaln_layernorm_packed_bf16(
+            x: *const c_void,
+            y: *const c_void,
+            mod_prev: *const c_void,
+            mod_next: *const c_void,
+            out_x: *mut c_void,
+            out_norm: *mut c_void,
+            g: i32,
+            s: i32,
+            d: i32,
+            mod_prev_stride: i32,
+            mod_next_stride: i32,
+            eps: f32,
+            stream: *mut c_void,
+        ) -> i32;
+
+        fn anima_residual_gate_adaln_nvfp4_linear_packed_bf16(
+            x: *const c_void,
+            y: *const c_void,
+            mod_prev: *const c_void,
+            mod_next: *const c_void,
+            w_fp4: *const c_void,
+            w_scale_blocked: *const c_void,
+            w_scale_2: f32,
+            out_x: *mut c_void,
+            out_lin: *mut c_void,
+            g: i32,
+            s: i32,
+            n: i32,
+            k: i32,
+            mod_prev_stride: i32,
+            mod_next_stride: i32,
+            eps: f32,
+            stream: *mut c_void,
+        ) -> i32;
+
+        fn anima_vae_nchw_to_rgb_u8(
+            in_nchw_bf16: *const c_void,
+            out_nhwc_u8: *mut c_void,
+            b: i32,
+            h: i32,
+            w: i32,
+            stream: *mut c_void,
+        ) -> i32;
     }
 
     pub struct CudaGraphExec {
@@ -2782,6 +2827,336 @@ mod cuda_impl {
         x.apply_op2_no_bwd(&g, &FusedChannelRmsNormOp { b, c, hw, apply_silu })
     }
 
+    struct ResidualGateAdalnPackedOp<'a> {
+        mod_next: &'a Tensor,
+        g: usize,
+        s: usize,
+        d: usize,
+        mod_prev_stride: usize,
+        mod_next_stride: usize,
+        eps: f32,
+    }
+
+    impl CustomOp3 for ResidualGateAdalnPackedOp<'_> {
+        fn name(&self) -> &'static str {
+            "anima_residual_gate_adaln_layernorm_packed_bf16"
+        }
+
+        fn cpu_fwd(
+            &self,
+            _s1: &CpuStorage,
+            _l1: &Layout,
+            _s2: &CpuStorage,
+            _l2: &Layout,
+            _s3: &CpuStorage,
+            _l3: &Layout,
+        ) -> Result<(CpuStorage, Shape)> {
+            bail!("anima_residual_gate_adaln_layernorm_packed_bf16 is CUDA-only")
+        }
+
+        fn cuda_fwd(
+            &self,
+            s_x: &CudaStorage,
+            l_x: &Layout,
+            s_y: &CudaStorage,
+            l_y: &Layout,
+            s_mp: &CudaStorage,
+            l_mp: &Layout,
+        ) -> Result<(CudaStorage, Shape)> {
+            let m = self.g * self.s;
+            let (mn_s, mn_l) = self.mod_next.storage_and_layout();
+            let Storage::Cuda(mnc) = &*mn_s else {
+                bail!("residual_gate_adaln_layernorm_packed requires CUDA mod_next");
+            };
+            let dev = s_x.device.clone();
+            let stream = dev.cuda_stream();
+            let out_slice = unsafe { dev.alloc::<bf16>(2 * m * self.d) }?;
+            let (xp, _gx) = bf16_ptr(s_x, l_x, &stream)?;
+            let (yp, _gy) = bf16_ptr(s_y, l_y, &stream)?;
+            let (mpp, _gmp) = bf16_ptr(s_mp, l_mp, &stream)?;
+            let (mnp, _gmn) = bf16_ptr(mnc, mn_l, &stream)?;
+            let rc = {
+                let (op_base, _go) = out_slice.device_ptr(&stream);
+                let plane_bytes = (m * self.d * 2) as u64;
+                unsafe {
+                    anima_residual_gate_adaln_layernorm_packed_bf16(
+                        xp as *const c_void,
+                        yp as *const c_void,
+                        mpp as *const c_void,
+                        mnp as *const c_void,
+                        op_base as *mut c_void,
+                        (op_base + plane_bytes) as *mut c_void,
+                        self.g as i32,
+                        self.s as i32,
+                        self.d as i32,
+                        self.mod_prev_stride as i32,
+                        self.mod_next_stride as i32,
+                        self.eps,
+                        stream.cu_stream() as *mut c_void,
+                    )
+                }
+            };
+            if rc != 0 {
+                bail!("anima_residual_gate_adaln_layernorm_packed_bf16 failed with error code {rc}");
+            }
+            let out_storage = CudaStorage {
+                slice: CudaStorageSlice::BF16(out_slice),
+                device: dev,
+            };
+            Ok((out_storage, Shape::from_dims(&[2, m, self.d])))
+        }
+    }
+
+    pub fn residual_gate_adaln_layernorm_packed_bf16(
+        x: &Tensor,
+        y: &Tensor,
+        mod_prev: &Tensor,
+        mod_next: &Tensor,
+        eps: f32,
+    ) -> Result<(Tensor, Tensor)> {
+        let orig_shape = x.shape().clone();
+        let x_dims = x.dims();
+        let d = x_dims[x_dims.len() - 1];
+        let (g, mod_prev_stride) = mod_prev.dims2()?;
+        let (g2, mod_next_stride) = mod_next.dims2()?;
+        let total = x.elem_count();
+        if g == 0
+            || g != g2
+            || d == 0
+            || mod_prev_stride < 3 * d
+            || mod_next_stride < 2 * d
+            || total % (g * d) != 0
+            || y.shape() != x.shape()
+        {
+            bail!(
+                "residual_gate_adaln_layernorm_packed_bf16 shape mismatch: x={:?}, y={:?}, mp={:?}, mn={:?}",
+                x.shape(),
+                y.shape(),
+                mod_prev.shape(),
+                mod_next.shape()
+            );
+        }
+        let s = total / (g * d);
+        let x = x.contiguous()?;
+        let y = y.contiguous()?;
+        let mod_prev = mod_prev.contiguous()?;
+        let mod_next = mod_next.contiguous()?;
+        let packed = x.apply_op3_no_bwd(
+            &y,
+            &mod_prev,
+            &ResidualGateAdalnPackedOp {
+                mod_next: &mod_next,
+                g,
+                s,
+                d,
+                mod_prev_stride,
+                mod_next_stride,
+                eps,
+            },
+        )?;
+        let out_x = packed.narrow(0, 0, 1)?.reshape(orig_shape.clone())?;
+        let out_norm = packed.narrow(0, 1, 1)?.reshape(orig_shape)?;
+        Ok((out_x, out_norm))
+    }
+
+    struct ResidualGateAdalnNvfp4LinearPackedOp<'a> {
+        mod_next: &'a Tensor,
+        w_fp4: &'a Tensor,
+        w_scale: &'a Tensor,
+        scale_2: f32,
+        g: usize,
+        s: usize,
+        k: usize,
+        mod_prev_stride: usize,
+        mod_next_stride: usize,
+        eps: f32,
+    }
+
+    impl CustomOp3 for ResidualGateAdalnNvfp4LinearPackedOp<'_> {
+        fn name(&self) -> &'static str {
+            "anima_residual_gate_adaln_nvfp4_linear_packed_bf16"
+        }
+
+        fn cpu_fwd(
+            &self,
+            _s1: &CpuStorage,
+            _l1: &Layout,
+            _s2: &CpuStorage,
+            _l2: &Layout,
+            _s3: &CpuStorage,
+            _l3: &Layout,
+        ) -> Result<(CpuStorage, Shape)> {
+            bail!("anima_residual_gate_adaln_nvfp4_linear_packed_bf16 is CUDA-only")
+        }
+
+        fn cuda_fwd(
+            &self,
+            s_x: &CudaStorage,
+            l_x: &Layout,
+            s_y: &CudaStorage,
+            l_y: &Layout,
+            s_mp: &CudaStorage,
+            l_mp: &Layout,
+        ) -> Result<(CudaStorage, Shape)> {
+            let m = self.g * self.s;
+            let (mn_s, mn_l) = self.mod_next.storage_and_layout();
+            let (ws_s, ws_l) = self.w_fp4.storage_and_layout();
+            let (wss_s, wss_l) = self.w_scale.storage_and_layout();
+            let (Storage::Cuda(mnc), Storage::Cuda(wc), Storage::Cuda(wsc)) =
+                (&*mn_s, &*ws_s, &*wss_s)
+            else {
+                bail!("residual_gate_adaln_nvfp4_linear_packed requires CUDA tensors");
+            };
+            let n = ws_l.dims()[0];
+            let dev = s_x.device.clone();
+            let stream = dev.cuda_stream();
+            let out_slice = unsafe { dev.alloc::<bf16>(m * (self.k + n)) }?;
+            let (xp, _gx) = bf16_ptr(s_x, l_x, &stream)?;
+            let (yp, _gy) = bf16_ptr(s_y, l_y, &stream)?;
+            let (mpp, _gmp) = bf16_ptr(s_mp, l_mp, &stream)?;
+            let (mnp, _gmn) = bf16_ptr(mnc, mn_l, &stream)?;
+            let (wp, _gw) = u8_ptr(wc, ws_l, &stream)?;
+            let (wsp, _gws) = u8_ptr(wsc, wss_l, &stream)?;
+
+            let rc = {
+                let (op_base, _go) = out_slice.device_ptr(&stream);
+                let x_bytes = (m * self.k * 2) as u64;
+                unsafe {
+                    anima_residual_gate_adaln_nvfp4_linear_packed_bf16(
+                        xp as *const c_void,
+                        yp as *const c_void,
+                        mpp as *const c_void,
+                        mnp as *const c_void,
+                        wp as *const c_void,
+                        wsp as *const c_void,
+                        self.scale_2,
+                        op_base as *mut c_void,
+                        (op_base + x_bytes) as *mut c_void,
+                        self.g as i32,
+                        self.s as i32,
+                        n as i32,
+                        self.k as i32,
+                        self.mod_prev_stride as i32,
+                        self.mod_next_stride as i32,
+                        self.eps,
+                        stream.cu_stream() as *mut c_void,
+                    )
+                }
+            };
+            if rc != 0 {
+                bail!(
+                    "anima_residual_gate_adaln_nvfp4_linear_packed_bf16 failed with error code {rc}"
+                );
+            }
+            let out_storage = CudaStorage {
+                slice: CudaStorageSlice::BF16(out_slice),
+                device: dev,
+            };
+            Ok((out_storage, Shape::from_dims(&[m * (self.k + n)])))
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn residual_gate_adaln_nvfp4_linear_packed(
+        x: &Tensor,
+        y: &Tensor,
+        mod_prev: &Tensor,
+        mod_next: &Tensor,
+        w_fp4: &Tensor,
+        w_scale_blocked: &Tensor,
+        w_scale_2: f32,
+        eps: f32,
+        leading_dims: &[usize],
+    ) -> Result<(Tensor, Tensor)> {
+        let orig_shape = x.shape().clone();
+        let x_dims = x.dims();
+        let k = x_dims[x_dims.len() - 1];
+        let (g, mod_prev_stride) = mod_prev.dims2()?;
+        let (g2, mod_next_stride) = mod_next.dims2()?;
+        let total = x.elem_count();
+        if g == 0
+            || g != g2
+            || k == 0
+            || mod_prev_stride < 3 * k
+            || mod_next_stride < 2 * k
+            || total % (g * k) != 0
+            || y.shape() != x.shape()
+        {
+            bail!(
+                "residual_gate_adaln_nvfp4_linear_packed shape mismatch: x={:?}, y={:?}, mp={:?}, mn={:?}",
+                x.shape(),
+                y.shape(),
+                mod_prev.shape(),
+                mod_next.shape()
+            );
+        }
+        let s = total / (g * k);
+        let m = g * s;
+        let n = w_fp4.dims()[0];
+        let x = x.contiguous()?;
+        let y = y.contiguous()?;
+        let mod_prev = mod_prev.contiguous()?;
+        let mod_next = mod_next.contiguous()?;
+        let packed = x.apply_op3_no_bwd(
+            &y,
+            &mod_prev,
+            &ResidualGateAdalnNvfp4LinearPackedOp {
+                mod_next: &mod_next,
+                w_fp4,
+                w_scale: w_scale_blocked,
+                scale_2: w_scale_2,
+                g,
+                s,
+                k,
+                mod_prev_stride,
+                mod_next_stride,
+                eps,
+            },
+        )?;
+        let out_x = packed.narrow(0, 0, m * k)?.reshape(orig_shape)?;
+        let mut out_dims = leading_dims.to_vec();
+        out_dims.push(n);
+        let out_lin = packed.narrow(0, m * k, m * n)?.reshape(out_dims)?;
+        Ok((out_x, out_lin))
+    }
+
+    pub fn vae_nchw_to_rgb_u8(x_nchw_bf16: &Tensor) -> Result<(usize, usize, Vec<u8>)> {
+        let (b, c, h, w) = x_nchw_bf16.dims4()?;
+        if c != 3 {
+            bail!("vae_nchw_to_rgb_u8 expected 3 channels, got {c}");
+        }
+        let x = x_nchw_bf16.to_dtype(DType::BF16)?.contiguous()?;
+        let (xs, xl) = x.storage_and_layout();
+        let Storage::Cuda(xc) = &*xs else {
+            bail!("vae_nchw_to_rgb_u8 requires CUDA tensor");
+        };
+        let dev = xc.device.clone();
+        let stream = dev.cuda_stream();
+        let out_len = b * h * w * 3;
+        let out_slice = unsafe { dev.alloc::<u8>(out_len) }?;
+        let (xp, _gx) = bf16_ptr(xc, xl, &stream)?;
+        let rc = {
+            let (op, _go) = out_slice.device_ptr(&stream);
+            unsafe {
+                anima_vae_nchw_to_rgb_u8(
+                    xp as *const c_void,
+                    op as *mut c_void,
+                    b as i32,
+                    h as i32,
+                    w as i32,
+                    stream.cu_stream() as *mut c_void,
+                )
+            }
+        };
+        if rc != 0 {
+            bail!("anima_vae_nchw_to_rgb_u8 failed with error code {rc}");
+        }
+        let bytes = stream
+            .clone_dtoh(&out_slice)
+            .map_err(|e| candle_core::Error::Msg(format!("clone_dtoh failed: {e}")))?;
+        Ok((w, h, bytes))
+    }
+
     pub fn sage2pp_bshd_strided_v_bf16(
         q: &Tensor,
         k: &Tensor,
@@ -3081,6 +3456,81 @@ pub fn fused_channel_rmsnorm_bf16(
     #[cfg(not(feature = "cuda"))]
     {
         let _ = (x, gamma, apply_silu);
+        candle_core::bail!("anima-cuda-ops compiled without `cuda` feature")
+    }
+}
+
+pub fn residual_gate_adaln_layernorm_packed_bf16(
+    x: &Tensor,
+    y: &Tensor,
+    mod_prev: &Tensor,
+    mod_next: &Tensor,
+    eps: f32,
+) -> Result<(Tensor, Tensor)> {
+    #[cfg(feature = "cuda")]
+    {
+        return cuda_impl::residual_gate_adaln_layernorm_packed_bf16(
+            x, y, mod_prev, mod_next, eps,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (x, y, mod_prev, mod_next, eps);
+        candle_core::bail!("anima-cuda-ops compiled without `cuda` feature")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn residual_gate_adaln_nvfp4_linear_packed(
+    x: &Tensor,
+    y: &Tensor,
+    mod_prev: &Tensor,
+    mod_next: &Tensor,
+    w_fp4: &Tensor,
+    w_scale_blocked: &Tensor,
+    w_scale_2: f32,
+    eps: f32,
+    leading_dims: &[usize],
+) -> Result<(Tensor, Tensor)> {
+    #[cfg(feature = "cuda")]
+    {
+        return cuda_impl::residual_gate_adaln_nvfp4_linear_packed(
+            x,
+            y,
+            mod_prev,
+            mod_next,
+            w_fp4,
+            w_scale_blocked,
+            w_scale_2,
+            eps,
+            leading_dims,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (
+            x,
+            y,
+            mod_prev,
+            mod_next,
+            w_fp4,
+            w_scale_blocked,
+            w_scale_2,
+            eps,
+            leading_dims,
+        );
+        candle_core::bail!("anima-cuda-ops compiled without `cuda` feature")
+    }
+}
+
+pub fn vae_nchw_to_rgb_u8(x_nchw_bf16: &Tensor) -> Result<(usize, usize, Vec<u8>)> {
+    #[cfg(feature = "cuda")]
+    {
+        return cuda_impl::vae_nchw_to_rgb_u8(x_nchw_bf16);
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = x_nchw_bf16;
         candle_core::bail!("anima-cuda-ops compiled without `cuda` feature")
     }
 }
@@ -4083,6 +4533,79 @@ mod tests {
             println!("fused_channel_rmsnorm_bf16 C={c} {h}x{w} silu={apply_silu}: cos={cos:.6} max_err={max_err:.5}");
             assert!(cos > 0.9999 && max_err < 0.05);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn residual_gate_adaln_and_vae_u8_accuracy() -> Result<()> {
+        let dev = Device::new_cuda(0)?;
+        let eps = 1e-6f32;
+        let (g, s, d) = (2usize, 150usize, 2048usize);
+        let x = Tensor::randn(0.0f32, 1.0, (g, s, d), &dev)?.to_dtype(DType::BF16)?;
+        let y = Tensor::randn(0.0f32, 1.0, (g, s, d), &dev)?.to_dtype(DType::BF16)?;
+        let mod_prev = Tensor::randn(0.0f32, 0.3, (g, 3 * d), &dev)?.to_dtype(DType::BF16)?;
+        let mod_next = Tensor::randn(0.0f32, 0.3, (g, 3 * d), &dev)?.to_dtype(DType::BF16)?;
+
+        let ref_x = fused_residual_gate_packed_bf16(&x, &y, &mod_prev)?;
+        let ref_norm = fused_adaln_layernorm_packed_bf16(&ref_x, &mod_next, eps)?;
+        let (got_x, got_norm) =
+            residual_gate_adaln_layernorm_packed_bf16(&x, &y, &mod_prev, &mod_next, eps)?;
+        let cos_x = cosine_sim(
+            &got_x.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?,
+            &ref_x.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?,
+        );
+        let cos_n = cosine_sim(
+            &got_norm.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?,
+            &ref_norm.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?,
+        );
+        println!("residual_gate_adaln_layernorm_packed: cos_x={cos_x:.6} cos_norm={cos_n:.6}");
+        assert!(cos_x > 0.99999 && cos_n > 0.99999);
+
+        let fp4_path = Path::new("/home/zkz098/ComfyUI/models/diffusion_models/MiaoMiao RealSkin _Anima2.9b_v1_n_nvfp4.safetensors");
+        if fp4_path.exists() {
+            let f4_file = File::open(fp4_path)?;
+            let f4_mmap = unsafe { MmapOptions::new().map(&f4_file)? };
+            let f4_st = SafeTensors::deserialize(&f4_mmap).unwrap();
+            let base = "net.blocks.2.self_attn.q_proj";
+            let wv = f4_st.tensor(&format!("{base}.weight")).unwrap();
+            let sv = f4_st.tensor(&format!("{base}.weight_scale")).unwrap();
+            let s2v = f4_st.tensor(&format!("{base}.weight_scale_2")).unwrap();
+            let s2 = f32::from_le_bytes(s2v.data().try_into().unwrap());
+            let w = Tensor::from_raw_buffer(wv.data(), DType::U8, wv.shape(), &dev)?;
+            let ws = Tensor::from_raw_buffer(sv.data(), DType::U8, sv.shape(), &dev)?;
+
+            let ref_lin = adaln_nvfp4_linear_packed(&ref_x, &mod_next, &w, &ws, s2, eps, &[g, s])?;
+            let (got_x2, got_lin) = residual_gate_adaln_nvfp4_linear_packed(
+                &x, &y, &mod_prev, &mod_next, &w, &ws, s2, eps, &[g, s],
+            )?;
+            let cos_x2 = cosine_sim(
+                &got_x2.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?,
+                &ref_x.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?,
+            );
+            let cos_l = cosine_sim(
+                &got_lin.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?,
+                &ref_lin.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?,
+            );
+            println!("residual_gate_adaln_nvfp4_linear_packed: cos_x={cos_x2:.6} cos_lin={cos_l:.6}");
+            assert!(cos_x2 > 0.99999 && cos_l > 0.99999);
+        }
+
+        // Verify vae_nchw_to_rgb_u8
+        let img_nchw = Tensor::randn(0.0f32, 0.8, (1, 3, 64, 64), &dev)?.to_dtype(DType::BF16)?;
+        let (rw, rh, u8_got) = vae_nchw_to_rgb_u8(&img_nchw)?;
+        assert_eq!((rw, rh, u8_got.len()), (64, 64, 64 * 64 * 3));
+        let ref_f = ((img_nchw.to_dtype(DType::F32)?.permute([0, 2, 3, 1])?.contiguous()? + 1.0)? * 0.5)?
+            .clamp(0.0f32, 1.0f32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let max_px_diff = u8_got
+            .iter()
+            .zip(ref_f.iter())
+            .map(|(&g, &r)| (g as i32 - (r * 255.0).round() as i32).abs())
+            .max()
+            .unwrap_or(0);
+        println!("vae_nchw_to_rgb_u8: max_px_diff={max_px_diff}");
+        assert!(max_px_diff <= 1);
         Ok(())
     }
 }

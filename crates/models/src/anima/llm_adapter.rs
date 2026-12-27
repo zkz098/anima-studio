@@ -39,8 +39,10 @@ struct AdapterAttention {
     head_dim: usize,
     q_proj: Linear,
     q_norm: RmsNorm,
+    q_norm_w: Tensor,
     k_proj: Linear,
     k_norm: RmsNorm,
+    k_norm_w: Tensor,
     v_proj: Linear,
     o_proj: Linear,
 }
@@ -54,13 +56,17 @@ impl AdapterAttention {
         vb: VarBuilder,
     ) -> Result<Self> {
         let inner_dim = n_heads * head_dim;
+        let q_norm_w = vb.pp("q_norm").get(head_dim, "weight")?;
+        let k_norm_w = vb.pp("k_norm").get(head_dim, "weight")?;
         Ok(Self {
             n_heads,
             head_dim,
             q_proj: linear_no_bias(query_dim, inner_dim, vb.pp("q_proj"))?,
             q_norm: rms_norm(head_dim, 1e-6, vb.pp("q_norm"))?,
+            q_norm_w,
             k_proj: linear_no_bias(context_dim, inner_dim, vb.pp("k_proj"))?,
             k_norm: rms_norm(head_dim, 1e-6, vb.pp("k_norm"))?,
+            k_norm_w,
             v_proj: linear_no_bias(context_dim, inner_dim, vb.pp("v_proj"))?,
             o_proj: linear_no_bias(inner_dim, query_dim, vb.pp("o_proj"))?,
         })
@@ -76,25 +82,59 @@ impl AdapterAttention {
         let ctx = context.unwrap_or(x);
         let (b, sq, _) = x.dims3()?;
         let (_, sk, _) = ctx.dims3()?;
+        let inner = self.n_heads * self.head_dim;
+        let scale = (self.head_dim as f64).powf(-0.5);
 
         let q = self
             .q_proj
             .forward(x)?
             .reshape((b, sq, self.n_heads, self.head_dim))?;
-        let q = self.q_norm.forward(&q)?.transpose(1, 2)?.contiguous()?;
-
         let k = self
             .k_proj
             .forward(ctx)?
             .reshape((b, sk, self.n_heads, self.head_dim))?;
-        let k = self.k_norm.forward(&k)?.transpose(1, 2)?.contiguous()?;
-
         let v = self
             .v_proj
             .forward(ctx)?
-            .reshape((b, sk, self.n_heads, self.head_dim))?
-            .transpose(1, 2)?
-            .contiguous()?;
+            .reshape((b, sk, self.n_heads, self.head_dim))?;
+
+        if b == 1 && anima_cuda_ops::supports_flash_attn_bshd(&q) {
+            let q = match pos_q {
+                Some((cos, sin)) => anima_cuda_ops::fused_rmsnorm_rope_3d_bshd_bf16(
+                    &q,
+                    &self.q_norm_w,
+                    &cos.narrow(0, 0, 1)?,
+                    &sin.narrow(0, 0, 1)?,
+                    self.n_heads,
+                    self.head_dim,
+                    inner,
+                    0,
+                    1e-6,
+                )?,
+                None => anima_cuda_ops::fused_rmsnorm_bf16(&q, &self.q_norm_w, 1e-6)?,
+            };
+            let k = match pos_k {
+                Some((cos, sin)) => anima_cuda_ops::fused_rmsnorm_rope_3d_bshd_bf16(
+                    &k,
+                    &self.k_norm_w,
+                    &cos.narrow(0, 0, 1)?,
+                    &sin.narrow(0, 0, 1)?,
+                    self.n_heads,
+                    self.head_dim,
+                    inner,
+                    0,
+                    1e-6,
+                )?,
+                None => anima_cuda_ops::fused_rmsnorm_bf16(&k, &self.k_norm_w, 1e-6)?,
+            };
+            let out = anima_cuda_ops::flash_attn_fa2_bshd(&q, &k, &v, scale as f32, false)?;
+            let out = out.reshape((b, sq, inner))?;
+            return self.o_proj.forward(&out);
+        }
+
+        let q = self.q_norm.forward(&q)?.transpose(1, 2)?.contiguous()?;
+        let k = self.k_norm.forward(&k)?.transpose(1, 2)?.contiguous()?;
+        let v = v.transpose(1, 2)?.contiguous()?;
 
         let q = match pos_q {
             Some((cos, sin)) => apply_rotary_pos_emb(&q, cos, sin)?,
@@ -105,7 +145,6 @@ impl AdapterAttention {
             None => k,
         };
 
-        let scale = (self.head_dim as f64).powf(-0.5);
         let out = if anima_cuda_ops::supports_flash_attn(&q) {
             anima_cuda_ops::flash_attn_bf16(&q, &k, &v, scale as f32, false)?
         } else {
@@ -116,7 +155,7 @@ impl AdapterAttention {
         let out = out
             .transpose(1, 2)?
             .contiguous()?
-            .reshape((b, sq, self.n_heads * self.head_dim))?;
+            .reshape((b, sq, inner))?;
         self.o_proj.forward(&out)
     }
 }

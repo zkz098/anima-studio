@@ -169,10 +169,28 @@ impl WanAttnBlock {
         let v = qkv.narrow(1, self.dim * 2, self.dim)?.reshape((b, c, hw))?.transpose(1, 2)?.contiguous()?;
 
         let scale = (self.dim as f64).powf(-0.5);
-        let attn = (q.matmul(&k)? * scale)?;
-        let attn = candle_nn::ops::softmax_last_dim(&attn)?;
-        let out = attn
-            .matmul(&v)?
+        let out = if hw > 4096 {
+            // Chunked query attention to avoid materializing huge [B, HW, HW] matrices
+            // (e.g. 512 MB at 1024x1024, 2.7 GB at 1536x1536).
+            let chunk_q = 1024usize;
+            let mut chunks = Vec::with_capacity(hw.div_ceil(chunk_q));
+            let mut start = 0usize;
+            while start < hw {
+                let len = chunk_q.min(hw - start);
+                let qc = q.narrow(1, start, len)?;
+                let attn = (qc.matmul(&k)? * scale)?;
+                let attn = candle_nn::ops::softmax_last_dim(&attn)?;
+                chunks.push(attn.matmul(&v)?);
+                start += len;
+            }
+            let refs: Vec<&Tensor> = chunks.iter().collect();
+            Tensor::cat(&refs, 1)?
+        } else {
+            let attn = (q.matmul(&k)? * scale)?;
+            let attn = candle_nn::ops::softmax_last_dim(&attn)?;
+            attn.matmul(&v)?
+        };
+        let out = out
             .transpose(1, 2)?
             .contiguous()?
             .reshape((b, c, h, w))?;
@@ -294,6 +312,45 @@ impl Wan21VaeDecoder {
         self.head_conv.forward(&h)
     }
 
+    /// Fast GPU-postprocessed decode returning packed RGB `u8` pixels `[H * W * 3]`
+    /// (transfers 3 MB instead of 12 MB F32 DtoH and skips CPU float conversion).
+    pub fn decode_to_rgb_u8(
+        &self,
+        latent: &Tensor,
+        tiling: Option<TilingConfig>,
+    ) -> Result<(usize, usize, Vec<u8>)> {
+        let z4 = match latent.rank() {
+            5 => latent.squeeze(2)?,
+            4 => latent.clone(),
+            r => bail!("expected latent rank 4 or 5 for VAE decode, got {r}"),
+        };
+        let rgb_nchw = match tiling {
+            Some(cfg) => self.decode_tiled(&z4, cfg)?,
+            None => self.decode_raw_4d(&z4)?,
+        };
+        if anima_cuda_ops::cuda_available()
+            && rgb_nchw.device().is_cuda()
+            && rgb_nchw.dtype() == DType::BF16
+        {
+            return Ok(anima_cuda_ops::vae_nchw_to_rgb_u8(&rgb_nchw)?);
+        }
+        let (_b, _c, h, w) = rgb_nchw.dims4()?;
+        let f32_vals = ((rgb_nchw
+            .to_dtype(DType::F32)?
+            .permute([0, 2, 3, 1])?
+            .contiguous()?
+            + 1.0)?
+            * 0.5)?
+            .clamp(0.0f32, 1.0f32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let bytes: Vec<u8> = f32_vals
+            .into_iter()
+            .map(|v| (v * 255.0).round() as u8)
+            .collect();
+        Ok((w, h, bytes))
+    }
+
     /// Decode `[B, 16, H_lat, W_lat]` or `[B, 16, 1, H_lat, W_lat]` into `[B, H, W, 3]` in `[0, 1]`.
     pub fn decode_to_image(&self, latent: &Tensor, tiling: Option<TilingConfig>) -> Result<Tensor> {
         let z4 = match latent.rank() {
@@ -327,8 +384,7 @@ impl Wan21VaeDecoder {
         let stride_lat = tile_lat - overlap_lat;
         let out_h = lh * 8;
         let out_w = lw * 8;
-        let mut accum = vec![0.0f32; b * 3 * out_h * out_w];
-        let mut weight_sum = vec![0.0f32; out_h * out_w];
+        let feather = overlap_lat * 8;
 
         let mut ys = Vec::new();
         let mut y = 0usize;
@@ -350,6 +406,70 @@ impl Wan21VaeDecoder {
             x = (x + stride_lat).min(lw - tile_lat);
         }
 
+        // GPU-resident feather blending: avoids DtoH copy per tile and triple-nested CPU loop.
+        if self.device.is_cuda() {
+            let mut accum = Tensor::zeros((b, 3, out_h, out_w), DType::F32, &self.device)?;
+            let mut weight_sum = Tensor::zeros((1, 1, out_h, out_w), DType::F32, &self.device)?;
+
+            for &ty in &ys {
+                let th = tile_lat.min(lh - ty);
+                let oh = th * 8;
+                let gy = ty * 8;
+                let wy_vec: Vec<f32> = (0..oh)
+                    .map(|dy| {
+                        if ty > 0 && dy < feather {
+                            (dy as f32 + 0.5) / feather as f32
+                        } else if ty + th < lh && dy >= oh - feather {
+                            ((oh - 1 - dy) as f32 + 0.5) / feather as f32
+                        } else {
+                            1.0
+                        }
+                    })
+                    .collect();
+                let wy = Tensor::from_vec(wy_vec, (1, 1, oh, 1), &self.device)?;
+                for &tx in &xs {
+                    let tw = tile_lat.min(lw - tx);
+                    let ow = tw * 8;
+                    let gx = tx * 8;
+                    let wx_vec: Vec<f32> = (0..ow)
+                        .map(|dx| {
+                            if tx > 0 && dx < feather {
+                                (dx as f32 + 0.5) / feather as f32
+                            } else if tx + tw < lw && dx >= ow - feather {
+                                ((ow - 1 - dx) as f32 + 0.5) / feather as f32
+                            } else {
+                                1.0
+                            }
+                        })
+                        .collect();
+                    let wx = Tensor::from_vec(wx_vec, (1, 1, 1, ow), &self.device)?;
+                    let w_tile = wy.broadcast_mul(&wx)?; // [1, 1, oh, ow]
+
+                    let tile_z = z4.narrow(2, ty, th)?.narrow(3, tx, tw)?.contiguous()?;
+                    let tile_rgb = self.decode_raw_4d(&tile_z)?.to_dtype(DType::F32)?;
+                    let w_tile_rgb = tile_rgb.broadcast_mul(&w_tile)?;
+
+                    let pad_t = gy;
+                    let pad_b = out_h - gy - oh;
+                    let pad_l = gx;
+                    let pad_r = out_w - gx - ow;
+                    let padded_rgb = w_tile_rgb
+                        .pad_with_zeros(2, pad_t, pad_b)?
+                        .pad_with_zeros(3, pad_l, pad_r)?;
+                    let padded_w = w_tile
+                        .pad_with_zeros(2, pad_t, pad_b)?
+                        .pad_with_zeros(3, pad_l, pad_r)?;
+                    accum = (accum + padded_rgb)?;
+                    weight_sum = (weight_sum + padded_w)?;
+                }
+            }
+            let ws = weight_sum.clamp(1e-6f32, f32::MAX)?;
+            return accum.broadcast_div(&ws)?.to_dtype(self.dtype);
+        }
+
+        let mut accum = vec![0.0f32; b * 3 * out_h * out_w];
+        let mut weight_sum = vec![0.0f32; out_h * out_w];
+
         for &ty in &ys {
             let th = tile_lat.min(lh - ty);
             for &tx in &xs {
@@ -363,8 +483,6 @@ impl Wan21VaeDecoder {
                     .to_device(&Device::Cpu)?
                     .flatten_all()?
                     .to_vec1::<f32>()?;
-
-                let feather = overlap_lat * 8;
 
                 for dy in 0..oh {
                     let wy = if ty > 0 && dy < feather {
