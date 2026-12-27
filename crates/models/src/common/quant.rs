@@ -50,6 +50,25 @@ impl LinearLayer {
             } => anima_cuda_ops::nvfp4_linear(x, weight, scale, *scale_2),
         }
     }
+
+    pub fn is_nvfp4(&self) -> bool {
+        matches!(self, LinearLayer::Nvfp4 { .. })
+    }
+
+    pub fn forward_nvfp4_prequant(
+        &self,
+        xq: &anima_cuda_ops::Nvfp4Quantized,
+        leading_dims: &[usize],
+    ) -> candle_core::Result<Tensor> {
+        match self {
+            LinearLayer::Nvfp4 {
+                weight,
+                scale,
+                scale_2,
+            } => anima_cuda_ops::nvfp4_linear_prequant(xq, weight, scale, *scale_2, leading_dims),
+            _ => candle_core::bail!("forward_nvfp4_prequant called on non-NVFP4 LinearLayer"),
+        }
+    }
 }
 
 /// Native GPU quantized weight store that keeps `.comfy_quant` MXFP8/NVFP4 linear

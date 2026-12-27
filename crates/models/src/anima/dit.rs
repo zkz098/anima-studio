@@ -183,15 +183,39 @@ impl AdalnLoraModulation {
     }
 }
 
+fn apply_rms_norm(x: &Tensor, weight: &Tensor, eps: f64) -> Result<Tensor> {
+    if anima_cuda_ops::cuda_available() && x.device().is_cuda() && x.dtype() == DType::BF16 {
+        return anima_cuda_ops::fused_rmsnorm_bf16(x, weight, eps as f32);
+    }
+    let orig_dtype = x.dtype();
+    let xf = match orig_dtype {
+        DType::F32 | DType::F64 => x.clone(),
+        _ => x.to_dtype(DType::F32)?,
+    };
+    let last_dim = xf.rank().saturating_sub(1);
+    let norm = (xf.sqr()?.mean_keepdim(last_dim)? + eps)?.sqrt()?;
+    let wf = if weight.dtype() != xf.dtype() {
+        weight.to_dtype(xf.dtype())?
+    } else {
+        weight.clone()
+    };
+    let out = xf.broadcast_div(&norm)?.broadcast_mul(&wf)?;
+    if out.dtype() != orig_dtype {
+        out.to_dtype(orig_dtype)
+    } else {
+        Ok(out)
+    }
+}
+
 #[derive(Debug, Clone)]
 struct DiTAttention {
     is_self_attn: bool,
     n_heads: usize,
     head_dim: usize,
     q_proj: LinearLayer,
-    q_norm: RmsNorm,
+    q_norm_w: Tensor,
     k_proj: LinearLayer,
-    k_norm: RmsNorm,
+    k_norm_w: Tensor,
     v_proj: LinearLayer,
     output_proj: LinearLayer,
 }
@@ -220,7 +244,7 @@ impl DiTAttention {
                 quant,
                 &format!("{key_prefix}.q_proj"),
             )?,
-            q_norm: rms_norm(head_dim, 1e-6, vb.pp("q_norm"))?,
+            q_norm_w: vb.pp("q_norm").get(head_dim, "weight")?,
             k_proj: load_linear_layer(
                 ctx_dim,
                 inner_dim,
@@ -228,7 +252,7 @@ impl DiTAttention {
                 quant,
                 &format!("{key_prefix}.k_proj"),
             )?,
-            k_norm: rms_norm(head_dim, 1e-6, vb.pp("k_norm"))?,
+            k_norm_w: vb.pp("k_norm").get(head_dim, "weight")?,
             v_proj: load_linear_layer(
                 ctx_dim,
                 inner_dim,
@@ -246,33 +270,85 @@ impl DiTAttention {
         })
     }
 
-    fn forward(
+    fn forward_with_prequant(
         &self,
         x: &Tensor,
+        x_nvfp4: Option<&anima_cuda_ops::Nvfp4Quantized>,
         context: Option<&Tensor>,
         rope: Option<&(Tensor, Tensor)>,
+        b_sq: (usize, usize),
     ) -> Result<Tensor> {
-        let ctx = context.unwrap_or(x);
-        let (b, sq, _) = x.dims3()?;
-        let (_, sk, _) = ctx.dims3()?;
+        let (b, sq) = b_sq;
+        let sk = context.map(|c| c.dims()[1]).unwrap_or(sq);
 
-        let q = self
-            .q_proj
-            .forward(x)?
-            .reshape((b, sq, self.n_heads, self.head_dim))?;
-        let k = self
-            .k_proj
-            .forward(ctx)?
-            .reshape((b, sk, self.n_heads, self.head_dim))?;
-        let v = self
-            .v_proj
-            .forward(ctx)?
-            .reshape((b, sk, self.n_heads, self.head_dim))?
+        let (q, k, v) = if let Some(xq) = x_nvfp4 {
+            let q = self
+                .q_proj
+                .forward_nvfp4_prequant(xq, &[b, sq])?
+                .reshape((b, sq, self.n_heads, self.head_dim))?;
+            if self.is_self_attn {
+                let k = self
+                    .k_proj
+                    .forward_nvfp4_prequant(xq, &[b, sk])?
+                    .reshape((b, sk, self.n_heads, self.head_dim))?;
+                let v = self
+                    .v_proj
+                    .forward_nvfp4_prequant(xq, &[b, sk])?
+                    .reshape((b, sk, self.n_heads, self.head_dim))?;
+                (q, k, v)
+            } else {
+                let ctx = context.unwrap_or(x);
+                let k = self
+                    .k_proj
+                    .forward(ctx)?
+                    .reshape((b, sk, self.n_heads, self.head_dim))?;
+                let v = self
+                    .v_proj
+                    .forward(ctx)?
+                    .reshape((b, sk, self.n_heads, self.head_dim))?;
+                (q, k, v)
+            }
+        } else {
+            let ctx = context.unwrap_or(x);
+            let q = self
+                .q_proj
+                .forward(x)?
+                .reshape((b, sq, self.n_heads, self.head_dim))?;
+            let k = self
+                .k_proj
+                .forward(ctx)?
+                .reshape((b, sk, self.n_heads, self.head_dim))?;
+            let v = self
+                .v_proj
+                .forward(ctx)?
+                .reshape((b, sk, self.n_heads, self.head_dim))?;
+            (q, k, v)
+        };
+
+        let scale = (self.head_dim as f64).powf(-0.5);
+
+        // Zero-transpose [B, S, H, D] fast path for Official FlashAttention-2 on CUDA BF16.
+        if anima_cuda_ops::supports_flash_attn_bshd(&q) {
+            let mut q = apply_rms_norm(&q, &self.q_norm_w, 1e-6)?;
+            let mut k = apply_rms_norm(&k, &self.k_norm_w, 1e-6)?;
+            if self.is_self_attn
+                && let Some((cos, sin)) = rope
+            {
+                q = anima_cuda_ops::fused_rope_3d_bshd_bf16(&q, cos, sin)?;
+                k = anima_cuda_ops::fused_rope_3d_bshd_bf16(&k, cos, sin)?;
+            }
+            let out = anima_cuda_ops::flash_attn_fa2_bshd(&q, &k, &v, scale as f32, false)?;
+            let out = out.reshape((b, sq, self.n_heads * self.head_dim))?;
+            return self.output_proj.forward(&out);
+        }
+
+        let v = v.transpose(1, 2)?.contiguous()?;
+        let mut q = apply_rms_norm(&q, &self.q_norm_w, 1e-6)?
             .transpose(1, 2)?
             .contiguous()?;
-
-        let mut q = self.q_norm.forward(&q)?.transpose(1, 2)?.contiguous()?;
-        let mut k = self.k_norm.forward(&k)?.transpose(1, 2)?.contiguous()?;
+        let mut k = apply_rms_norm(&k, &self.k_norm_w, 1e-6)?
+            .transpose(1, 2)?
+            .contiguous()?;
 
         if self.is_self_attn
             && let Some((cos, sin)) = rope
@@ -281,7 +357,6 @@ impl DiTAttention {
             k = apply_split_half_rope(&k, cos, sin)?;
         }
 
-        let scale = (self.head_dim as f64).powf(-0.5);
         let out = if anima_cuda_ops::supports_flash_attn(&q) {
             anima_cuda_ops::flash_attn_bf16(&q, &k, &v, scale as f32, false)?
         } else {
@@ -410,12 +485,13 @@ impl DiTBlock {
         })
     }
 
-    fn split_mod(&self, raw: &Tensor, adaln_lora: &Tensor) -> Result<(Tensor, Tensor, Tensor)> {
+    fn split_mod_2d(&self, raw: &Tensor, adaln_lora: &Tensor) -> Result<(Tensor, Tensor, Tensor)> {
         let sum = raw.broadcast_add(adaln_lora)?;
+        let (b, t, _) = sum.dims3()?;
         let d = self.hidden_size;
-        let shift = sum.narrow(2, 0, d)?.unsqueeze(2)?.unsqueeze(3)?;
-        let scale = sum.narrow(2, d, d)?.unsqueeze(2)?.unsqueeze(3)?;
-        let gate = sum.narrow(2, 2 * d, d)?.unsqueeze(2)?.unsqueeze(3)?;
+        let shift = sum.narrow(2, 0, d)?.reshape((b * t, d))?.contiguous()?;
+        let scale = sum.narrow(2, d, d)?.reshape((b * t, d))?.contiguous()?;
+        let gate = sum.narrow(2, 2 * d, d)?.reshape((b * t, d))?.contiguous()?;
         Ok((shift, scale, gate))
     }
 
@@ -435,39 +511,109 @@ impl DiTBlock {
         rope: &(Tensor, Tensor),
     ) -> Result<Tensor> {
         let (b, t, h, w, d) = x.dims5()?;
+        let sq = t * h * w;
         let residual_dtype = x.dtype();
         let compute_dtype = emb.dtype();
+        let use_cuda_fused = anima_cuda_ops::cuda_available()
+            && x.device().is_cuda()
+            && x.dtype() == DType::BF16
+            && compute_dtype == DType::BF16
+            && residual_dtype == DType::BF16;
 
+        // 1. Self-Attention
         let (shift_sa, scale_sa, gate_sa) =
-            self.split_mod(&self.adaln_self_attn.forward(emb)?, adaln_lora)?;
-        let sa_in = Self::modulate(&self.norm_self_attn, &x, &scale_sa, &shift_sa)?
-            .to_dtype(compute_dtype)?
-            .reshape((b, t * h * w, d))?;
-        let sa_out = self
-            .self_attn
-            .forward(&sa_in, None, Some(rope))?
-            .reshape((b, t, h, w, d))?
-            .to_dtype(residual_dtype)?;
-        x = x.broadcast_add(&sa_out.broadcast_mul(&gate_sa.to_dtype(residual_dtype)?)?)?;
+            self.split_mod_2d(&self.adaln_self_attn.forward(emb)?, adaln_lora)?;
+        let sa_out = if use_cuda_fused
+            && self.self_attn.q_proj.is_nvfp4()
+            && self.self_attn.k_proj.is_nvfp4()
+            && self.self_attn.v_proj.is_nvfp4()
+        {
+            let sa_xq = anima_cuda_ops::adaln_quantize_nvfp4_bf16(&x, &scale_sa, &shift_sa, 1e-6)?;
+            self.self_attn
+                .forward_with_prequant(&x, Some(&sa_xq), None, Some(rope), (b, sq))?
+                .reshape((b, t, h, w, d))?
+        } else {
+            let sa_in = if use_cuda_fused {
+                anima_cuda_ops::fused_adaln_layernorm_bf16(&x, &scale_sa, &shift_sa, 1e-6)?
+                    .reshape((b, sq, d))?
+            } else {
+                let s5 = shift_sa.reshape((b, t, 1, 1, d))?;
+                let c5 = scale_sa.reshape((b, t, 1, 1, d))?;
+                Self::modulate(&self.norm_self_attn, &x, &c5, &s5)?
+                    .to_dtype(compute_dtype)?
+                    .reshape((b, sq, d))?
+            };
+            self.self_attn
+                .forward_with_prequant(&sa_in, None, None, Some(rope), (b, sq))?
+                .reshape((b, t, h, w, d))?
+                .to_dtype(residual_dtype)?
+        };
+        x = if use_cuda_fused {
+            anima_cuda_ops::fused_residual_gate_bf16(&x, &sa_out, &gate_sa)?
+        } else {
+            let g5 = gate_sa.reshape((b, t, 1, 1, d))?.to_dtype(residual_dtype)?;
+            x.broadcast_add(&sa_out.broadcast_mul(&g5)?)?
+        };
 
+        // 2. Cross-Attention
         let (shift_ca, scale_ca, gate_ca) =
-            self.split_mod(&self.adaln_cross_attn.forward(emb)?, adaln_lora)?;
-        let ca_in = Self::modulate(&self.norm_cross_attn, &x, &scale_ca, &shift_ca)?
-            .to_dtype(compute_dtype)?
-            .reshape((b, t * h * w, d))?;
-        let ca_out = self
-            .cross_attn
-            .forward(&ca_in, Some(crossattn_emb), None)?
-            .reshape((b, t, h, w, d))?
-            .to_dtype(residual_dtype)?;
-        x = x.broadcast_add(&ca_out.broadcast_mul(&gate_ca.to_dtype(residual_dtype)?)?)?;
+            self.split_mod_2d(&self.adaln_cross_attn.forward(emb)?, adaln_lora)?;
+        let ca_out = if use_cuda_fused && self.cross_attn.q_proj.is_nvfp4() {
+            let ca_xq = anima_cuda_ops::adaln_quantize_nvfp4_bf16(&x, &scale_ca, &shift_ca, 1e-6)?;
+            self.cross_attn
+                .forward_with_prequant(&x, Some(&ca_xq), Some(crossattn_emb), None, (b, sq))?
+                .reshape((b, t, h, w, d))?
+        } else {
+            let ca_in = if use_cuda_fused {
+                anima_cuda_ops::fused_adaln_layernorm_bf16(&x, &scale_ca, &shift_ca, 1e-6)?
+                    .reshape((b, sq, d))?
+            } else {
+                let s5 = shift_ca.reshape((b, t, 1, 1, d))?;
+                let c5 = scale_ca.reshape((b, t, 1, 1, d))?;
+                Self::modulate(&self.norm_cross_attn, &x, &c5, &s5)?
+                    .to_dtype(compute_dtype)?
+                    .reshape((b, sq, d))?
+            };
+            self.cross_attn
+                .forward_with_prequant(&ca_in, None, Some(crossattn_emb), None, (b, sq))?
+                .reshape((b, t, h, w, d))?
+                .to_dtype(residual_dtype)?
+        };
+        x = if use_cuda_fused {
+            anima_cuda_ops::fused_residual_gate_bf16(&x, &ca_out, &gate_ca)?
+        } else {
+            let g5 = gate_ca.reshape((b, t, 1, 1, d))?.to_dtype(residual_dtype)?;
+            x.broadcast_add(&ca_out.broadcast_mul(&g5)?)?
+        };
 
+        // 3. MLP
         let (shift_mlp, scale_mlp, gate_mlp) =
-            self.split_mod(&self.adaln_mlp.forward(emb)?, adaln_lora)?;
-        let mlp_in = Self::modulate(&self.norm_mlp, &x, &scale_mlp, &shift_mlp)?
-            .to_dtype(compute_dtype)?;
-        let mlp_out = self.mlp.forward(&mlp_in)?.to_dtype(residual_dtype)?;
-        x.broadcast_add(&mlp_out.broadcast_mul(&gate_mlp.to_dtype(residual_dtype)?)?)
+            self.split_mod_2d(&self.adaln_mlp.forward(emb)?, adaln_lora)?;
+        let mlp_out = if use_cuda_fused && self.mlp.layer1.is_nvfp4() {
+            let mlp_xq =
+                anima_cuda_ops::adaln_quantize_nvfp4_bf16(&x, &scale_mlp, &shift_mlp, 1e-6)?;
+            let h_act = self
+                .mlp
+                .layer1
+                .forward_nvfp4_prequant(&mlp_xq, &[b, t, h, w])?
+                .gelu_erf()?;
+            self.mlp.layer2.forward(&h_act)?
+        } else {
+            let mlp_in = if use_cuda_fused {
+                anima_cuda_ops::fused_adaln_layernorm_bf16(&x, &scale_mlp, &shift_mlp, 1e-6)?
+            } else {
+                let s5 = shift_mlp.reshape((b, t, 1, 1, d))?;
+                let c5 = scale_mlp.reshape((b, t, 1, 1, d))?;
+                Self::modulate(&self.norm_mlp, &x, &c5, &s5)?.to_dtype(compute_dtype)?
+            };
+            self.mlp.forward(&mlp_in)?.to_dtype(residual_dtype)?
+        };
+        if use_cuda_fused {
+            anima_cuda_ops::fused_residual_gate_bf16(&x, &mlp_out, &gate_mlp)
+        } else {
+            let g5 = gate_mlp.reshape((b, t, 1, 1, d))?.to_dtype(residual_dtype)?;
+            x.broadcast_add(&mlp_out.broadcast_mul(&g5)?)
+        }
     }
 }
 
@@ -502,13 +648,22 @@ impl FinalLayer {
         let d = self.hidden_size;
         let lora_2d = adaln_lora.narrow(2, 0, 2 * d)?;
         let sum = self.adaln_modulation.forward(emb)?.broadcast_add(&lora_2d)?;
-        let shift = sum.narrow(2, 0, d)?.unsqueeze(2)?.unsqueeze(3)?;
-        let scale = sum.narrow(2, d, d)?.unsqueeze(2)?.unsqueeze(3)?;
-        let modulated = self
-            .layer_norm
-            .forward(x)?
-            .broadcast_mul(&(scale + 1.0)?)?
-            .broadcast_add(&shift)?;
+        let (b, t, _) = sum.dims3()?;
+        let modulated = if anima_cuda_ops::cuda_available()
+            && x.device().is_cuda()
+            && x.dtype() == DType::BF16
+        {
+            let shift = sum.narrow(2, 0, d)?.reshape((b * t, d))?.contiguous()?;
+            let scale = sum.narrow(2, d, d)?.reshape((b * t, d))?.contiguous()?;
+            anima_cuda_ops::fused_adaln_layernorm_bf16(x, &scale, &shift, 1e-6)?
+        } else {
+            let shift = sum.narrow(2, 0, d)?.unsqueeze(2)?.unsqueeze(3)?;
+            let scale = sum.narrow(2, d, d)?.unsqueeze(2)?.unsqueeze(3)?;
+            self.layer_norm
+                .forward(x)?
+                .broadcast_mul(&(scale + 1.0)?)?
+                .broadcast_add(&shift)?
+        };
         apply_linear_nd(&self.linear, &modulated)
     }
 }
