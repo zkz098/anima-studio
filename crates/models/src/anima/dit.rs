@@ -1,0 +1,879 @@
+use std::path::Path;
+
+use anima_core::{ConditioningEntry, DenoiserModel, ForwardHooks};
+use anima_weights::{AnimaModelMeta, LoraPatch, ModelArchitecture, inspect_safetensors};
+use anyhow::bail;
+use candle_core::{DType, Device, Result, Tensor};
+use candle_nn::{Linear, Module, RmsNorm, VarBuilder, linear_no_bias, rms_norm};
+
+use crate::anima::llm_adapter::{LLMAdapter, LLMAdapterConfig};
+use crate::common::{
+    LayerNormNoAffine, LinearLayer, NativeQuantWeights, VideoRopePosition3DEmb,
+    apply_split_half_rope, load_native_blackwell_weights, load_safetensors_with_quant_and_lora,
+};
+
+fn load_linear_layer(
+    in_dim: usize,
+    out_dim: usize,
+    vb: VarBuilder,
+    quant: Option<&NativeQuantWeights>,
+    full_key: &str,
+) -> Result<LinearLayer> {
+    if let Some(q) = quant
+        && let Some(layer) = q.layers.get(full_key)
+    {
+        return Ok(layer.clone());
+    }
+    Ok(LinearLayer::Dense(linear_no_bias(in_dim, out_dim, vb)?))
+}
+
+/// Configuration for `AnimaDiT` (Cosmos-Predict2 based DiT + `LLMAdapter`).
+#[derive(Debug, Clone)]
+pub struct AnimaConfig {
+    pub in_channels: usize,
+    pub out_channels: usize,
+    pub patch_spatial: usize,
+    pub patch_temporal: usize,
+    pub concat_padding_mask: bool,
+    pub model_channels: usize,
+    pub num_blocks: usize,
+    pub num_heads: usize,
+    pub mlp_ratio: f64,
+    pub crossattn_emb_channels: usize,
+    pub adaln_lora_dim: usize,
+    pub rope_h_extrapolation_ratio: f64,
+    pub rope_w_extrapolation_ratio: f64,
+    pub rope_t_extrapolation_ratio: f64,
+    pub rope_enable_fps_modulation: bool,
+    pub adapter: LLMAdapterConfig,
+}
+
+impl Default for AnimaConfig {
+    fn default() -> Self {
+        Self {
+            in_channels: 16,
+            out_channels: 16,
+            patch_spatial: 2,
+            patch_temporal: 1,
+            concat_padding_mask: true,
+            model_channels: 2048,
+            num_blocks: 28,
+            num_heads: 16,
+            mlp_ratio: 4.0,
+            crossattn_emb_channels: 1024,
+            adaln_lora_dim: 256,
+            rope_h_extrapolation_ratio: 4.0,
+            rope_w_extrapolation_ratio: 4.0,
+            rope_t_extrapolation_ratio: 1.0,
+            rope_enable_fps_modulation: true,
+            adapter: LLMAdapterConfig::default(),
+        }
+    }
+}
+
+impl AnimaConfig {
+    /// Construct an `AnimaConfig` directly from inspected safetensors metadata
+    /// (supports both 28-block 2B and 40-block 2.9B Anima checkpoints).
+    pub fn from_anima_meta(meta: &AnimaModelMeta) -> Self {
+        Self {
+            in_channels: meta.in_channels,
+            out_channels: meta.out_channels,
+            model_channels: meta.model_channels,
+            num_blocks: meta.num_blocks,
+            num_heads: meta.num_heads,
+            ..Self::default()
+        }
+    }
+}
+
+/// Apply a `candle_nn::Linear` over any N-D tensor `[..., in_dim]` -> `[..., out_dim]`,
+/// flattening leading dimensions to avoid rank limits in `Tensor::matmul`.
+fn apply_linear_nd(layer: &Linear, x: &Tensor) -> Result<Tensor> {
+    let dims = x.dims();
+    if dims.len() <= 3 {
+        return layer.forward(x);
+    }
+    let last = dims[dims.len() - 1];
+    let leading: usize = dims[..dims.len() - 1].iter().product();
+    let flat = x.reshape((leading, last))?;
+    let out = layer.forward(&flat)?;
+    let out_dim = out.dims()[1];
+    let mut new_dims = dims[..dims.len() - 1].to_vec();
+    new_dims.push(out_dim);
+    out.reshape(new_dims)
+}
+
+/// Sinusoidal timestep embedder matching `Timesteps` in `predict2.py`.
+#[allow(dead_code)]
+fn sinusoidal_timesteps(timesteps: &Tensor, num_channels: usize, out_dtype: DType) -> Result<Tensor> {
+    let (b, t) = timesteps.dims2()?;
+    let device = timesteps.device();
+    let flat = timesteps.flatten_all()?.to_dtype(DType::F32)?;
+    let half_dim = num_channels / 2;
+
+    let log_10000 = -(10000.0f64.ln());
+    let freqs: Vec<f32> = (0..half_dim)
+        .map(|i| (log_10000 * (i as f64 / half_dim as f64)).exp() as f32)
+        .collect();
+    let freqs = Tensor::from_vec(freqs, (1, half_dim), device)?;
+    let args = flat.unsqueeze(1)?.broadcast_mul(&freqs)?;
+    let emb = Tensor::cat(&[&args.cos()?, &args.sin()?], 1)?;
+    emb.reshape((b, t, num_channels))?.to_dtype(out_dtype)
+}
+
+#[derive(Debug, Clone)]
+struct TimestepEmbedding {
+    linear_1: Linear,
+    linear_2: Linear,
+}
+
+impl TimestepEmbedding {
+    fn new(dim: usize, vb: VarBuilder) -> Result<Self> {
+        Ok(Self {
+            linear_1: linear_no_bias(dim, dim, vb.pp("linear_1"))?,
+            linear_2: linear_no_bias(dim, 3 * dim, vb.pp("linear_2"))?,
+        })
+    }
+
+    /// Returns `(emb_B_T_D, adaln_lora_B_T_3D)` for `use_adaln_lora = true`.
+    fn forward(&self, sample: &Tensor) -> Result<(Tensor, Tensor)> {
+        let h = self.linear_1.forward(sample)?.silu()?;
+        let adaln_lora = self.linear_2.forward(&h)?;
+        Ok((sample.clone(), adaln_lora))
+    }
+}
+
+#[derive(Debug, Clone)]
+struct AdalnLoraModulation {
+    linear_1: LinearLayer,
+    linear_2: LinearLayer,
+}
+
+impl AdalnLoraModulation {
+    fn new(
+        hidden_size: usize,
+        lora_dim: usize,
+        n_chunks: usize,
+        vb: VarBuilder,
+        quant: Option<&NativeQuantWeights>,
+        key_prefix: &str,
+    ) -> Result<Self> {
+        Ok(Self {
+            linear_1: load_linear_layer(
+                hidden_size,
+                lora_dim,
+                vb.pp("1"),
+                quant,
+                &format!("{key_prefix}.1"),
+            )?,
+            linear_2: load_linear_layer(
+                lora_dim,
+                n_chunks * hidden_size,
+                vb.pp("2"),
+                quant,
+                &format!("{key_prefix}.2"),
+            )?,
+        })
+    }
+
+    fn forward(&self, emb: &Tensor) -> Result<Tensor> {
+        let h = emb.silu()?;
+        let h = self.linear_1.forward(&h)?;
+        self.linear_2.forward(&h)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct DiTAttention {
+    is_self_attn: bool,
+    n_heads: usize,
+    head_dim: usize,
+    q_proj: LinearLayer,
+    q_norm: RmsNorm,
+    k_proj: LinearLayer,
+    k_norm: RmsNorm,
+    v_proj: LinearLayer,
+    output_proj: LinearLayer,
+}
+
+impl DiTAttention {
+    fn new(
+        query_dim: usize,
+        context_dim: Option<usize>,
+        n_heads: usize,
+        head_dim: usize,
+        vb: VarBuilder,
+        quant: Option<&NativeQuantWeights>,
+        key_prefix: &str,
+    ) -> Result<Self> {
+        let is_self_attn = context_dim.is_none();
+        let ctx_dim = context_dim.unwrap_or(query_dim);
+        let inner_dim = n_heads * head_dim;
+        Ok(Self {
+            is_self_attn,
+            n_heads,
+            head_dim,
+            q_proj: load_linear_layer(
+                query_dim,
+                inner_dim,
+                vb.pp("q_proj"),
+                quant,
+                &format!("{key_prefix}.q_proj"),
+            )?,
+            q_norm: rms_norm(head_dim, 1e-6, vb.pp("q_norm"))?,
+            k_proj: load_linear_layer(
+                ctx_dim,
+                inner_dim,
+                vb.pp("k_proj"),
+                quant,
+                &format!("{key_prefix}.k_proj"),
+            )?,
+            k_norm: rms_norm(head_dim, 1e-6, vb.pp("k_norm"))?,
+            v_proj: load_linear_layer(
+                ctx_dim,
+                inner_dim,
+                vb.pp("v_proj"),
+                quant,
+                &format!("{key_prefix}.v_proj"),
+            )?,
+            output_proj: load_linear_layer(
+                inner_dim,
+                query_dim,
+                vb.pp("output_proj"),
+                quant,
+                &format!("{key_prefix}.output_proj"),
+            )?,
+        })
+    }
+
+    fn forward(
+        &self,
+        x: &Tensor,
+        context: Option<&Tensor>,
+        rope: Option<&(Tensor, Tensor)>,
+    ) -> Result<Tensor> {
+        let ctx = context.unwrap_or(x);
+        let (b, sq, _) = x.dims3()?;
+        let (_, sk, _) = ctx.dims3()?;
+
+        let q = self
+            .q_proj
+            .forward(x)?
+            .reshape((b, sq, self.n_heads, self.head_dim))?;
+        let k = self
+            .k_proj
+            .forward(ctx)?
+            .reshape((b, sk, self.n_heads, self.head_dim))?;
+        let v = self
+            .v_proj
+            .forward(ctx)?
+            .reshape((b, sk, self.n_heads, self.head_dim))?
+            .transpose(1, 2)?
+            .contiguous()?;
+
+        let mut q = self.q_norm.forward(&q)?.transpose(1, 2)?.contiguous()?;
+        let mut k = self.k_norm.forward(&k)?.transpose(1, 2)?.contiguous()?;
+
+        if self.is_self_attn
+            && let Some((cos, sin)) = rope
+        {
+            q = apply_split_half_rope(&q, cos, sin)?;
+            k = apply_split_half_rope(&k, cos, sin)?;
+        }
+
+        let scale = (self.head_dim as f64).powf(-0.5);
+        let out = if anima_cuda_ops::supports_flash_attn(&q) {
+            anima_cuda_ops::flash_attn_bf16(&q, &k, &v, scale as f32, false)?
+        } else {
+            let attn = (q.matmul(&k.transpose(2, 3)?)? * scale)?;
+            let attn = candle_nn::ops::softmax_last_dim(&attn)?;
+            attn.matmul(&v)?
+        };
+        let out = out
+            .transpose(1, 2)?
+            .contiguous()?
+            .reshape((b, sq, self.n_heads * self.head_dim))?;
+        self.output_proj.forward(&out)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct GPT2FeedForward {
+    layer1: LinearLayer,
+    layer2: LinearLayer,
+}
+
+impl GPT2FeedForward {
+    fn new(
+        d_model: usize,
+        d_ff: usize,
+        vb: VarBuilder,
+        quant: Option<&NativeQuantWeights>,
+        key_prefix: &str,
+    ) -> Result<Self> {
+        Ok(Self {
+            layer1: load_linear_layer(
+                d_model,
+                d_ff,
+                vb.pp("layer1"),
+                quant,
+                &format!("{key_prefix}.layer1"),
+            )?,
+            layer2: load_linear_layer(
+                d_ff,
+                d_model,
+                vb.pp("layer2"),
+                quant,
+                &format!("{key_prefix}.layer2"),
+            )?,
+        })
+    }
+
+    fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        let h = self.layer1.forward(x)?.gelu_erf()?;
+        self.layer2.forward(&h)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct DiTBlock {
+    norm_self_attn: LayerNormNoAffine,
+    self_attn: DiTAttention,
+    norm_cross_attn: LayerNormNoAffine,
+    cross_attn: DiTAttention,
+    norm_mlp: LayerNormNoAffine,
+    mlp: GPT2FeedForward,
+    adaln_self_attn: AdalnLoraModulation,
+    adaln_cross_attn: AdalnLoraModulation,
+    adaln_mlp: AdalnLoraModulation,
+    hidden_size: usize,
+}
+
+impl DiTBlock {
+    fn new(
+        cfg: &AnimaConfig,
+        vb: VarBuilder,
+        quant: Option<&NativeQuantWeights>,
+        block_key: &str,
+    ) -> Result<Self> {
+        let d = cfg.model_channels;
+        let head_dim = d / cfg.num_heads;
+        let d_ff = (d as f64 * cfg.mlp_ratio) as usize;
+        Ok(Self {
+            norm_self_attn: LayerNormNoAffine::new(1e-6),
+            self_attn: DiTAttention::new(
+                d,
+                None,
+                cfg.num_heads,
+                head_dim,
+                vb.pp("self_attn"),
+                quant,
+                &format!("{block_key}.self_attn"),
+            )?,
+            norm_cross_attn: LayerNormNoAffine::new(1e-6),
+            cross_attn: DiTAttention::new(
+                d,
+                Some(cfg.crossattn_emb_channels),
+                cfg.num_heads,
+                head_dim,
+                vb.pp("cross_attn"),
+                quant,
+                &format!("{block_key}.cross_attn"),
+            )?,
+            norm_mlp: LayerNormNoAffine::new(1e-6),
+            mlp: GPT2FeedForward::new(d, d_ff, vb.pp("mlp"), quant, &format!("{block_key}.mlp"))?,
+            adaln_self_attn: AdalnLoraModulation::new(
+                d,
+                cfg.adaln_lora_dim,
+                3,
+                vb.pp("adaln_modulation_self_attn"),
+                quant,
+                &format!("{block_key}.adaln_modulation_self_attn"),
+            )?,
+            adaln_cross_attn: AdalnLoraModulation::new(
+                d,
+                cfg.adaln_lora_dim,
+                3,
+                vb.pp("adaln_modulation_cross_attn"),
+                quant,
+                &format!("{block_key}.adaln_modulation_cross_attn"),
+            )?,
+            adaln_mlp: AdalnLoraModulation::new(
+                d,
+                cfg.adaln_lora_dim,
+                3,
+                vb.pp("adaln_modulation_mlp"),
+                quant,
+                &format!("{block_key}.adaln_modulation_mlp"),
+            )?,
+            hidden_size: d,
+        })
+    }
+
+    fn split_mod(&self, raw: &Tensor, adaln_lora: &Tensor) -> Result<(Tensor, Tensor, Tensor)> {
+        let sum = raw.broadcast_add(adaln_lora)?;
+        let d = self.hidden_size;
+        let shift = sum.narrow(2, 0, d)?.unsqueeze(2)?.unsqueeze(3)?;
+        let scale = sum.narrow(2, d, d)?.unsqueeze(2)?.unsqueeze(3)?;
+        let gate = sum.narrow(2, 2 * d, d)?.unsqueeze(2)?.unsqueeze(3)?;
+        Ok((shift, scale, gate))
+    }
+
+    fn modulate(norm: &LayerNormNoAffine, x: &Tensor, scale: &Tensor, shift: &Tensor) -> Result<Tensor> {
+        let ones_plus_scale = (scale + 1.0)?;
+        norm.forward(x)?
+            .broadcast_mul(&ones_plus_scale)?
+            .broadcast_add(shift)
+    }
+
+    fn forward(
+        &self,
+        mut x: Tensor,
+        emb: &Tensor,
+        adaln_lora: &Tensor,
+        crossattn_emb: &Tensor,
+        rope: &(Tensor, Tensor),
+    ) -> Result<Tensor> {
+        let (b, t, h, w, d) = x.dims5()?;
+        let residual_dtype = x.dtype();
+        let compute_dtype = emb.dtype();
+
+        let (shift_sa, scale_sa, gate_sa) =
+            self.split_mod(&self.adaln_self_attn.forward(emb)?, adaln_lora)?;
+        let sa_in = Self::modulate(&self.norm_self_attn, &x, &scale_sa, &shift_sa)?
+            .to_dtype(compute_dtype)?
+            .reshape((b, t * h * w, d))?;
+        let sa_out = self
+            .self_attn
+            .forward(&sa_in, None, Some(rope))?
+            .reshape((b, t, h, w, d))?
+            .to_dtype(residual_dtype)?;
+        x = x.broadcast_add(&sa_out.broadcast_mul(&gate_sa.to_dtype(residual_dtype)?)?)?;
+
+        let (shift_ca, scale_ca, gate_ca) =
+            self.split_mod(&self.adaln_cross_attn.forward(emb)?, adaln_lora)?;
+        let ca_in = Self::modulate(&self.norm_cross_attn, &x, &scale_ca, &shift_ca)?
+            .to_dtype(compute_dtype)?
+            .reshape((b, t * h * w, d))?;
+        let ca_out = self
+            .cross_attn
+            .forward(&ca_in, Some(crossattn_emb), None)?
+            .reshape((b, t, h, w, d))?
+            .to_dtype(residual_dtype)?;
+        x = x.broadcast_add(&ca_out.broadcast_mul(&gate_ca.to_dtype(residual_dtype)?)?)?;
+
+        let (shift_mlp, scale_mlp, gate_mlp) =
+            self.split_mod(&self.adaln_mlp.forward(emb)?, adaln_lora)?;
+        let mlp_in = Self::modulate(&self.norm_mlp, &x, &scale_mlp, &shift_mlp)?
+            .to_dtype(compute_dtype)?;
+        let mlp_out = self.mlp.forward(&mlp_in)?.to_dtype(residual_dtype)?;
+        x.broadcast_add(&mlp_out.broadcast_mul(&gate_mlp.to_dtype(residual_dtype)?)?)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct FinalLayer {
+    layer_norm: LayerNormNoAffine,
+    adaln_modulation: AdalnLoraModulation,
+    linear: Linear,
+    hidden_size: usize,
+}
+
+impl FinalLayer {
+    fn new(cfg: &AnimaConfig, vb: VarBuilder) -> Result<Self> {
+        let d = cfg.model_channels;
+        let out_dim = cfg.patch_spatial * cfg.patch_spatial * cfg.patch_temporal * cfg.out_channels;
+        Ok(Self {
+            layer_norm: LayerNormNoAffine::new(1e-6),
+            adaln_modulation: AdalnLoraModulation::new(
+                d,
+                cfg.adaln_lora_dim,
+                2,
+                vb.pp("adaln_modulation"),
+                None,
+                "",
+            )?,
+            linear: linear_no_bias(d, out_dim, vb.pp("linear"))?,
+            hidden_size: d,
+        })
+    }
+
+    fn forward(&self, x: &Tensor, emb: &Tensor, adaln_lora: &Tensor) -> Result<Tensor> {
+        let d = self.hidden_size;
+        let lora_2d = adaln_lora.narrow(2, 0, 2 * d)?;
+        let sum = self.adaln_modulation.forward(emb)?.broadcast_add(&lora_2d)?;
+        let shift = sum.narrow(2, 0, d)?.unsqueeze(2)?.unsqueeze(3)?;
+        let scale = sum.narrow(2, d, d)?.unsqueeze(2)?.unsqueeze(3)?;
+        let modulated = self
+            .layer_norm
+            .forward(x)?
+            .broadcast_mul(&(scale + 1.0)?)?
+            .broadcast_add(&shift)?;
+        apply_linear_nd(&self.linear, &modulated)
+    }
+}
+
+/// Precomputed per-run GPU constants reused across every denoising step
+/// (required for zero-allocation CUDA Graph capture & replay).
+#[derive(Debug, Clone)]
+pub struct DiTRunCache {
+    pub rope: (Tensor, Tensor),
+    pub padding_mask: Option<Tensor>,
+    pub sin_freqs: Tensor,
+}
+
+/// Candle port of `Anima(MiniTrainDIT)` from ComfyUI.
+#[derive(Debug, Clone)]
+pub struct AnimaDiT {
+    cfg: AnimaConfig,
+    x_embedder: Linear,
+    t_embedder: TimestepEmbedding,
+    t_embedding_norm: RmsNorm,
+    pos_embedder: VideoRopePosition3DEmb,
+    blocks: Vec<DiTBlock>,
+    final_layer: FinalLayer,
+    llm_adapter: LLMAdapter,
+}
+
+impl AnimaDiT {
+    pub fn new(cfg: AnimaConfig, vb: VarBuilder) -> Result<Self> {
+        Self::new_with_quant(cfg, vb, None, "")
+    }
+
+    pub fn new_with_quant(
+        cfg: AnimaConfig,
+        vb: VarBuilder,
+        quant: Option<&NativeQuantWeights>,
+        raw_prefix: &str,
+    ) -> Result<Self> {
+        let in_ch = cfg.in_channels + usize::from(cfg.concat_padding_mask);
+        let patch_dim = in_ch * cfg.patch_spatial * cfg.patch_spatial * cfg.patch_temporal;
+        let head_dim = cfg.model_channels / cfg.num_heads;
+
+        let x_embedder = linear_no_bias(patch_dim, cfg.model_channels, vb.pp("x_embedder.proj.1"))?;
+        let t_embedder = TimestepEmbedding::new(cfg.model_channels, vb.pp("t_embedder.1"))?;
+        let t_embedding_norm = rms_norm(cfg.model_channels, 1e-6, vb.pp("t_embedding_norm"))?;
+
+        let pos_embedder = VideoRopePosition3DEmb::new(
+            head_dim,
+            cfg.rope_h_extrapolation_ratio,
+            cfg.rope_w_extrapolation_ratio,
+            cfg.rope_t_extrapolation_ratio,
+            cfg.rope_enable_fps_modulation,
+        );
+
+        let mut blocks = Vec::with_capacity(cfg.num_blocks);
+        for i in 0..cfg.num_blocks {
+            let block_key = format!("{raw_prefix}blocks.{i}");
+            blocks.push(DiTBlock::new(
+                &cfg,
+                vb.pp(format!("blocks.{i}")),
+                quant,
+                &block_key,
+            )?);
+        }
+
+        let final_layer = FinalLayer::new(&cfg, vb.pp("final_layer"))?;
+        let llm_adapter = LLMAdapter::new(cfg.adapter.clone(), vb.pp("llm_adapter"))?;
+
+        Ok(Self {
+            cfg,
+            x_embedder,
+            t_embedder,
+            t_embedding_norm,
+            pos_embedder,
+            blocks,
+            final_layer,
+            llm_adapter,
+        })
+    }
+
+    /// Load a BF16/F16/F32/MXFP8/NVFP4 Anima DiT checkpoint directly from a `.safetensors` file.
+    pub fn from_safetensors(path: &Path, device: &Device, dtype: DType) -> anyhow::Result<Self> {
+        Self::from_safetensors_with_patches(path, &[], device, dtype)
+    }
+
+    /// Load an Anima DiT checkpoint (including quantized MXFP8/NVFP4 variants) and
+    /// optionally merge a lazy stack of `LoraPatch`es into linear weights.
+    pub fn from_safetensors_with_patches(
+        path: &Path,
+        patches: &[LoraPatch],
+        device: &Device,
+        dtype: DType,
+    ) -> anyhow::Result<Self> {
+        if !path.exists() {
+            bail!("Anima DiT checkpoint not found: {}", path.display());
+        }
+        let info = inspect_safetensors(path, "diffusion_models")?;
+        if info.architecture != ModelArchitecture::AnimaDiT {
+            bail!(
+                "expected AnimaDiT checkpoint at {}, detected {:?}",
+                path.display(),
+                info.architecture
+            );
+        }
+        let meta = info
+            .anima_meta
+            .ok_or_else(|| anyhow::anyhow!("missing Anima metadata for {}", path.display()))?;
+
+        let cfg = AnimaConfig::from_anima_meta(&meta);
+        let prefix = meta.prefix.trim_end_matches('.');
+
+        if !meta.is_quantized && patches.is_empty() {
+            // Fast zero-copy path for unquantized checkpoints with no LoRA patches.
+            // SAFETY: read-only memory mapping of local safetensors weights.
+            let vb = unsafe { VarBuilder::from_mmaped_safetensors(&[path], dtype, device)? };
+            let vb = if prefix.is_empty() { vb } else { vb.pp(prefix) };
+            return Ok(Self::new(cfg, vb)?);
+        }
+
+        // Blackwell native zero-dequantization path (MXFP8 / NVFP4 Tensor Cores directly on GPU VRAM).
+        if meta.is_quantized
+            && patches.is_empty()
+            && anima_cuda_ops::cuda_available()
+            && device.is_cuda()
+            && dtype == DType::BF16
+        {
+            let (dense, quant) = load_native_blackwell_weights(path, device, dtype)?;
+            let vb = VarBuilder::from_tensors(dense, dtype, device);
+            let vb = if prefix.is_empty() { vb } else { vb.pp(prefix) };
+            return Ok(Self::new_with_quant(cfg, vb, Some(&quant), &meta.prefix)?);
+        }
+
+        let tensors = load_safetensors_with_quant_and_lora(path, &meta.prefix, patches, device, dtype)?;
+        let vb = VarBuilder::from_tensors(tensors, dtype, device);
+        let vb = if prefix.is_empty() { vb } else { vb.pp(prefix) };
+        Ok(Self::new(cfg, vb)?)
+    }
+
+    /// Precompute the adapted cross-attention embedding once per prompt so the
+    /// `LLMAdapter` does not re-execute on every denoising step.
+    pub fn preprocess_conditioning(
+        &self,
+        entry: &ConditioningEntry,
+        device: &Device,
+        dtype: DType,
+    ) -> anyhow::Result<Tensor> {
+        let embeds = entry.embeds.to_device(device)?.to_dtype(dtype)?;
+        if let Some(ref ids) = entry.t5xxl_ids {
+            let ids = ids.to_device(device)?;
+            let weights = match entry.t5xxl_weights {
+                Some(ref w) => Some(w.to_device(device)?.to_dtype(dtype)?),
+                None => None,
+            };
+            Ok(self
+                .llm_adapter
+                .preprocess_text_embeds(&embeds, &ids, weights.as_ref())?)
+        } else {
+            Ok(embeds)
+        }
+    }
+
+    fn patchify_and_embed(&self, x: &Tensor) -> Result<(Tensor, usize, usize, usize)> {
+        let (b, c, t, h, w) = x.dims5()?;
+        let pt = self.cfg.patch_temporal;
+        let ps = self.cfg.patch_spatial;
+        if t % pt != 0 || h % ps != 0 || w % ps != 0 {
+            candle_core::bail!(
+                "latent dims ({t}, {h}, {w}) must be divisible by patch size ({pt}, {ps}, {ps})"
+            );
+        }
+        let tp = t / pt;
+        let hp = h / ps;
+        let wp = w / ps;
+
+        // Rearrange: b c (tp pt) (hp ps) (wp ps) -> b tp hp wp (c pt ps ps)
+        let x = x
+            .reshape(&[b, c, tp, pt, hp, ps, wp, ps])?
+            .permute([0, 2, 4, 6, 1, 3, 5, 7])?
+            .contiguous()?
+            .reshape((b, tp, hp, wp, c * pt * ps * ps))?;
+        let emb = apply_linear_nd(&self.x_embedder, &x)?;
+        Ok((emb, tp, hp, wp))
+    }
+
+    fn unpatchify(&self, x: &Tensor, orig_t: usize, orig_h: usize, orig_w: usize) -> Result<Tensor> {
+        let (b, tp, hp, wp, _) = x.dims5()?;
+        let pt = self.cfg.patch_temporal;
+        let ps = self.cfg.patch_spatial;
+        let c = self.cfg.out_channels;
+
+        // Rearrange: b tp hp wp (ps ps pt c) -> b c (tp pt) (hp ps) (wp ps)
+        // Matches predict2.py `unpatchify` pattern: `B T H W (p1 p2 t C) -> B C (T t) (H p1) (W p2)`
+        let out = x
+            .reshape(&[b, tp, hp, wp, ps, ps, pt, c])?
+            .permute([0, 7, 1, 6, 2, 4, 3, 5])?
+            .contiguous()?
+            .reshape((b, c, tp * pt, hp * ps, wp * ps))?;
+        out.narrow(2, 0, orig_t)?
+            .narrow(3, 0, orig_h)?
+            .narrow(4, 0, orig_w)
+    }
+
+    /// Precompute RoPE tables, padding mask, and sinusoidal frequency vector
+    /// once on GPU before the denoising loop so steps perform zero HtoD copies.
+    pub fn prepare_run_cache(
+        &self,
+        batch: usize,
+        orig_t: usize,
+        orig_h: usize,
+        orig_w: usize,
+        fps: Option<f64>,
+        device: &Device,
+        dtype: DType,
+    ) -> Result<DiTRunCache> {
+        let pt = self.cfg.patch_temporal;
+        let ps = self.cfg.patch_spatial;
+        let tp = orig_t / pt;
+        let hp = orig_h / ps;
+        let wp = orig_w / ps;
+
+        let rope = self
+            .pos_embedder
+            .generate_cos_sin(tp, hp, wp, fps, device, dtype)?;
+        let padding_mask = if self.cfg.concat_padding_mask {
+            Some(Tensor::zeros((batch, 1, orig_t, orig_h, orig_w), dtype, device)?)
+        } else {
+            None
+        };
+
+        let half_dim = self.cfg.model_channels / 2;
+        let log_10000 = -(10000.0f64.ln());
+        let freqs: Vec<f32> = (0..half_dim)
+            .map(|i| (log_10000 * (i as f64 / half_dim as f64)).exp() as f32)
+            .collect();
+        let sin_freqs = Tensor::from_vec(freqs, (1, half_dim), device)?;
+
+        Ok(DiTRunCache {
+            rope,
+            padding_mask,
+            sin_freqs,
+        })
+    }
+
+    /// Zero-host-allocation forward pass using precomputed `DiTRunCache`
+    /// and already-adapted `crossattn_emb`. Safe for CUDA Graph capture & replay.
+    pub fn forward_video_cached(
+        &self,
+        x: &Tensor,
+        timesteps: &Tensor,
+        crossattn_emb: &Tensor,
+        cache: &DiTRunCache,
+    ) -> Result<Tensor> {
+        let (_b, _c, orig_t, orig_h, orig_w) = x.dims5()?;
+        let compute_dtype = crossattn_emb.dtype();
+
+        let x_in = match &cache.padding_mask {
+            Some(mask) => Tensor::cat(&[x, mask], 1)?,
+            None => x.clone(),
+        };
+
+        let (mut hidden, _tp, _hp, _wp) = self.patchify_and_embed(&x_in)?;
+
+        let ts_2d = match timesteps.rank() {
+            1 => timesteps.unsqueeze(1)?,
+            2 => timesteps.clone(),
+            r => candle_core::bail!("expected timesteps rank 1 or 2, got {r}"),
+        };
+        let (tb, tt) = ts_2d.dims2()?;
+        let flat = ts_2d.flatten_all()?.to_dtype(DType::F32)?;
+        let args = flat.unsqueeze(1)?.broadcast_mul(&cache.sin_freqs)?;
+        let t_sin = Tensor::cat(&[&args.cos()?, &args.sin()?], 1)?
+            .reshape((tb, tt, self.cfg.model_channels))?
+            .to_dtype(hidden.dtype())?;
+        let (t_emb, adaln_lora) = self.t_embedder.forward(&t_sin)?;
+        let t_emb = self.t_embedding_norm.forward(&t_emb)?;
+
+        if hidden.dtype() == DType::F16 {
+            hidden = hidden.to_dtype(DType::F32)?;
+        }
+
+        for block in &self.blocks {
+            hidden = block.forward(hidden, &t_emb, &adaln_lora, crossattn_emb, &cache.rope)?;
+        }
+
+        let out = self
+            .final_layer
+            .forward(&hidden.to_dtype(compute_dtype)?, &t_emb, &adaln_lora)?;
+        self.unpatchify(&out, orig_t, orig_h, orig_w)
+    }
+
+    pub fn forward_video(
+        &self,
+        x: &Tensor,
+        timesteps: &Tensor,
+        context: &Tensor,
+        t5xxl_ids: Option<&Tensor>,
+        t5xxl_weights: Option<&Tensor>,
+        fps: Option<f64>,
+    ) -> Result<Tensor> {
+        let (b, _c, orig_t, orig_h, orig_w) = x.dims5()?;
+        let compute_dtype = context.dtype();
+
+        let crossattn_emb = match t5xxl_ids {
+            Some(ids) => self
+                .llm_adapter
+                .preprocess_text_embeds(context, ids, t5xxl_weights)?,
+            None => context.clone(),
+        };
+
+        let cache = self.prepare_run_cache(
+            b,
+            orig_t,
+            orig_h,
+            orig_w,
+            fps,
+            x.device(),
+            compute_dtype,
+        )?;
+        self.forward_video_cached(x, timesteps, &crossattn_emb, &cache)
+    }
+
+    pub fn config(&self) -> &AnimaConfig {
+        &self.cfg
+    }
+
+    pub fn device(&self, fallback: Device) -> Device {
+        let _ = fallback;
+        Device::Cpu
+    }
+}
+
+impl DenoiserModel for AnimaDiT {
+    fn name(&self) -> &str {
+        "anima-dit"
+    }
+
+    fn forward(
+        &self,
+        latent: &Tensor,
+        timestep: &Tensor,
+        cond: &[ConditioningEntry],
+        _hooks: &mut ForwardHooks,
+    ) -> anyhow::Result<Tensor> {
+        let entry = cond
+            .first()
+            .ok_or_else(|| anyhow::anyhow!("AnimaDiT requires at least one conditioning entry"))?;
+
+        // Support both 4D [B, C, H, W] and 5D [B, C, T, H, W] latents cleanly.
+        let (x_5d, was_4d) = match latent.rank() {
+            4 => (latent.unsqueeze(2)?, true),
+            5 => (latent.clone(), false),
+            r => anyhow::bail!("expected latent rank 4 or 5, got {r}"),
+        };
+
+        let out = self.forward_video(
+            &x_5d,
+            timestep,
+            &entry.embeds,
+            entry.t5xxl_ids.as_ref(),
+            entry.t5xxl_weights.as_ref(),
+            None,
+        )?;
+        if was_4d {
+            Ok(out.squeeze(2)?)
+        } else {
+            Ok(out)
+        }
+    }
+}

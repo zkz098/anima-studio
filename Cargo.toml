@@ -1,0 +1,48 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/core",
+    "crates/cuda-ops",
+    "crates/weights",
+    "crates/models",
+    "crates/graph",
+    "crates/server",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+anima-core = { path = "crates/core" }
+anima-cuda-ops = { path = "crates/cuda-ops" }
+anima-weights = { path = "crates/weights" }
+anima-models = { path = "crates/models" }
+anima-graph = { path = "crates/graph" }
+
+candle-core = "0.11"
+candle-nn = "0.11"
+half = "2"
+safetensors = "0.8"
+memmap2 = "0.9"
+petgraph = "0.8"
+blake3 = "1"
+axum = { version = "0.8", features = ["ws"] }
+tokio = { version = "1", features = ["full"] }
+tokio-util = "0.7"
+tower-http = { version = "0.6", features = ["cors", "fs"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ts-rs = { version = "12", features = ["serde-compat", "serde-json-impl"] }
+anyhow = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+tokenizers = "0.23"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+base64 = "0.22"
+rand = "0.9"
+rand_distr = "0.5"
+futures-util = "0.3"

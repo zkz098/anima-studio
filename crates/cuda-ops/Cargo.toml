@@ -1,0 +1,18 @@
+[package]
+name = "anima-cuda-ops"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+cuda = ["candle-core/cuda"]
+flash-attn = ["cuda"]
+
+[dependencies]
+candle-core.workspace = true
+half.workspace = true
+
+[dev-dependencies]
+safetensors.workspace = true
+memmap2.workspace = true
