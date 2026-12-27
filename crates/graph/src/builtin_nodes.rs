@@ -417,6 +417,10 @@ impl NodeExecutor for KSamplerNode {
         )?;
         let latent_fmt = Wan21LatentFormat::default();
 
+        let use_cuda_graph = params
+            .get("use_cuda_graph")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
         let opts = SamplerOptions {
             width: lw * 8,
             height: lh * 8,
@@ -426,8 +430,22 @@ impl NodeExecutor for KSamplerNode {
             seed,
             sampler,
             batched_cfg: true,
-            use_cuda_graph: false,
+            use_cuda_graph,
         };
+
+        // Offload CPU RGB conversion + JPEG encoding to a bounded worker thread so
+        // preview encoding never stalls the GPU sampling loop (drops stale frames).
+        let (preview_tx, preview_rx) = std::sync::mpsc::sync_channel::<Tensor>(1);
+        let (result_tx, result_rx) = std::sync::mpsc::channel::<String>();
+        let preview_worker = std::thread::spawn(move || {
+            while let Ok(rgb_t) = preview_rx.recv() {
+                if let Ok(rgb) = tensor_to_rgb_image(&rgb_t)
+                    && let Ok(data_url) = encode_data_url(&rgb, ImageFormat::Jpeg, "image/jpeg")
+                {
+                    let _ = result_tx.send(data_url);
+                }
+            }
+        });
 
         let sampled = sample_flow_matching(
             &dit,
@@ -445,21 +463,32 @@ impl NodeExecutor for KSamplerNode {
                     it_per_sec,
                 });
 
+                while let Ok(data_url) = result_rx.try_recv() {
+                    ctx.emit_event(ServerEvent::ImagePreview {
+                        job_id: ctx.job_id.to_string(),
+                        node_id: ctx.node_id.to_string(),
+                        data_url,
+                    });
+                }
+
                 if step % 2 == 0 || step == total {
-                    if let Ok(rgb_t) = latent_fmt.latent_to_rgb_preview(x)
-                        && let Ok(rgb) = tensor_to_rgb_image(&rgb_t)
-                        && let Ok(data_url) = encode_data_url(&rgb, ImageFormat::Jpeg, "image/jpeg")
-                    {
-                        ctx.emit_event(ServerEvent::ImagePreview {
-                            job_id: ctx.job_id.to_string(),
-                            node_id: ctx.node_id.to_string(),
-                            data_url,
-                        });
+                    if let Ok(rgb_t) = latent_fmt.latent_to_rgb_preview(x) {
+                        let _ = preview_tx.try_send(rgb_t);
                     }
                 }
                 !ctx.is_cancelled()
             },
-        )?;
+        );
+        drop(preview_tx);
+        let _ = preview_worker.join();
+        while let Ok(data_url) = result_rx.try_recv() {
+            ctx.emit_event(ServerEvent::ImagePreview {
+                job_id: ctx.job_id.to_string(),
+                node_id: ctx.node_id.to_string(),
+                data_url,
+            });
+        }
+        let sampled = sampled?;
 
         Ok(HashMap::from([(
             "latent".into(),

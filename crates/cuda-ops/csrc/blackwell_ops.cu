@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <map>
 #include <mutex>
 #include <tuple>
@@ -519,6 +520,7 @@ __global__ void fused_adaln_layernorm_d2048_bf16_kernel(
     const __nv_bfloat16* __restrict__ shift,
     __nv_bfloat16* __restrict__ out,
     int S,
+    int mod_stride,
     float eps
 ) {
     __shared__ float smem[8];
@@ -549,8 +551,8 @@ __global__ void fused_adaln_layernorm_d2048_bf16_kernel(
     float var = block_reduce_sum_256(sum_sq, smem) * (1.0f / 2048.0f);
     float inv_std = rsqrtf(var + eps);
 
-    const uint4 scv = reinterpret_cast<const uint4*>(scale + static_cast<size_t>(g) * 2048)[v];
-    const uint4 shv = reinterpret_cast<const uint4*>(shift + static_cast<size_t>(g) * 2048)[v];
+    const uint4 scv = reinterpret_cast<const uint4*>(scale + static_cast<size_t>(g) * mod_stride)[v];
+    const uint4 shv = reinterpret_cast<const uint4*>(shift + static_cast<size_t>(g) * mod_stride)[v];
     const __nv_bfloat162* scp = reinterpret_cast<const __nv_bfloat162*>(&scv);
     const __nv_bfloat162* shp = reinterpret_cast<const __nv_bfloat162*>(&shv);
     uint4 ov;
@@ -573,14 +575,15 @@ __global__ void fused_adaln_layernorm_bf16_kernel(
     __nv_bfloat16* __restrict__ out,
     int S,
     int D,
+    int mod_stride,
     float eps
 ) {
     __shared__ float smem[8];
     int row = blockIdx.x;
     int g = row / S;
     const __nv_bfloat16* xr = x + static_cast<size_t>(row) * D;
-    const __nv_bfloat16* scr = scale + static_cast<size_t>(g) * D;
-    const __nv_bfloat16* shr = shift + static_cast<size_t>(g) * D;
+    const __nv_bfloat16* scr = scale + static_cast<size_t>(g) * mod_stride;
+    const __nv_bfloat16* shr = shift + static_cast<size_t>(g) * mod_stride;
     __nv_bfloat16* orow = out + static_cast<size_t>(row) * D;
 
     float sum = 0.0f;
@@ -667,7 +670,7 @@ __global__ void fused_rope_3d_bshd_bf16_kernel(
     out[x_base + j + half] = __float2bfloat16(x1 * c1 + x0 * s1);
 }
 
-// 4. Fused residual gate: out = x + y * gate (x,y: [G, S, D], gate: [G, D]).
+// 4. Fused residual gate: out = x + y * gate (x,y: [G, S, D], gate: [G, gate_stride]).
 __global__ void fused_residual_gate_vec_bf16_kernel(
     const uint4* __restrict__ x,
     const uint4* __restrict__ y,
@@ -675,7 +678,8 @@ __global__ void fused_residual_gate_vec_bf16_kernel(
     uint4* __restrict__ out,
     size_t total_vec,
     int S,
-    int D_vec
+    int D_vec,
+    int gate_stride_vec
 ) {
     size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= total_vec) return;
@@ -685,7 +689,7 @@ __global__ void fused_residual_gate_vec_bf16_kernel(
 
     uint4 xv = x[idx];
     uint4 yv = y[idx];
-    uint4 gv = gate[static_cast<size_t>(g) * D_vec + c];
+    uint4 gv = gate[static_cast<size_t>(g) * gate_stride_vec + c];
     const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xv);
     const __nv_bfloat162* yp = reinterpret_cast<const __nv_bfloat162*>(&yv);
     const __nv_bfloat162* gp = reinterpret_cast<const __nv_bfloat162*>(&gv);
@@ -708,7 +712,8 @@ __global__ void fused_residual_gate_scalar_bf16_kernel(
     __nv_bfloat16* __restrict__ out,
     size_t total_elems,
     int S,
-    int D
+    int D,
+    int gate_stride
 ) {
     size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= total_elems) return;
@@ -716,7 +721,7 @@ __global__ void fused_residual_gate_scalar_bf16_kernel(
     int c = static_cast<int>(idx % D);
     int g = static_cast<int>(row / S);
     float v = __bfloat162float(x[idx])
-            + __bfloat162float(y[idx]) * __bfloat162float(gate[static_cast<size_t>(g) * D + c]);
+            + __bfloat162float(y[idx]) * __bfloat162float(gate[static_cast<size_t>(g) * gate_stride + c]);
     out[idx] = __float2bfloat16(v);
 }
 
@@ -728,6 +733,7 @@ __global__ void adaln_stats_and_amax_d2048_kernel(
     float* __restrict__ stats,
     float* __restrict__ out_amax,
     int S,
+    int mod_stride,
     float eps
 ) {
     __shared__ float smem[8];
@@ -763,8 +769,8 @@ __global__ void adaln_stats_and_amax_d2048_kernel(
         stats[2 * row + 1] = inv_std;
     }
 
-    const uint4 scv = reinterpret_cast<const uint4*>(scale + static_cast<size_t>(g) * 2048)[v];
-    const uint4 shv = reinterpret_cast<const uint4*>(shift + static_cast<size_t>(g) * 2048)[v];
+    const uint4 scv = reinterpret_cast<const uint4*>(scale + static_cast<size_t>(g) * mod_stride)[v];
+    const uint4 shv = reinterpret_cast<const uint4*>(shift + static_cast<size_t>(g) * mod_stride)[v];
     const __nv_bfloat162* scp = reinterpret_cast<const __nv_bfloat162*>(&scv);
     const __nv_bfloat162* shp = reinterpret_cast<const __nv_bfloat162*>(&shv);
     float local_max = 0.0f;
@@ -790,14 +796,15 @@ __global__ void adaln_stats_and_amax_kernel(
     float* __restrict__ out_amax,
     int S,
     int D,
+    int mod_stride,
     float eps
 ) {
     __shared__ float smem[8];
     int row = blockIdx.x;
     int g = row / S;
     const __nv_bfloat16* xr = x + static_cast<size_t>(row) * D;
-    const __nv_bfloat16* scr = scale + static_cast<size_t>(g) * D;
-    const __nv_bfloat16* shr = shift + static_cast<size_t>(g) * D;
+    const __nv_bfloat16* scr = scale + static_cast<size_t>(g) * mod_stride;
+    const __nv_bfloat16* shr = shift + static_cast<size_t>(g) * mod_stride;
 
     float sum = 0.0f;
     for (int c = threadIdx.x; c < D; c += blockDim.x) {
@@ -842,6 +849,7 @@ __global__ void adaln_to_nvfp4_blocked_kernel(
     int M_pad,
     int S,
     int D,
+    int mod_stride,
     int scale_cols,
     int scale_cols_pad,
     int n_cb
@@ -870,8 +878,8 @@ __global__ void adaln_to_nvfp4_blocked_kernel(
     float x_scale_2 = fmaxf((*x_amax) / (FP8_E4M3_MAX * FP4_E2M1_MAX), 1e-12f);
 
     const __nv_bfloat16* xr = x + static_cast<size_t>(r) * D + sc * 16;
-    const __nv_bfloat16* scr = scale + static_cast<size_t>(g) * D + sc * 16;
-    const __nv_bfloat16* shr = shift + static_cast<size_t>(g) * D + sc * 16;
+    const __nv_bfloat16* scr = scale + static_cast<size_t>(g) * mod_stride + sc * 16;
+    const __nv_bfloat16* shr = shift + static_cast<size_t>(g) * mod_stride + sc * 16;
 
     float vals[16];
     float amax = 0.0f;
@@ -1184,6 +1192,16 @@ int run_block_scaled_matmul(
         K
     );
 
+    float beta_val = 0.0f;
+    const void* beta_ptr = (ptr_mode == CUBLASLT_POINTER_MODE_DEVICE) ? static_cast<const void*>(st.beta_zero) : &beta_val;
+    void* d_out = y_ptr;
+    if (M_pad != M) {
+        if (!st.ensure_y_pad(static_cast<size_t>(M_pad) * N)) {
+            return -14;
+        }
+        d_out = st.y_pad;
+    }
+
     auto it = st.plan_cache.find(key);
     if (it == st.plan_cache.end()) {
         DeviceState::CachedPlan plan;
@@ -1213,10 +1231,11 @@ int run_block_scaled_matmul(
         size_t ws = WORKSPACE_BYTES;
         cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws));
 
-        cublasLtMatmulHeuristicResult_t heuristic;
+        constexpr int MAX_ALGOS = 8;
+        cublasLtMatmulHeuristicResult_t heuristics[MAX_ALGOS];
         int returned = 0;
         cublasStatus_t h_st = cublasLtMatmulAlgoGetHeuristic(
-            st.handle, plan.op_desc, plan.a_desc, plan.b_desc, plan.c_desc, plan.c_desc, pref, 1, &heuristic, &returned
+            st.handle, plan.op_desc, plan.a_desc, plan.b_desc, plan.c_desc, plan.c_desc, pref, MAX_ALGOS, heuristics, &returned
         );
         cublasLtMatmulPreferenceDestroy(pref);
         if (h_st != CUBLAS_STATUS_SUCCESS || returned == 0) {
@@ -1224,23 +1243,64 @@ int run_block_scaled_matmul(
                     static_cast<int>(h_st), returned, M_pad, N, K);
             return -13;
         }
-        plan.algo = heuristic.algo;
+
+        plan.algo = heuristics[0].algo;
+        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+        cudaStreamIsCapturing(stream, &cap_status);
+        if (returned > 1 && cap_status == cudaStreamCaptureStatusNone && std::getenv("ANIMA_NO_AUTOTUNE") == nullptr) {
+            cudaEvent_t ev_start = nullptr, ev_stop = nullptr;
+            if (cudaEventCreate(&ev_start) == cudaSuccess && cudaEventCreate(&ev_stop) == cudaSuccess) {
+                float best_ms = 1e30f;
+                int best_idx = 0;
+                for (int i = 0; i < returned; ++i) {
+                    cublasStatus_t w_st = cublasLtMatmul(
+                        st.handle, plan.op_desc, alpha_ptr,
+                        w_ptr, plan.a_desc,
+                        x_q_ptr, plan.b_desc,
+                        beta_ptr,
+                        d_out, plan.c_desc,
+                        d_out, plan.c_desc,
+                        &heuristics[i].algo,
+                        st.workspace, WORKSPACE_BYTES, stream
+                    );
+                    if (w_st != CUBLAS_STATUS_SUCCESS) continue;
+                    cudaEventRecord(ev_start, stream);
+                    bool ok = true;
+                    for (int rep = 0; rep < 3; ++rep) {
+                        if (cublasLtMatmul(
+                                st.handle, plan.op_desc, alpha_ptr,
+                                w_ptr, plan.a_desc,
+                                x_q_ptr, plan.b_desc,
+                                beta_ptr,
+                                d_out, plan.c_desc,
+                                d_out, plan.c_desc,
+                                &heuristics[i].algo,
+                                st.workspace, WORKSPACE_BYTES, stream
+                            ) != CUBLAS_STATUS_SUCCESS) {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    cudaEventRecord(ev_stop, stream);
+                    if (!ok) continue;
+                    if (cudaEventSynchronize(ev_stop) != cudaSuccess) continue;
+                    float ms = 0.0f;
+                    if (cudaEventElapsedTime(&ms, ev_start, ev_stop) == cudaSuccess && ms < best_ms) {
+                        best_ms = ms;
+                        best_idx = i;
+                    }
+                }
+                plan.algo = heuristics[best_idx].algo;
+                cudaEventDestroy(ev_start);
+                cudaEventDestroy(ev_stop);
+            }
+        }
         it = st.plan_cache.emplace(key, plan).first;
     }
 
     DeviceState::CachedPlan& plan = it->second;
     cublasLtMatmulDescSetAttribute(plan.op_desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &w_scale_ptr, sizeof(w_scale_ptr));
     cublasLtMatmulDescSetAttribute(plan.op_desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &x_scale_ptr, sizeof(x_scale_ptr));
-
-    float beta_val = 0.0f;
-    const void* beta_ptr = (ptr_mode == CUBLASLT_POINTER_MODE_DEVICE) ? static_cast<const void*>(st.beta_zero) : &beta_val;
-    void* d_out = y_ptr;
-    if (M_pad != M) {
-        if (!st.ensure_y_pad(static_cast<size_t>(M_pad) * N)) {
-            return -14;
-        }
-        d_out = st.y_pad;
-    }
 
     cublasStatus_t m_st = cublasLtMatmul(
         st.handle,
@@ -1587,7 +1647,7 @@ int anima_fused_adaln_layernorm_bf16(
             reinterpret_cast<const __nv_bfloat16*>(scale),
             reinterpret_cast<const __nv_bfloat16*>(shift),
             reinterpret_cast<__nv_bfloat16*>(out),
-            S, eps
+            S, D, eps
         );
     } else {
         fused_adaln_layernorm_bf16_kernel<<<rows, 256, 0, stream>>>(
@@ -1595,7 +1655,43 @@ int anima_fused_adaln_layernorm_bf16(
             reinterpret_cast<const __nv_bfloat16*>(scale),
             reinterpret_cast<const __nv_bfloat16*>(shift),
             reinterpret_cast<__nv_bfloat16*>(out),
-            S, D, eps
+            S, D, D, eps
+        );
+    }
+    return static_cast<int>(cudaGetLastError());
+}
+
+int anima_fused_adaln_layernorm_packed_bf16(
+    const void* x,
+    const void* mod_sum,
+    void* out,
+    int G,
+    int S,
+    int D,
+    int mod_stride,
+    float eps,
+    void* stream_ptr
+) {
+    if (G <= 0 || S <= 0 || D <= 0 || mod_stride < 2 * D) return -1;
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    int rows = G * S;
+    const auto* shift = reinterpret_cast<const __nv_bfloat16*>(mod_sum);
+    const auto* scale = shift + D;
+    if (D == 2048 && (mod_stride & 7) == 0) {
+        fused_adaln_layernorm_d2048_bf16_kernel<<<rows, 256, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(x),
+            scale,
+            shift,
+            reinterpret_cast<__nv_bfloat16*>(out),
+            S, mod_stride, eps
+        );
+    } else {
+        fused_adaln_layernorm_bf16_kernel<<<rows, 256, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(x),
+            scale,
+            shift,
+            reinterpret_cast<__nv_bfloat16*>(out),
+            S, D, mod_stride, eps
         );
     }
     return static_cast<int>(cudaGetLastError());
@@ -1649,7 +1745,7 @@ int anima_fused_residual_gate_bf16(
             reinterpret_cast<const uint4*>(y),
             reinterpret_cast<const uint4*>(gate),
             reinterpret_cast<uint4*>(out),
-            total_vec, S, d_vec
+            total_vec, S, d_vec, d_vec
         );
     } else {
         size_t total_elems = static_cast<size_t>(G) * S * D;
@@ -1660,7 +1756,49 @@ int anima_fused_residual_gate_bf16(
             reinterpret_cast<const __nv_bfloat16*>(y),
             reinterpret_cast<const __nv_bfloat16*>(gate),
             reinterpret_cast<__nv_bfloat16*>(out),
-            total_elems, S, D
+            total_elems, S, D, D
+        );
+    }
+    return static_cast<int>(cudaGetLastError());
+}
+
+int anima_fused_residual_gate_packed_bf16(
+    const void* x,
+    const void* y,
+    const void* mod_sum,
+    void* out,
+    int G,
+    int S,
+    int D,
+    int mod_stride,
+    void* stream_ptr
+) {
+    if (G <= 0 || S <= 0 || D <= 0 || mod_stride < 3 * D) return -1;
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    const auto* gate = reinterpret_cast<const __nv_bfloat16*>(mod_sum) + 2 * D;
+    if ((D & 7) == 0 && (mod_stride & 7) == 0) {
+        int d_vec = D >> 3;
+        int stride_vec = mod_stride >> 3;
+        size_t total_vec = static_cast<size_t>(G) * S * d_vec;
+        int threads = 256;
+        int blocks = static_cast<int>((total_vec + threads - 1) / threads);
+        fused_residual_gate_vec_bf16_kernel<<<blocks, threads, 0, stream>>>(
+            reinterpret_cast<const uint4*>(x),
+            reinterpret_cast<const uint4*>(y),
+            reinterpret_cast<const uint4*>(gate),
+            reinterpret_cast<uint4*>(out),
+            total_vec, S, d_vec, stride_vec
+        );
+    } else {
+        size_t total_elems = static_cast<size_t>(G) * S * D;
+        int threads = 256;
+        int blocks = static_cast<int>((total_elems + threads - 1) / threads);
+        fused_residual_gate_scalar_bf16_kernel<<<blocks, threads, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(x),
+            reinterpret_cast<const __nv_bfloat16*>(y),
+            gate,
+            reinterpret_cast<__nv_bfloat16*>(out),
+            total_elems, S, D, mod_stride
         );
     }
     return static_cast<int>(cudaGetLastError());
@@ -1701,7 +1839,7 @@ int anima_adaln_quantize_nvfp4_bf16(
             reinterpret_cast<const __nv_bfloat16*>(shift),
             st.adaln_stats,
             reinterpret_cast<float*>(out_amax),
-            S, eps
+            S, D, eps
         );
     } else {
         adaln_stats_and_amax_kernel<<<M, 256, 0, stream>>>(
@@ -1710,7 +1848,7 @@ int anima_adaln_quantize_nvfp4_bf16(
             reinterpret_cast<const __nv_bfloat16*>(shift),
             st.adaln_stats,
             reinterpret_cast<float*>(out_amax),
-            S, D, eps
+            S, D, D, eps
         );
     }
 
@@ -1725,7 +1863,7 @@ int anima_adaln_quantize_nvfp4_bf16(
         reinterpret_cast<const float*>(out_amax),
         reinterpret_cast<uint8_t*>(out_q),
         reinterpret_cast<uint8_t*>(out_scale),
-        M, M_pad, S, D, scale_cols, scale_cols_pad, n_cb
+        M, M_pad, S, D, D, scale_cols, scale_cols_pad, n_cb
     );
     return static_cast<int>(cudaGetLastError());
 }
@@ -1909,17 +2047,15 @@ __global__ void compute_gelu_amax_bf16_kernel(
             #pragma unroll
             for (int i = 0; i < 4; ++i) {
                 float2 f = __bfloat1622float2(p[i]);
-                float g0 = gelu_erf_f32(f.x);
-                float g1 = gelu_erf_f32(f.y);
-                local = fmaxf(local, fmaxf(fabsf(g0), fabsf(g1)));
+                local = fmaxf(local, fmaxf(f.x, f.y));
             }
         }
         for (size_t idx = (n_vec << 3) + tid; idx < n_elems; idx += stride) {
-            local = fmaxf(local, fabsf(gelu_erf_f32(__bfloat162float(x[idx]))));
+            local = fmaxf(local, __bfloat162float(x[idx]));
         }
     } else {
         for (size_t idx = tid; idx < n_elems; idx += stride) {
-            local = fmaxf(local, fabsf(gelu_erf_f32(__bfloat162float(x[idx]))));
+            local = fmaxf(local, __bfloat162float(x[idx]));
         }
     }
     smem[threadIdx.x] = local;
@@ -1935,6 +2071,19 @@ __global__ void compute_gelu_amax_bf16_kernel(
     if (threadIdx.x == 0) {
         atomicMaxFloat(out_amax, smem[0]);
     }
+}
+
+__global__ void finalize_gelu_amax_and_alpha_kernel(
+    float* __restrict__ inout_amax,
+    float w_scale_2,
+    float* __restrict__ out_alpha
+) {
+    float max_x = *inout_amax;
+    // GELU_erf(x) is strictly increasing for x >= 0 and has global min ~ -0.1700404 at x ~ -0.7518.
+    float gelu_amax = fmaxf(gelu_erf_f32(max_x), 0.1700404f);
+    *inout_amax = gelu_amax;
+    float x_scale_2 = fmaxf(gelu_amax / (FP8_E4M3_MAX * FP4_E2M1_MAX), 1e-12f);
+    *out_alpha = x_scale_2 * w_scale_2;
 }
 
 __global__ void gelu_to_nvfp4_blocked_kernel(
@@ -2088,7 +2237,7 @@ int anima_gelu_nvfp4_linear_bf16(
         n_elems,
         st.amax_buf
     );
-    compute_nvfp4_alpha_kernel<<<1, 1, 0, stream>>>(st.amax_buf, w_scale_2, st.alpha_buf);
+    finalize_gelu_amax_and_alpha_kernel<<<1, 1, 0, stream>>>(st.amax_buf, w_scale_2, st.alpha_buf);
 
     int total_groups = M_pad * scale_cols_pad;
     int threads = 256;
@@ -2125,6 +2274,7 @@ static int run_adaln_to_scratch_nvfp4(
     int G,
     int S,
     int K,
+    int mod_stride,
     float eps,
     int* out_M,
     int* out_M_pad,
@@ -2142,14 +2292,14 @@ static int run_adaln_to_scratch_nvfp4(
     if (!st.ensure_adaln_stats(static_cast<size_t>(M) * 2)) return -5;
 
     cudaMemsetAsync(st.amax_buf, 0, sizeof(float), stream);
-    if (K == 2048) {
+    if (K == 2048 && (mod_stride & 7) == 0) {
         adaln_stats_and_amax_d2048_kernel<<<M, 256, 0, stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(x),
             reinterpret_cast<const __nv_bfloat16*>(scale),
             reinterpret_cast<const __nv_bfloat16*>(shift),
             st.adaln_stats,
             st.amax_buf,
-            S, eps
+            S, mod_stride, eps
         );
     } else {
         adaln_stats_and_amax_kernel<<<M, 256, 0, stream>>>(
@@ -2158,7 +2308,7 @@ static int run_adaln_to_scratch_nvfp4(
             reinterpret_cast<const __nv_bfloat16*>(shift),
             st.adaln_stats,
             st.amax_buf,
-            S, K, eps
+            S, K, mod_stride, eps
         );
     }
 
@@ -2173,7 +2323,7 @@ static int run_adaln_to_scratch_nvfp4(
         st.amax_buf,
         st.x_q,
         st.x_scale,
-        M, M_pad, S, K, scale_cols, scale_cols_pad, n_cb
+        M, M_pad, S, K, mod_stride, scale_cols, scale_cols_pad, n_cb
     );
 
     *out_M = M;
@@ -2203,7 +2353,51 @@ int anima_adaln_nvfp4_linear_bf16(
     if (!st.ensure_init()) return -2;
 
     int M = 0, M_pad = 0;
-    int rc = run_adaln_to_scratch_nvfp4(st, x, scale, shift, G, S, K, eps, &M, &M_pad, stream);
+    int rc = run_adaln_to_scratch_nvfp4(st, x, scale, shift, G, S, K, K, eps, &M, &M_pad, stream);
+    if (rc != 0) return rc;
+
+    compute_nvfp4_alpha_kernel<<<1, 1, 0, stream>>>(st.amax_buf, w_scale_2, st.alpha_buf);
+    return run_block_scaled_matmul(
+        st,
+        CUDA_R_4F_E2M1,
+        CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3,
+        w_fp4,
+        w_scale_blocked,
+        st.x_q,
+        st.x_scale,
+        y_bf16,
+        M, M_pad, N, K,
+        st.alpha_buf,
+        CUBLASLT_POINTER_MODE_DEVICE,
+        stream
+    );
+}
+
+int anima_adaln_nvfp4_linear_packed_bf16(
+    const void* x,
+    const void* mod_sum,
+    const void* w_fp4,
+    const void* w_scale_blocked,
+    float w_scale_2,
+    void* y_bf16,
+    int G,
+    int S,
+    int N,
+    int K,
+    int mod_stride,
+    float eps,
+    void* stream_ptr
+) {
+    if (G <= 0 || S <= 0 || (K % 16) != 0 || (N % 16) != 0 || mod_stride < 2 * K) return -1;
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    DeviceState& st = get_state();
+    std::lock_guard<std::mutex> lock(st.mu);
+    if (!st.ensure_init()) return -2;
+
+    const auto* shift = reinterpret_cast<const __nv_bfloat16*>(mod_sum);
+    const auto* scale = shift + K;
+    int M = 0, M_pad = 0;
+    int rc = run_adaln_to_scratch_nvfp4(st, x, scale, shift, G, S, K, mod_stride, eps, &M, &M_pad, stream);
     if (rc != 0) return rc;
 
     compute_nvfp4_alpha_kernel<<<1, 1, 0, stream>>>(st.amax_buf, w_scale_2, st.alpha_buf);
@@ -2253,7 +2447,67 @@ int anima_adaln_nvfp4_qkv_bf16(
     if (!st.ensure_init()) return -2;
 
     int M = 0, M_pad = 0;
-    int rc = run_adaln_to_scratch_nvfp4(st, x, scale, shift, G, S, K, eps, &M, &M_pad, stream);
+    int rc = run_adaln_to_scratch_nvfp4(st, x, scale, shift, G, S, K, K, eps, &M, &M_pad, stream);
+    if (rc != 0) return rc;
+
+    const void* ws[3] = {wq, wk, wv};
+    const void* wss[3] = {wqs, wks, wvs};
+    const float s2s[3] = {s2q, s2k, s2v};
+    void* outs[3] = {out_q, out_k, out_v};
+    for (int i = 0; i < 3; ++i) {
+        compute_nvfp4_alpha_kernel<<<1, 1, 0, stream>>>(st.amax_buf, s2s[i], st.alpha_buf);
+        rc = run_block_scaled_matmul(
+            st,
+            CUDA_R_4F_E2M1,
+            CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3,
+            ws[i],
+            wss[i],
+            st.x_q,
+            st.x_scale,
+            outs[i],
+            M, M_pad, N, K,
+            st.alpha_buf,
+            CUBLASLT_POINTER_MODE_DEVICE,
+            stream
+        );
+        if (rc != 0) return rc;
+    }
+    return 0;
+}
+
+int anima_adaln_nvfp4_qkv_packed_bf16(
+    const void* x,
+    const void* mod_sum,
+    const void* wq,
+    const void* wqs,
+    float s2q,
+    const void* wk,
+    const void* wks,
+    float s2k,
+    const void* wv,
+    const void* wvs,
+    float s2v,
+    void* out_q,
+    void* out_k,
+    void* out_v,
+    int G,
+    int S,
+    int N,
+    int K,
+    int mod_stride,
+    float eps,
+    void* stream_ptr
+) {
+    if (G <= 0 || S <= 0 || (K % 16) != 0 || (N % 16) != 0 || mod_stride < 2 * K) return -1;
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    DeviceState& st = get_state();
+    std::lock_guard<std::mutex> lock(st.mu);
+    if (!st.ensure_init()) return -2;
+
+    const auto* shift = reinterpret_cast<const __nv_bfloat16*>(mod_sum);
+    const auto* scale = shift + K;
+    int M = 0, M_pad = 0;
+    int rc = run_adaln_to_scratch_nvfp4(st, x, scale, shift, G, S, K, mod_stride, eps, &M, &M_pad, stream);
     if (rc != 0) return rc;
 
     const void* ws[3] = {wq, wk, wv};
@@ -2282,3 +2536,159 @@ int anima_adaln_nvfp4_qkv_bf16(
 }
 
 } // extern "C"
+
+// ============================================================================
+// Fused VAE Channel-first RMSNorm (+ optional SiLU):
+//   out = F.normalize(x, dim=1) * sqrt(C) * gamma   (optionally followed by SiLU)
+// Coalesced NCHW layout: x, out [B, C, HW], gamma [C].
+// ============================================================================
+template <bool APPLY_SILU>
+__global__ void fused_channel_rmsnorm_bf16_vec_kernel(
+    const __nv_bfloat162* __restrict__ x,
+    const __nv_bfloat16* __restrict__ gamma,
+    __nv_bfloat162* __restrict__ out,
+    int B,
+    int C,
+    int HW2,
+    float scale_c
+) {
+    __shared__ float s_gamma[512];
+    const bool use_smem = (C <= 512);
+    if (use_smem) {
+        for (int c = threadIdx.x; c < C; c += blockDim.x) {
+            s_gamma[c] = __bfloat162float(gamma[c]);
+        }
+        __syncthreads();
+    }
+
+    int hw2 = blockIdx.x * blockDim.x + threadIdx.x;
+    int b = blockIdx.y;
+    if (b >= B || hw2 >= HW2) return;
+
+    const size_t batch_offset = static_cast<size_t>(b) * static_cast<size_t>(C) * static_cast<size_t>(HW2);
+    const __nv_bfloat162* xb = x + batch_offset + hw2;
+    __nv_bfloat162* ob = out + batch_offset + hw2;
+
+    float sum_sq0 = 0.0f;
+    float sum_sq1 = 0.0f;
+    for (int c = 0; c < C; ++c) {
+        float2 f = __bfloat1622float2(xb[static_cast<size_t>(c) * HW2]);
+        sum_sq0 += f.x * f.x;
+        sum_sq1 += f.y * f.y;
+    }
+
+    float inv0 = scale_c / fmaxf(sqrtf(sum_sq0), 1e-12f);
+    float inv1 = scale_c / fmaxf(sqrtf(sum_sq1), 1e-12f);
+
+    for (int c = 0; c < C; ++c) {
+        float g = use_smem ? s_gamma[c] : __bfloat162float(gamma[c]);
+        float2 f = __bfloat1622float2(xb[static_cast<size_t>(c) * HW2]);
+        float y0 = f.x * inv0 * g;
+        float y1 = f.y * inv1 * g;
+        if constexpr (APPLY_SILU) {
+            y0 = y0 / (1.0f + expf(-y0));
+            y1 = y1 / (1.0f + expf(-y1));
+        }
+        ob[static_cast<size_t>(c) * HW2] = __floats2bfloat162_rn(y0, y1);
+    }
+}
+
+template <bool APPLY_SILU>
+__global__ void fused_channel_rmsnorm_bf16_scalar_kernel(
+    const __nv_bfloat16* __restrict__ x,
+    const __nv_bfloat16* __restrict__ gamma,
+    __nv_bfloat16* __restrict__ out,
+    int B,
+    int C,
+    int HW,
+    float scale_c
+) {
+    __shared__ float s_gamma[512];
+    const bool use_smem = (C <= 512);
+    if (use_smem) {
+        for (int c = threadIdx.x; c < C; c += blockDim.x) {
+            s_gamma[c] = __bfloat162float(gamma[c]);
+        }
+        __syncthreads();
+    }
+
+    int hw = blockIdx.x * blockDim.x + threadIdx.x;
+    int b = blockIdx.y;
+    if (b >= B || hw >= HW) return;
+
+    const size_t batch_offset = static_cast<size_t>(b) * static_cast<size_t>(C) * static_cast<size_t>(HW);
+    const __nv_bfloat16* xb = x + batch_offset + hw;
+    __nv_bfloat16* ob = out + batch_offset + hw;
+
+    float sum_sq = 0.0f;
+    for (int c = 0; c < C; ++c) {
+        float v = __bfloat162float(xb[static_cast<size_t>(c) * HW]);
+        sum_sq += v * v;
+    }
+
+    float inv = scale_c / fmaxf(sqrtf(sum_sq), 1e-12f);
+
+    for (int c = 0; c < C; ++c) {
+        float g = use_smem ? s_gamma[c] : __bfloat162float(gamma[c]);
+        float v = __bfloat162float(xb[static_cast<size_t>(c) * HW]);
+        float y = v * inv * g;
+        if constexpr (APPLY_SILU) {
+            y = y / (1.0f + expf(-y));
+        }
+        ob[static_cast<size_t>(c) * HW] = __float2bfloat16(y);
+    }
+}
+
+extern "C" int anima_fused_channel_rmsnorm_bf16(
+    const void* x,
+    const void* gamma,
+    void* out,
+    int B,
+    int C,
+    int HW,
+    int apply_silu,
+    void* stream_ptr
+) {
+    if (B <= 0 || C <= 0 || HW <= 0) return -1;
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    float scale_c = sqrtf(static_cast<float>(C));
+    const int threads = 256;
+
+    if ((HW & 1) == 0) {
+        int HW2 = HW >> 1;
+        dim3 grid((HW2 + threads - 1) / threads, B);
+        if (apply_silu) {
+            fused_channel_rmsnorm_bf16_vec_kernel<true><<<grid, threads, 0, stream>>>(
+                reinterpret_cast<const __nv_bfloat162*>(x),
+                reinterpret_cast<const __nv_bfloat16*>(gamma),
+                reinterpret_cast<__nv_bfloat162*>(out),
+                B, C, HW2, scale_c
+            );
+        } else {
+            fused_channel_rmsnorm_bf16_vec_kernel<false><<<grid, threads, 0, stream>>>(
+                reinterpret_cast<const __nv_bfloat162*>(x),
+                reinterpret_cast<const __nv_bfloat16*>(gamma),
+                reinterpret_cast<__nv_bfloat162*>(out),
+                B, C, HW2, scale_c
+            );
+        }
+    } else {
+        dim3 grid((HW + threads - 1) / threads, B);
+        if (apply_silu) {
+            fused_channel_rmsnorm_bf16_scalar_kernel<true><<<grid, threads, 0, stream>>>(
+                reinterpret_cast<const __nv_bfloat16*>(x),
+                reinterpret_cast<const __nv_bfloat16*>(gamma),
+                reinterpret_cast<__nv_bfloat16*>(out),
+                B, C, HW, scale_c
+            );
+        } else {
+            fused_channel_rmsnorm_bf16_scalar_kernel<false><<<grid, threads, 0, stream>>>(
+                reinterpret_cast<const __nv_bfloat16*>(x),
+                reinterpret_cast<const __nv_bfloat16*>(gamma),
+                reinterpret_cast<__nv_bfloat16*>(out),
+                B, C, HW, scale_c
+            );
+        }
+    }
+    return static_cast<int>(cudaGetLastError());
+}

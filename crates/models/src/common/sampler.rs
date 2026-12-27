@@ -58,7 +58,7 @@ impl Default for SamplerOptions {
             seed: 42,
             sampler: SamplerKind::DpmPlusPlus2M,
             batched_cfg: true,
-            use_cuda_graph: false,
+            use_cuda_graph: true,
         }
     }
 }
@@ -221,7 +221,23 @@ where
         .is_some_and(|neg_c| opts.batched_cfg && pos_ctx.dims() == neg_c.dims());
 
     let run_batch = if use_batched { 2 } else { 1 };
-    let run_cache = dit.prepare_run_cache(run_batch, orig_t, orig_h, orig_w, None, device, dtype)?;
+    let ctx_b_opt: Option<Tensor> = if use_batched {
+        Some(Tensor::cat(&[&pos_ctx, neg_ctx.as_ref().unwrap()], 0)?.contiguous()?)
+    } else if neg_ctx.is_none() {
+        Some(pos_ctx.contiguous()?)
+    } else {
+        None
+    };
+    let run_cache = dit.prepare_run_cache(
+        run_batch,
+        orig_t,
+        orig_h,
+        orig_w,
+        None,
+        ctx_b_opt.as_ref(),
+        device,
+        dtype,
+    )?;
 
     #[cfg(feature = "cuda")]
     let mut graph_state: Option<(
@@ -233,11 +249,7 @@ where
         Tensor, // ctx_b
         usize,  // call_count
     )> = if opts.use_cuda_graph && device.is_cuda() && (use_batched || neg_ctx.is_none()) {
-        let ctx_b = if use_batched {
-            Tensor::cat(&[&pos_ctx, neg_ctx.as_ref().unwrap()], 0)?.contiguous()?
-        } else {
-            pos_ctx.contiguous()?
-        };
+        let ctx_b = ctx_b_opt.as_ref().unwrap().clone();
         let static_x = Tensor::zeros((run_batch, 16, orig_t, orig_h, orig_w), dtype, device)?;
         let static_t = Tensor::zeros((run_batch,), dtype, device)?;
         let static_v = Tensor::zeros((run_batch, 16, orig_t, orig_h, orig_w), dtype, device)?;
@@ -268,7 +280,9 @@ where
                 anima_cuda_ops::copy_tensor_inplace(static_t, &t_b)?;
 
                 if *call_count == 0 {
-                    // Step 1 warmup: populates cuBLASLt plan cache & scratch buffers.
+                    // Step 1 warmup: populates cuBLASLt plan cache, scratch buffers,
+                    // and candle-core's persistent CUDA Graph HtoD metadata cache.
+                    let _htod_guard = device.as_cuda_device()?.enable_cuda_graph_htod_cache();
                     let v_b = dit.forward_video_cached(static_x, static_t, ctx_b, &run_cache)?;
                     anima_cuda_ops::copy_tensor_inplace(static_v, &v_b)?;
                     *call_count += 1;
@@ -312,12 +326,22 @@ where
             if use_batched {
                 let x_b = Tensor::cat(&[x, x], 0)?;
                 let t_b = Tensor::from_vec(vec![sigma, sigma], (2,), device)?.to_dtype(dtype)?;
-                let ctx_b = Tensor::cat(&[&pos_ctx, neg_ctx.as_ref().unwrap()], 0)?;
-                let v_b = dit.forward_video_cached(&x_b, &t_b, &ctx_b, &run_cache)?;
+                let ctx_b = ctx_b_opt.as_ref().unwrap();
+                let v_b = dit.forward_video_cached(&x_b, &t_b, ctx_b, &run_cache)?;
                 let v_cond = v_b.narrow(0, 0, 1)?;
                 let v_uncond = v_b.narrow(0, 1, 1)?;
                 let delta = (v_cond - &v_uncond)?;
                 return Ok((&v_uncond + (delta * opts.cfg as f64)?)?);
+            }
+
+            if neg_ctx.is_none() {
+                let t_tensor = Tensor::from_vec(vec![sigma], (1,), device)?.to_dtype(dtype)?;
+                return Ok(dit.forward_video_cached(
+                    x,
+                    &t_tensor,
+                    ctx_b_opt.as_ref().unwrap(),
+                    &run_cache,
+                )?);
             }
 
             eval_velocity(

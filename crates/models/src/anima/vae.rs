@@ -80,16 +80,26 @@ impl ChannelRmsNorm {
         })
     }
 
-    fn forward(&self, x: &Tensor) -> candle_core::Result<Tensor> {
+    fn forward_silu(&self, x: &Tensor, apply_silu: bool) -> candle_core::Result<Tensor> {
+        if anima_cuda_ops::cuda_available()
+            && x.device().is_cuda()
+            && x.dtype() == DType::BF16
+            && self.gamma.dtype() == DType::BF16
+        {
+            return anima_cuda_ops::fused_channel_rmsnorm_bf16(x, &self.gamma, apply_silu);
+        }
         let orig = x.dtype();
         let xf = x.to_dtype(DType::F32)?;
         // F.normalize(x, dim=1) = x / max(||x||_2, 1e-12)
         let norm = xf.sqr()?.sum_keepdim(1)?.sqrt()?;
         let norm = norm.clamp(1e-12f32, f32::MAX)?;
         let normalized = (xf.broadcast_div(&norm)? * self.scale)?;
-        normalized
-            .to_dtype(orig)?
-            .broadcast_mul(&self.gamma)
+        let out = normalized.to_dtype(orig)?.broadcast_mul(&self.gamma)?;
+        if apply_silu { out.silu() } else { Ok(out) }
+    }
+
+    fn forward(&self, x: &Tensor) -> candle_core::Result<Tensor> {
+        self.forward_silu(x, false)
     }
 }
 
@@ -119,9 +129,9 @@ impl WanResBlock {
     }
 
     fn forward(&self, x: &Tensor) -> candle_core::Result<Tensor> {
-        let h = self.norm1.forward(x)?.silu()?;
+        let h = self.norm1.forward_silu(x, true)?;
         let h = self.conv1.forward(&h)?;
-        let h = self.norm2.forward(&h)?.silu()?;
+        let h = self.norm2.forward_silu(&h, true)?;
         let h = self.conv2.forward(&h)?;
         let skip = match &self.shortcut {
             Some(sc) => sc.forward(x)?,
@@ -280,7 +290,7 @@ impl Wan21VaeDecoder {
         h = self.up_12.forward(&h)?;
         h = self.up_13.forward(&h)?;
         h = self.up_14.forward(&h)?;
-        h = self.head_norm.forward(&h)?.silu()?;
+        h = self.head_norm.forward_silu(&h, true)?;
         self.head_conv.forward(&h)
     }
 

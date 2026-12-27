@@ -77,7 +77,7 @@ fn main() -> Result<()> {
     let sampler_str = parse_arg(&args, "--sampler").unwrap_or_else(|| "dpmpp_2m".to_string());
     let sampler = SamplerKind::from_str(&sampler_str)?;
     let batched_cfg = !args.iter().any(|a| a == "--no-batch-cfg");
-    let use_cuda_graph = args.iter().any(|a| a == "--cuda-graph");
+    let use_cuda_graph = !args.iter().any(|a| a == "--no-cuda-graph");
     let loras = parse_loras(&args);
     let out_path = PathBuf::from(
         parse_arg(&args, "--out").unwrap_or_else(|| "output_test.png".to_string()),
@@ -89,7 +89,7 @@ fn main() -> Result<()> {
     let (device, dtype) = (Device::Cpu, DType::F32);
 
     println!(
-        "device={device:?} dtype={dtype:?} size={width}x{height} steps={steps} cfg={cfg} seed={seed} sampler={sampler:?} batched_cfg={batched_cfg} loras={}",
+        "device={device:?} dtype={dtype:?} size={width}x{height} steps={steps} cfg={cfg} seed={seed} sampler={sampler:?} batched_cfg={batched_cfg} cuda_graph={use_cuda_graph} loras={}",
         loras.len()
     );
 
