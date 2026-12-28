@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use anima_core::{ConditioningEntry, ParsedPrompt, TextEncoder};
+use anima_core::{ConditioningEntry, Offloadable, ParsedPrompt, TextEncoder};
 use anyhow::{Context, Result, bail};
 use candle_core::{DType, Device, IndexOp, Tensor};
 use candle_nn::{
@@ -526,6 +526,88 @@ impl TextEncoder for Qwen3TextEncoder {
     fn encode(&self, prompt: &ParsedPrompt, _device: &Device) -> Result<Vec<ConditioningEntry>> {
         let entry = self.encode_prompt(&prompt.raw)?;
         Ok(vec![entry])
+    }
+}
+
+fn move_linear_to(l: &mut Linear, device: &Device) -> candle_core::Result<()> {
+    let w = l.weight().to_device(device)?;
+    let b = match l.bias() {
+        Some(b) => Some(b.to_device(device)?),
+        None => None,
+    };
+    *l = Linear::new(w, b);
+    Ok(())
+}
+
+fn linear_bytes(l: &Linear) -> usize {
+    l.weight().elem_count() * l.weight().dtype().size_in_bytes()
+        + l.bias()
+            .map(|b| b.elem_count() * b.dtype().size_in_bytes())
+            .unwrap_or(0)
+}
+
+impl Offloadable for Qwen3TextEncoder {
+    fn name(&self) -> &str {
+        "qwen3-0.6b-anima"
+    }
+
+    fn estimated_bytes(&self) -> usize {
+        let emb_b = self.embed_tokens.embeddings().elem_count()
+            * self.embed_tokens.embeddings().dtype().size_in_bytes();
+        let norm_b = self.norm.weight().elem_count() * self.norm.weight().dtype().size_in_bytes();
+        let layers_b: usize = self
+            .layers
+            .iter()
+            .map(|l| {
+                linear_bytes(&l.self_attn.q_proj)
+                    + linear_bytes(&l.self_attn.k_proj)
+                    + linear_bytes(&l.self_attn.v_proj)
+                    + linear_bytes(&l.self_attn.o_proj)
+                    + l.self_attn.q_norm_w.elem_count() * l.self_attn.q_norm_w.dtype().size_in_bytes()
+                    + l.self_attn.k_norm_w.elem_count() * l.self_attn.k_norm_w.dtype().size_in_bytes()
+                    + linear_bytes(&l.mlp.gate_proj)
+                    + linear_bytes(&l.mlp.up_proj)
+                    + linear_bytes(&l.mlp.down_proj)
+                    + l.input_layernorm.weight().elem_count()
+                        * l.input_layernorm.weight().dtype().size_in_bytes()
+                    + l.post_attention_layernorm.weight().elem_count()
+                        * l.post_attention_layernorm.weight().dtype().size_in_bytes()
+            })
+            .sum();
+        emb_b + norm_b + layers_b
+    }
+
+    fn is_on_gpu(&self) -> bool {
+        self.device.is_cuda()
+    }
+
+    fn move_to_device(&mut self, device: &Device) -> Result<()> {
+        let emb_w = self.embed_tokens.embeddings().to_device(device)?;
+        let emb_dim = emb_w.dims()[1];
+        self.embed_tokens = Embedding::new(emb_w, emb_dim);
+        for l in &mut self.layers {
+            let iln_w = l.input_layernorm.weight().to_device(device)?;
+            l.input_layernorm = RmsNorm::new(iln_w, 1e-6);
+            let pln_w = l.post_attention_layernorm.weight().to_device(device)?;
+            l.post_attention_layernorm = RmsNorm::new(pln_w, 1e-6);
+            move_linear_to(&mut l.self_attn.q_proj, device)?;
+            move_linear_to(&mut l.self_attn.k_proj, device)?;
+            move_linear_to(&mut l.self_attn.v_proj, device)?;
+            move_linear_to(&mut l.self_attn.o_proj, device)?;
+            let qnw = l.self_attn.q_norm_w.to_device(device)?;
+            l.self_attn.q_norm = RmsNorm::new(qnw.clone(), l.self_attn.rms_norm_eps);
+            l.self_attn.q_norm_w = qnw;
+            let knw = l.self_attn.k_norm_w.to_device(device)?;
+            l.self_attn.k_norm = RmsNorm::new(knw.clone(), l.self_attn.rms_norm_eps);
+            l.self_attn.k_norm_w = knw;
+            move_linear_to(&mut l.mlp.gate_proj, device)?;
+            move_linear_to(&mut l.mlp.up_proj, device)?;
+            move_linear_to(&mut l.mlp.down_proj, device)?;
+        }
+        let nw = self.norm.weight().to_device(device)?;
+        self.norm = RmsNorm::new(nw, 1e-6);
+        self.device = device.clone();
+        Ok(())
     }
 }
 

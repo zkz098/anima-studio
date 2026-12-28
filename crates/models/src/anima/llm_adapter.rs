@@ -330,6 +330,87 @@ impl LLMAdapter {
     pub fn config(&self) -> &LLMAdapterConfig {
         &self.cfg
     }
+
+    pub fn estimated_bytes(&self) -> usize {
+        let lin_b = |l: &Linear| {
+            l.weight().elem_count() * l.weight().dtype().size_in_bytes()
+                + l.bias()
+                    .map(|b| b.elem_count() * b.dtype().size_in_bytes())
+                    .unwrap_or(0)
+        };
+        let attn_b = |a: &AdapterAttention| {
+            lin_b(&a.q_proj)
+                + lin_b(&a.k_proj)
+                + lin_b(&a.v_proj)
+                + lin_b(&a.o_proj)
+                + a.q_norm_w.elem_count() * a.q_norm_w.dtype().size_in_bytes()
+                + a.k_norm_w.elem_count() * a.k_norm_w.dtype().size_in_bytes()
+        };
+        let mut total = self.embed.embeddings().elem_count()
+            * self.embed.embeddings().dtype().size_in_bytes()
+            + self.in_proj.as_ref().map(lin_b).unwrap_or(0)
+            + lin_b(&self.out_proj)
+            + self.norm.weight().elem_count() * self.norm.weight().dtype().size_in_bytes();
+        for blk in &self.blocks {
+            if let Some(ref sa) = blk.self_attn {
+                total += attn_b(sa);
+            }
+            total += attn_b(&blk.cross_attn) + lin_b(&blk.mlp_fc1) + lin_b(&blk.mlp_fc2);
+        }
+        total
+    }
+
+    pub fn move_to_device(&mut self, device: &candle_core::Device) -> Result<()> {
+        let move_lin = |l: &mut Linear| -> Result<()> {
+            let w = l.weight().to_device(device)?;
+            let b = match l.bias() {
+                Some(b) => Some(b.to_device(device)?),
+                None => None,
+            };
+            *l = Linear::new(w, b);
+            Ok(())
+        };
+        let move_rms = |r: &mut RmsNorm| -> Result<()> {
+            let w = r.weight().to_device(device)?;
+            *r = RmsNorm::new(w, 1e-6);
+            Ok(())
+        };
+        let move_attn = |a: &mut AdapterAttention| -> Result<()> {
+            move_lin(&mut a.q_proj)?;
+            move_lin(&mut a.k_proj)?;
+            move_lin(&mut a.v_proj)?;
+            move_lin(&mut a.o_proj)?;
+            let qw = a.q_norm_w.to_device(device)?;
+            a.q_norm = RmsNorm::new(qw.clone(), 1e-6);
+            a.q_norm_w = qw;
+            let kw = a.k_norm_w.to_device(device)?;
+            a.k_norm = RmsNorm::new(kw.clone(), 1e-6);
+            a.k_norm_w = kw;
+            Ok(())
+        };
+        let ew = self.embed.embeddings().to_device(device)?;
+        let ed = ew.dims()[1];
+        self.embed = Embedding::new(ew, ed);
+        if let Some(ref mut ip) = self.in_proj {
+            move_lin(ip)?;
+        }
+        for blk in &mut self.blocks {
+            if let Some(ref mut n) = blk.norm_self_attn {
+                move_rms(n)?;
+            }
+            if let Some(ref mut sa) = blk.self_attn {
+                move_attn(sa)?;
+            }
+            move_rms(&mut blk.norm_cross_attn)?;
+            move_attn(&mut blk.cross_attn)?;
+            move_rms(&mut blk.norm_mlp)?;
+            move_lin(&mut blk.mlp_fc1)?;
+            move_lin(&mut blk.mlp_fc2)?;
+        }
+        move_lin(&mut self.out_proj)?;
+        move_rms(&mut self.norm)?;
+        Ok(())
+    }
 }
 
 pub fn default_dtype_or_f32(t: &Tensor) -> DType {

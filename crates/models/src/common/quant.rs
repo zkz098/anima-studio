@@ -9,8 +9,123 @@ use candle_nn::{Linear, Module};
 use memmap2::MmapOptions;
 use safetensors::{Dtype as StDtype, SafeTensors};
 
-/// Unified linear layer supporting dense BF16/F16/F32 weights as well as
-/// GPU-resident Blackwell native `MXFP8` and `NVFP4` Tensor Core weights.
+/// Low-rank GPU runtime LoRA bypass adapter (`y += (x @ down_t) @ up_t`).
+/// Scales are pre-multiplied into `up_t`, and multiple stacked LoRAs are concatenated
+/// along the rank dimension so any number of LoRAs costs only 2 small matmuls + 1 add.
+#[derive(Debug, Clone)]
+pub struct LoraBypass {
+    /// Concatenated transposed down weights `[in_dim, sum_r]`.
+    pub down_t: Tensor,
+    /// Concatenated transposed scaled up weights `[sum_r, out_dim]`.
+    pub up_t: Tensor,
+}
+
+impl LoraBypass {
+    pub fn from_pairs(pairs: &[(Tensor, Tensor)]) -> candle_core::Result<Self> {
+        let down_t = if pairs.len() == 1 {
+            pairs[0].0.contiguous()?
+        } else {
+            let refs: Vec<&Tensor> = pairs.iter().map(|(d, _)| d).collect();
+            Tensor::cat(&refs, 1)?.contiguous()?
+        };
+        let up_t = if pairs.len() == 1 {
+            pairs[0].1.contiguous()?
+        } else {
+            let refs: Vec<&Tensor> = pairs.iter().map(|(_, u)| u).collect();
+            Tensor::cat(&refs, 0)?.contiguous()?
+        };
+        Ok(Self { down_t, up_t })
+    }
+
+    pub fn forward(&self, x: &Tensor) -> candle_core::Result<Tensor> {
+        let dims = x.dims();
+        let last = dims[dims.len() - 1];
+        let leading: usize = dims[..dims.len() - 1].iter().product();
+        let x2 = if dims.len() == 2 {
+            x.contiguous()?
+        } else {
+            x.reshape((leading, last))?.contiguous()?
+        };
+        let out = x2.matmul(&self.down_t)?.matmul(&self.up_t)?;
+        let out_dim = out.dims()[1];
+        if dims.len() == 2 {
+            Ok(out)
+        } else {
+            let mut new_dims = dims[..dims.len() - 1].to_vec();
+            new_dims.push(out_dim);
+            out.reshape(new_dims)
+        }
+    }
+
+    /// Build a block-diagonal fused QKV LoRA bypass `[in_dim, r_total] -> [r_total, 3 * inner]`.
+    pub fn fuse_three(
+        qa: Option<&Self>,
+        ka: Option<&Self>,
+        va: Option<&Self>,
+        inner: usize,
+    ) -> candle_core::Result<Option<Self>> {
+        if qa.is_none() && ka.is_none() && va.is_none() {
+            return Ok(None);
+        }
+        let sample = qa.or(ka).or(va).unwrap();
+        let dev = sample.down_t.device();
+        let dtype = sample.down_t.dtype();
+
+        let mut downs: Vec<&Tensor> = Vec::with_capacity(3);
+        let mut up_rows: Vec<Tensor> = Vec::with_capacity(3);
+        for (slot_idx, opt) in [qa, ka, va].into_iter().enumerate() {
+            let Some(lb) = opt else {
+                continue;
+            };
+            let r = lb.down_t.dims()[1];
+            downs.push(&lb.down_t);
+            let mut parts: Vec<Tensor> = Vec::with_capacity(3);
+            for col in 0..3 {
+                if col == slot_idx {
+                    parts.push(lb.up_t.clone());
+                } else {
+                    parts.push(Tensor::zeros((r, inner), dtype, dev)?);
+                }
+            }
+            let refs: Vec<&Tensor> = parts.iter().collect();
+            up_rows.push(Tensor::cat(&refs, 1)?);
+        }
+        let down_t = if downs.len() == 1 {
+            downs[0].clone()
+        } else {
+            Tensor::cat(&downs, 1)?.contiguous()?
+        };
+        let up_t = if up_rows.len() == 1 {
+            up_rows.pop().unwrap().contiguous()?
+        } else {
+            let refs: Vec<&Tensor> = up_rows.iter().collect();
+            Tensor::cat(&refs, 0)?.contiguous()?
+        };
+        Ok(Some(Self { down_t, up_t }))
+    }
+
+    pub fn estimated_bytes(&self) -> usize {
+        self.down_t.elem_count() * self.down_t.dtype().size_in_bytes()
+            + self.up_t.elem_count() * self.up_t.dtype().size_in_bytes()
+    }
+
+    pub fn move_to_device(&mut self, device: &Device) -> candle_core::Result<()> {
+        self.down_t = self.down_t.to_device(device)?;
+        self.up_t = self.up_t.to_device(device)?;
+        Ok(())
+    }
+
+    pub fn clone_to_device(&self, device: &Device) -> candle_core::Result<Self> {
+        Ok(Self {
+            down_t: self.down_t.to_device(device)?,
+            up_t: self.up_t.to_device(device)?,
+        })
+    }
+}
+
+/// Unified linear layer supporting dense BF16/F16/F32 weights,
+/// GPU-resident Blackwell native `MXFP8` / `NVFP4` Tensor Core weights,
+/// and lossless GPU runtime low-rank `Bypass` LoRA adapters.
 #[derive(Debug, Clone)]
 pub enum LinearLayer {
     Dense(Linear),
@@ -22,6 +137,10 @@ pub enum LinearLayer {
         weight: Tensor,
         scale: Tensor,
         scale_2: f32,
+    },
+    Bypass {
+        base: Box<LinearLayer>,
+        lora: LoraBypass,
     },
 }
 
@@ -48,11 +167,98 @@ impl LinearLayer {
                 scale,
                 scale_2,
             } => anima_cuda_ops::nvfp4_linear(x, weight, scale, *scale_2),
+            LinearLayer::Bypass { base, lora } => base.forward(x)? + lora.forward(x)?,
+        }
+    }
+
+    pub fn estimated_bytes(&self) -> usize {
+        match self {
+            LinearLayer::Dense(l) => {
+                let w = l.weight();
+                let wb = w.elem_count() * w.dtype().size_in_bytes();
+                let bb = l
+                    .bias()
+                    .map(|b| b.elem_count() * b.dtype().size_in_bytes())
+                    .unwrap_or(0);
+                wb + bb
+            }
+            LinearLayer::Mxfp8 { weight, scale } | LinearLayer::Nvfp4 { weight, scale, .. } => {
+                weight.elem_count() * weight.dtype().size_in_bytes()
+                    + scale.elem_count() * scale.dtype().size_in_bytes()
+            }
+            LinearLayer::Bypass { base, lora } => base.estimated_bytes() + lora.estimated_bytes(),
+        }
+    }
+
+    pub fn is_on_gpu(&self) -> bool {
+        match self {
+            LinearLayer::Dense(l) => l.weight().device().is_cuda(),
+            LinearLayer::Mxfp8 { weight, .. } | LinearLayer::Nvfp4 { weight, .. } => {
+                weight.device().is_cuda()
+            }
+            LinearLayer::Bypass { base, .. } => base.is_on_gpu(),
+        }
+    }
+
+    pub fn move_to_device(&mut self, device: &Device) -> candle_core::Result<()> {
+        match self {
+            LinearLayer::Dense(l) => {
+                let w = l.weight().to_device(device)?;
+                let b = match l.bias() {
+                    Some(b) => Some(b.to_device(device)?),
+                    None => None,
+                };
+                *l = Linear::new(w, b);
+                Ok(())
+            }
+            LinearLayer::Mxfp8 { weight, scale } | LinearLayer::Nvfp4 { weight, scale, .. } => {
+                *weight = weight.to_device(device)?;
+                *scale = scale.to_device(device)?;
+                Ok(())
+            }
+            LinearLayer::Bypass { base, lora } => {
+                base.move_to_device(device)?;
+                lora.move_to_device(device)
+            }
+        }
+    }
+
+    pub fn clone_to_device(&self, device: &Device) -> candle_core::Result<Self> {
+        match self {
+            LinearLayer::Dense(l) => {
+                let w = l.weight().to_device(device)?;
+                let b = match l.bias() {
+                    Some(b) => Some(b.to_device(device)?),
+                    None => None,
+                };
+                Ok(LinearLayer::Dense(Linear::new(w, b)))
+            }
+            LinearLayer::Mxfp8 { weight, scale } => Ok(LinearLayer::Mxfp8 {
+                weight: weight.to_device(device)?,
+                scale: scale.to_device(device)?,
+            }),
+            LinearLayer::Nvfp4 {
+                weight,
+                scale,
+                scale_2,
+            } => Ok(LinearLayer::Nvfp4 {
+                weight: weight.to_device(device)?,
+                scale: scale.to_device(device)?,
+                scale_2: *scale_2,
+            }),
+            LinearLayer::Bypass { base, lora } => Ok(LinearLayer::Bypass {
+                base: Box::new(base.clone_to_device(device)?),
+                lora: lora.clone_to_device(device)?,
+            }),
         }
     }
 
     pub fn is_nvfp4(&self) -> bool {
         matches!(self, LinearLayer::Nvfp4 { .. })
+    }
+
+    pub fn is_mxfp8(&self) -> bool {
+        matches!(self, LinearLayer::Mxfp8 { .. })
     }
 
     pub fn nvfp4_parts(&self) -> Option<(&Tensor, &Tensor, f32)> {
@@ -66,24 +272,61 @@ impl LinearLayer {
         }
     }
 
+    pub fn mxfp8_parts(&self) -> Option<(&Tensor, &Tensor)> {
+        match self {
+            LinearLayer::Mxfp8 { weight, scale } => Some((weight, scale)),
+            _ => None,
+        }
+    }
+
     pub fn forward_after_gelu(&self, x: &Tensor) -> candle_core::Result<Tensor> {
-        if let LinearLayer::Nvfp4 {
-            weight,
-            scale,
-            scale_2,
-        } = self
-            && anima_cuda_ops::cuda_available()
-            && x.device().is_cuda()
-            && x.dtype() == DType::BF16
-        {
-            return anima_cuda_ops::gelu_nvfp4_linear(x, weight, scale, *scale_2);
+        if let LinearLayer::Bypass { base, lora } = self {
+            let gx = x.gelu_erf()?;
+            return base.forward(&gx)? + lora.forward(&gx)?;
+        }
+        if anima_cuda_ops::cuda_available() && x.device().is_cuda() && x.dtype() == DType::BF16 {
+            match self {
+                LinearLayer::Nvfp4 {
+                    weight,
+                    scale,
+                    scale_2,
+                } => return anima_cuda_ops::gelu_nvfp4_linear(x, weight, scale, *scale_2),
+                LinearLayer::Mxfp8 { weight, scale } => {
+                    return anima_cuda_ops::gelu_mxfp8_linear(x, weight, scale);
+                }
+                LinearLayer::Dense(_) | LinearLayer::Bypass { .. } => {}
+            }
         }
         self.forward(&x.gelu_erf()?)
     }
 
     /// Fuse 3 parallel projections (e.g. Q/K/V sharing the same input) into one GEMM
-    /// for Dense (bias-free), MXFP8, and NVFP4 (when `out_dim % 128 == 0` so `to_blocked` rows align).
+    /// for Dense (bias-free), MXFP8, NVFP4, and LoRA-`Bypass` variants.
     pub fn fuse_three(a: &Self, b: &Self, c: &Self) -> candle_core::Result<Option<Self>> {
+        fn unwrap_bypass(l: &LinearLayer) -> (&LinearLayer, Option<&LoraBypass>) {
+            match l {
+                LinearLayer::Bypass { base, lora } => (base.as_ref(), Some(lora)),
+                other => (other, None),
+            }
+        }
+        let (ba, la) = unwrap_bypass(a);
+        let (bb, lb) = unwrap_bypass(b);
+        let (bc, lc) = unwrap_bypass(c);
+
+        if la.is_some() || lb.is_some() || lc.is_some() {
+            let Some(base_fused) = Self::fuse_three(ba, bb, bc)? else {
+                return Ok(None);
+            };
+            let inner = la.or(lb).or(lc).unwrap().up_t.dims()[1];
+            let Some(lora_fused) = LoraBypass::fuse_three(la, lb, lc, inner)? else {
+                return Ok(Some(base_fused));
+            };
+            return Ok(Some(LinearLayer::Bypass {
+                base: Box::new(base_fused),
+                lora: lora_fused,
+            }));
+        }
+
         match (a, b, c) {
             (LinearLayer::Dense(la), LinearLayer::Dense(lb), LinearLayer::Dense(lc)) => {
                 if la.bias().is_some() || lb.bias().is_some() || lc.bias().is_some() {
@@ -280,6 +523,142 @@ pub fn load_native_blackwell_weights(
         dense_tensors.insert(name.clone(), view_to_tensor(&view, device, dtype)?);
     }
 
+    Ok((dense_tensors, quant_store))
+}
+
+/// Load a quantized Blackwell checkpoint keeping all MXFP8/NVFP4 weights packed on GPU,
+/// and attach any `LoraPatch`es as zero-dequantization GPU runtime low-rank `Bypass` adapters
+/// (while merging any matching dense weights directly).
+pub fn load_native_blackwell_weights_with_lora(
+    path: &Path,
+    prefix: &str,
+    patches: &[LoraPatch],
+    device: &Device,
+    dtype: DType,
+) -> Result<(HashMap<String, Tensor>, NativeQuantWeights)> {
+    let (mut dense_tensors, mut quant_store) = load_native_blackwell_weights(path, device, dtype)?;
+    if patches.is_empty() {
+        return Ok((dense_tensors, quant_store));
+    }
+
+    let clean_prefix = prefix.trim_end_matches('.');
+    let mut quant_adapters: HashMap<String, Vec<(Tensor, Tensor)>> = HashMap::new();
+    let mut dense_merged = 0usize;
+
+    for patch in patches {
+        if patch.strength_model.abs() < 1e-6 {
+            continue;
+        }
+        let file = File::open(&patch.path)
+            .with_context(|| format!("failed to open LoRA {}", patch.path.display()))?;
+        // SAFETY: read-only memory mapping of local safetensors LoRA file.
+        let mmap = unsafe { MmapOptions::new().map(&file)? };
+        let st = SafeTensors::deserialize(&mmap)
+            .with_context(|| format!("failed to deserialize LoRA {}", patch.path.display()))?;
+
+        let names: Vec<String> = st.names().into_iter().map(str::to_string).collect();
+        let mut bases: HashSet<String> = HashSet::new();
+        for name in &names {
+            for suffix in [".lora_down.weight", ".lora_A.weight"] {
+                if let Some(base) = name.strip_suffix(suffix) {
+                    bases.insert(base.to_string());
+                }
+            }
+        }
+
+        let mut matched_this = 0usize;
+        for base in bases {
+            let (down_key, up_key) = if st.tensor(&format!("{base}.lora_down.weight")).is_ok() {
+                (
+                    format!("{base}.lora_down.weight"),
+                    format!("{base}.lora_up.weight"),
+                )
+            } else {
+                (
+                    format!("{base}.lora_A.weight"),
+                    format!("{base}.lora_B.weight"),
+                )
+            };
+            let Ok(down_v) = st.tensor(&down_key) else {
+                continue;
+            };
+            let Ok(up_v) = st.tensor(&up_key) else {
+                continue;
+            };
+
+            let down = view_to_tensor(&down_v, device, dtype)?;
+            let up = view_to_tensor(&up_v, device, dtype)?;
+            let rank = down.dims()[0] as f64;
+            let alpha = st
+                .tensor(&format!("{base}.alpha"))
+                .ok()
+                .and_then(|v| view_to_tensor(&v, &Device::Cpu, DType::F32).ok())
+                .and_then(|t| t.to_scalar::<f32>().ok())
+                .map(|a| a as f64)
+                .unwrap_or(rank);
+            let scale = (patch.strength_model as f64) * (alpha / rank.max(1.0));
+
+            let norm_base = normalize_lora_base_key(&base);
+            let quant_candidates = [
+                format!("{clean_prefix}.{norm_base}"),
+                norm_base.clone(),
+                format!("{clean_prefix}.{}", norm_base.replace('_', ".")),
+            ];
+            if let Some(qkey) = quant_candidates
+                .iter()
+                .find(|k| quant_store.layers.contains_key(*k))
+                .cloned()
+            {
+                let down_t = down.transpose(0, 1)?.contiguous()?;
+                let up_scaled = (up.to_dtype(DType::F32)? * scale)?.to_dtype(dtype)?;
+                let up_t = up_scaled.transpose(0, 1)?.contiguous()?;
+                quant_adapters.entry(qkey).or_default().push((down_t, up_t));
+                matched_this += 1;
+                continue;
+            }
+
+            let dense_candidates = [
+                format!("{clean_prefix}.{norm_base}.weight"),
+                format!("{norm_base}.weight"),
+                format!("{clean_prefix}.{}.weight", norm_base.replace('_', ".")),
+            ];
+            if let Some(dkey) = dense_candidates
+                .iter()
+                .find(|k| dense_tensors.contains_key(*k))
+                .cloned()
+                && let Some(orig) = dense_tensors.get(&dkey)
+            {
+                let delta = (up.to_dtype(DType::F32)?.matmul(&down.to_dtype(DType::F32)?)? * scale)?;
+                if orig.dims() == delta.dims() {
+                    let merged = (orig.to_dtype(DType::F32)? + delta)?.to_dtype(dtype)?;
+                    dense_tensors.insert(dkey, merged);
+                    dense_merged += 1;
+                    matched_this += 1;
+                }
+            }
+        }
+        if matched_this == 0 {
+            eprintln!(
+                "warning: LoRA {} matched 0 layers in quantized model (prefix={clean_prefix})",
+                patch.path.display()
+            );
+        }
+    }
+
+    let quant_attached = quant_adapters.len();
+    for (qkey, pairs) in quant_adapters {
+        if let Some(orig) = quant_store.layers.remove(&qkey) {
+            let lora = LoraBypass::from_pairs(&pairs)?;
+            quant_store.layers.insert(
+                qkey,
+                LinearLayer::Bypass {
+                    base: Box::new(orig),
+                    lora,
+                },
+            );
+        }
+    }
+    println!("attached GPU LoRA bypass to {quant_attached} quantized layers (merged {dense_merged} dense layers)");
     Ok((dense_tensors, quant_store))
 }
 
@@ -721,6 +1100,63 @@ mod tests {
         let mt = dequantize_mxfp8(&mw, &ms, 1, 32, false, &Device::Cpu, DType::F32)?;
         let mvals = mt.flatten_all()?.to_vec1::<f32>()?;
         assert!((mvals[0] - 2.0).abs() < 1e-6);
+        Ok(())
+    }
+
+    #[test]
+    fn lora_bypass_and_fuse_three_accuracy() -> Result<()> {
+        let dev = Device::Cpu;
+        let (in_d, out_d, rank) = (16usize, 8usize, 4usize);
+        let x = Tensor::randn(0.0f32, 0.5, (2, 3, in_d), &dev)?;
+
+        let make_bypass = |seed_off: f32| -> Result<(LinearLayer, Tensor, Tensor, Tensor, f64)> {
+            let w = (Tensor::randn(0.0f32, 0.2, (out_d, in_d), &dev)? + seed_off as f64)?;
+            let down = Tensor::randn(0.0f32, 0.3, (rank, in_d), &dev)?;
+            let up = Tensor::randn(0.0f32, 0.3, (out_d, rank), &dev)?;
+            let scale = 0.75f64;
+            let down_t = down.transpose(0, 1)?.contiguous()?;
+            let up_t = ((&up * scale)?).transpose(0, 1)?.contiguous()?;
+            let layer = LinearLayer::Bypass {
+                base: Box::new(LinearLayer::Dense(Linear::new(w.clone(), None))),
+                lora: LoraBypass { down_t, up_t },
+            };
+            Ok((layer, w, down, up, scale))
+        };
+
+        let (la, wa, da, ua, sa) = make_bypass(0.0)?;
+        let (lb, wb, db, ub, sb) = make_bypass(0.1)?;
+        let (lc, wc, dc, uc, sc) = make_bypass(-0.1)?;
+
+        // Single bypass forward check
+        let ref_a = (x.reshape((6, in_d))?.matmul(&wa.transpose(0, 1)?)?
+            + (x.reshape((6, in_d))?
+                .matmul(&da.transpose(0, 1)?)?
+                .matmul(&ua.transpose(0, 1)?)?
+                * sa)?)?
+            .reshape((2, 3, out_d))?;
+        let got_a = la.forward(&x)?;
+        let err_a = (&got_a - &ref_a)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        assert!(err_a < 1e-4, "single bypass max_err={err_a}");
+
+        // Fused QKV bypass check
+        let fused = LinearLayer::fuse_three(&la, &lb, &lc)?.expect("expected fused bypass");
+        let got_f = fused.forward(&x)?;
+        let ref_b = (x.reshape((6, in_d))?.matmul(&wb.transpose(0, 1)?)?
+            + (x.reshape((6, in_d))?
+                .matmul(&db.transpose(0, 1)?)?
+                .matmul(&ub.transpose(0, 1)?)?
+                * sb)?)?
+            .reshape((2, 3, out_d))?;
+        let ref_c = (x.reshape((6, in_d))?.matmul(&wc.transpose(0, 1)?)?
+            + (x.reshape((6, in_d))?
+                .matmul(&dc.transpose(0, 1)?)?
+                .matmul(&uc.transpose(0, 1)?)?
+                * sc)?)?
+            .reshape((2, 3, out_d))?;
+        let ref_f = Tensor::cat(&[&ref_a, &ref_b, &ref_c], 2)?;
+        let err_f = (&got_f - &ref_f)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        assert!(err_f < 1e-4, "fused QKV bypass max_err={err_f}");
+        assert!(fused.estimated_bytes() > 0);
         Ok(())
     }
 }

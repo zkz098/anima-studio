@@ -295,5 +295,6 @@ fn main() {
     println!("cargo:rustc-link-lib=static=anima_blackwell_ops");
     println!("cargo:rustc-link-lib=cublasLt");
     println!("cargo:rustc-link-lib=cudart");
+    println!("cargo:rustc-link-lib=dl");
     println!("cargo:rustc-link-lib=stdc++");
 }

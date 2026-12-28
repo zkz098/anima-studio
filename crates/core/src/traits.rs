@@ -92,6 +92,29 @@ pub trait AutoEncoder: Send + Sync {
     fn downscale_factor(&self) -> usize;
     fn encode(&self, image: &Tensor, tiling: Option<TilingConfig>) -> Result<Tensor>;
     fn decode(&self, latent: &Tensor, tiling: Option<TilingConfig>) -> Result<Tensor>;
+
+    /// Fast packed RGB `u8` decode (`(width, height, rgb_bytes)`).
+    /// Implementations with GPU postprocessing override this to avoid F32 DtoH transfers.
+    fn decode_rgb_u8(
+        &self,
+        latent: &Tensor,
+        tiling: Option<TilingConfig>,
+    ) -> Result<(usize, usize, Vec<u8>)> {
+        let img = self.decode(latent, tiling)?;
+        let img = if img.rank() == 4 {
+            img.narrow(0, 0, 1)?.squeeze(0)?
+        } else {
+            img
+        };
+        let (h, w, c) = img.dims3()?;
+        anyhow::ensure!(c == 3, "expected 3 RGB channels, got {c}");
+        let vals = img.to_dtype(candle_core::DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+        let bytes = vals
+            .into_iter()
+            .map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
+            .collect();
+        Ok((w, h, bytes))
+    }
 }
 
 /// Noise / flow-matching schedule converting normalized time `t` <-> `sigma`.

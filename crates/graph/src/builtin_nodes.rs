@@ -2,14 +2,17 @@ use std::collections::HashMap;
 use std::io::Cursor;
 use std::path::PathBuf;
 use std::str::FromStr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 
 use anima_core::{
-    AutoEncoder, ConditioningEntry, LatentTensor, NodeSchema, ParsedPrompt, PortSchema, PortType,
-    ServerEvent, TilingConfig, Value, WidgetConfig,
+    AutoEncoder, ConditioningEntry, LatentTensor, NodeSchema, Offloadable, ParsedPrompt,
+    PortSchema, PortType, ServerEvent, TextEncoder, TilingConfig, Value, VramStrategy,
+    WidgetConfig,
 };
 use anima_models::anima::{AnimaDiT, AnimaTokenizer, Qwen3TextEncoder, Wan21VaeDecoder};
-use anima_models::common::{SamplerKind, SamplerOptions, Wan21LatentFormat, sample_flow_matching};
+use anima_models::common::{
+    FBCacheConfig, SamplerKind, SamplerOptions, Wan21LatentFormat, sample_flow_matching,
+};
 use anima_weights::{LoraPatch, ModelInfo, ModelPatcher};
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
@@ -54,6 +57,11 @@ fn tensor_to_rgb_image(img: &Tensor) -> Result<RgbImage> {
     if c != 3 {
         bail!("expected 3 RGB channels, got {c}");
     }
+    if img.dtype() == DType::U8 {
+        let bytes = img.flatten_all()?.to_vec1::<u8>()?;
+        return RgbImage::from_raw(w as u32, h as u32, bytes)
+            .context("invalid RGB u8 buffer size");
+    }
     let data = img.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
     let mut rgb = RgbImage::new(w as u32, h as u32);
     for y in 0..h {
@@ -74,23 +82,216 @@ fn encode_data_url(rgb: &RgbImage, format: ImageFormat, mime: &str) -> Result<St
     Ok(format!("data:{mime};base64,{}", BASE64.encode(buf.into_inner())))
 }
 
-/// 1-slot-per-family resident model cache preventing redundant disk loads
-/// while keeping VRAM safe on 12GB consumer GPUs when switching checkpoints.
-#[derive(Default)]
+const VRAM_HEADROOM_BYTES: usize = 1536 * 1024 * 1024;
+
+fn default_vram_strategy() -> VramStrategy {
+    match std::env::var("ANIMA_VRAM_STRATEGY")
+        .unwrap_or_else(|_| "normal".to_string())
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "high" | "highvram" => VramStrategy::HighVram,
+        "low" | "lowvram" => VramStrategy::LowVram,
+        _ => VramStrategy::NormalVram,
+    }
+}
+
+/// ComfyUI-style smart model pool with 1-slot-per-family warm CPU RAM cache,
+/// `cudaMemGetInfo` budget checks, automatic idle model offloading, and `LowVram`
+/// block-level streaming for `AnimaDiT`.
 pub struct ModelPool {
-    te: Mutex<Option<(PathBuf, Arc<Qwen3TextEncoder>)>>,
-    vae: Mutex<Option<(PathBuf, Arc<Wan21VaeDecoder>)>>,
-    dit: Mutex<Option<(String, Arc<AnimaDiT>)>>,
+    strategy: VramStrategy,
+    te: Mutex<Option<(PathBuf, Arc<RwLock<Qwen3TextEncoder>>)>>,
+    vae: Mutex<Option<(PathBuf, Arc<RwLock<Wan21VaeDecoder>>)>>,
+    dit: Mutex<Option<(String, Arc<RwLock<AnimaDiT>>)>>,
+}
+
+impl Default for ModelPool {
+    fn default() -> Self {
+        Self {
+            strategy: default_vram_strategy(),
+            te: Mutex::new(None),
+            vae: Mutex::new(None),
+            dit: Mutex::new(None),
+        }
+    }
+}
+
+struct ManagedTe {
+    pool: Arc<ModelPool>,
+    inner: Arc<RwLock<Qwen3TextEncoder>>,
+    device: Device,
+}
+
+impl TextEncoder for ManagedTe {
+    fn name(&self) -> &str {
+        "qwen3-0.6b-anima"
+    }
+
+    fn encode(&self, prompt: &ParsedPrompt, device: &Device) -> Result<Vec<ConditioningEntry>> {
+        self.pool.ensure_te_on_gpu(&self.inner, &self.device)?;
+        let te = self.inner.read().unwrap();
+        te.encode(prompt, device)
+    }
+}
+
+struct ManagedVae {
+    pool: Arc<ModelPool>,
+    inner: Arc<RwLock<Wan21VaeDecoder>>,
+    device: Device,
+}
+
+impl AutoEncoder for ManagedVae {
+    fn latent_channels(&self) -> usize {
+        16
+    }
+
+    fn downscale_factor(&self) -> usize {
+        8
+    }
+
+    fn encode(&self, image: &Tensor, tiling: Option<TilingConfig>) -> Result<Tensor> {
+        self.pool.ensure_vae_on_gpu(&self.inner, &self.device)?;
+        let vae = self.inner.read().unwrap();
+        vae.encode(image, tiling)
+    }
+
+    fn decode(&self, latent: &Tensor, tiling: Option<TilingConfig>) -> Result<Tensor> {
+        self.pool.ensure_vae_on_gpu(&self.inner, &self.device)?;
+        let vae = self.inner.read().unwrap();
+        vae.decode(latent, tiling)
+    }
+
+    fn decode_rgb_u8(
+        &self,
+        latent: &Tensor,
+        tiling: Option<TilingConfig>,
+    ) -> Result<(usize, usize, Vec<u8>)> {
+        self.pool.ensure_vae_on_gpu(&self.inner, &self.device)?;
+        let vae = self.inner.read().unwrap();
+        vae.decode_rgb_u8(latent, tiling)
+    }
 }
 
 impl ModelPool {
+    fn free_vram_bytes() -> Option<usize> {
+        anima_models::cuda_mem_info()
+            .ok()
+            .and_then(|(free, total)| (total > 0).then_some(free))
+    }
+
+    fn offload_te_if_gpu(&self) {
+        if let Some((_, te)) = self.te.lock().unwrap().as_ref() {
+            let mut guard = te.write().unwrap();
+            if guard.is_on_gpu() {
+                let _ = guard.move_to_device(&Device::Cpu);
+            }
+        }
+    }
+
+    fn offload_vae_if_gpu(&self) {
+        if let Some((_, vae)) = self.vae.lock().unwrap().as_ref() {
+            let mut guard = vae.write().unwrap();
+            if guard.is_on_gpu() {
+                let _ = guard.move_to_device(&Device::Cpu);
+            }
+        }
+    }
+
+    fn offload_dit_if_gpu(&self) {
+        if let Some((_, dit)) = self.dit.lock().unwrap().as_ref() {
+            let mut guard = dit.write().unwrap();
+            if guard.is_on_gpu() || guard.is_streaming_offload() {
+                let _ = guard.move_to_device(&Device::Cpu);
+            }
+        }
+    }
+
+    fn ensure_te_on_gpu(
+        &self,
+        inner: &Arc<RwLock<Qwen3TextEncoder>>,
+        device: &Device,
+    ) -> Result<()> {
+        if !device.is_cuda() {
+            return Ok(());
+        }
+        let need = inner.read().unwrap().estimated_bytes();
+        if self.strategy != VramStrategy::HighVram
+            && let Some(free) = Self::free_vram_bytes()
+            && free < need + VRAM_HEADROOM_BYTES
+        {
+            self.offload_vae_if_gpu();
+            self.offload_dit_if_gpu();
+        }
+        let mut guard = inner.write().unwrap();
+        if !guard.is_on_gpu() {
+            guard.move_to_device(device)?;
+        }
+        Ok(())
+    }
+
+    fn ensure_vae_on_gpu(
+        &self,
+        inner: &Arc<RwLock<Wan21VaeDecoder>>,
+        device: &Device,
+    ) -> Result<()> {
+        if !device.is_cuda() {
+            return Ok(());
+        }
+        let need = inner.read().unwrap().estimated_bytes();
+        if self.strategy != VramStrategy::HighVram
+            && let Some(free) = Self::free_vram_bytes()
+            && free < need + VRAM_HEADROOM_BYTES
+        {
+            self.offload_te_if_gpu();
+            self.offload_dit_if_gpu();
+        }
+        let mut guard = inner.write().unwrap();
+        if !guard.is_on_gpu() {
+            guard.move_to_device(device)?;
+        }
+        Ok(())
+    }
+
+    fn ensure_dit_ready(&self, inner: &Arc<RwLock<AnimaDiT>>, device: &Device) -> Result<()> {
+        if !device.is_cuda() {
+            return Ok(());
+        }
+        let need = inner.read().unwrap().estimated_bytes();
+        if self.strategy != VramStrategy::HighVram {
+            if let Some(free) = Self::free_vram_bytes()
+                && free < need + VRAM_HEADROOM_BYTES
+            {
+                self.offload_te_if_gpu();
+                self.offload_vae_if_gpu();
+            }
+        }
+        let mut guard = inner.write().unwrap();
+        if self.strategy == VramStrategy::LowVram {
+            if let Some(free) = Self::free_vram_bytes() {
+                let budget = free.saturating_sub(VRAM_HEADROOM_BYTES);
+                let _ = guard.configure_lowvram_budget(budget, device)?;
+            }
+        } else if let Some(free) = Self::free_vram_bytes()
+            && !guard.is_on_gpu()
+            && self.strategy == VramStrategy::NormalVram
+            && free < need + VRAM_HEADROOM_BYTES
+        {
+            let budget = free.saturating_sub(VRAM_HEADROOM_BYTES);
+            let _ = guard.configure_lowvram_budget(budget, device)?;
+        } else if !guard.is_on_gpu() || guard.is_streaming_offload() {
+            guard.move_to_device(device)?;
+        }
+        Ok(())
+    }
+
     pub fn get_or_load_te(
         &self,
         path: &std::path::Path,
         tok_dir: &std::path::Path,
         device: &Device,
         dtype: DType,
-    ) -> Result<Arc<Qwen3TextEncoder>> {
+    ) -> Result<Arc<RwLock<Qwen3TextEncoder>>> {
         let mut slot = self.te.lock().unwrap();
         if let Some((cached_path, cached)) = slot.as_ref()
             && cached_path == path
@@ -98,7 +299,13 @@ impl ModelPool {
             return Ok(Arc::clone(cached));
         }
         *slot = None;
-        let te = Arc::new(Qwen3TextEncoder::from_safetensors(path, tok_dir, device, dtype)?);
+        if self.strategy != VramStrategy::HighVram && device.is_cuda() {
+            self.offload_vae_if_gpu();
+            self.offload_dit_if_gpu();
+        }
+        let te = Arc::new(RwLock::new(Qwen3TextEncoder::from_safetensors(
+            path, tok_dir, device, dtype,
+        )?));
         *slot = Some((path.to_path_buf(), Arc::clone(&te)));
         Ok(te)
     }
@@ -108,7 +315,7 @@ impl ModelPool {
         path: &std::path::Path,
         device: &Device,
         dtype: DType,
-    ) -> Result<Arc<Wan21VaeDecoder>> {
+    ) -> Result<Arc<RwLock<Wan21VaeDecoder>>> {
         let mut slot = self.vae.lock().unwrap();
         if let Some((cached_path, cached)) = slot.as_ref()
             && cached_path == path
@@ -116,7 +323,13 @@ impl ModelPool {
             return Ok(Arc::clone(cached));
         }
         *slot = None;
-        let vae = Arc::new(Wan21VaeDecoder::from_safetensors(path, device, dtype)?);
+        if self.strategy != VramStrategy::HighVram && device.is_cuda() {
+            self.offload_te_if_gpu();
+            self.offload_dit_if_gpu();
+        }
+        let vae = Arc::new(RwLock::new(Wan21VaeDecoder::from_safetensors(
+            path, device, dtype,
+        )?));
         *slot = Some((path.to_path_buf(), Arc::clone(&vae)));
         Ok(vae)
     }
@@ -127,7 +340,7 @@ impl ModelPool {
         patches: &[LoraPatch],
         device: &Device,
         dtype: DType,
-    ) -> Result<Arc<AnimaDiT>> {
+    ) -> Result<Arc<RwLock<AnimaDiT>>> {
         let mut fp = path.to_string_lossy().into_owned();
         for p in patches {
             fp.push('|');
@@ -141,11 +354,15 @@ impl ModelPool {
         {
             return Ok(Arc::clone(cached));
         }
-        // Drop previous DiT before allocating the new one to avoid VRAM spikes.
+        // Drop previous DiT and offload idle TE/VAE before loading the new DiT.
         *slot = None;
-        let dit = Arc::new(AnimaDiT::from_safetensors_with_patches(
+        if self.strategy != VramStrategy::HighVram && device.is_cuda() {
+            self.offload_te_if_gpu();
+            self.offload_vae_if_gpu();
+        }
+        let dit = Arc::new(RwLock::new(AnimaDiT::from_safetensors_with_patches(
             path, patches, device, dtype,
-        )?);
+        )?));
         *slot = Some((fp, Arc::clone(&dit)));
         Ok(dit)
     }
@@ -254,7 +471,14 @@ impl NodeExecutor for LoadTextEncoderNode {
             .unwrap_or("qwen_3_06b_base.safetensors");
         let path = self.models_dir.join("text_encoders").join(name);
         let tok_dir = AnimaTokenizer::default_comfy_dir();
-        let te = self.pool.get_or_load_te(&path, &tok_dir, &self.device, self.dtype)?;
+        let inner = self
+            .pool
+            .get_or_load_te(&path, &tok_dir, &self.device, self.dtype)?;
+        let te: Arc<dyn TextEncoder> = Arc::new(ManagedTe {
+            pool: Arc::clone(&self.pool),
+            inner,
+            device: self.device.clone(),
+        });
         Ok(HashMap::from([("text_encoder".into(), Value::TextEncoder(te))]))
     }
 }
@@ -283,7 +507,12 @@ impl NodeExecutor for LoadVaeNode {
             .and_then(|v| v.as_str())
             .unwrap_or("qwen_image_vae.safetensors");
         let path = self.models_dir.join("vae").join(name);
-        let vae = self.pool.get_or_load_vae(&path, &self.device, self.dtype)?;
+        let inner = self.pool.get_or_load_vae(&path, &self.device, self.dtype)?;
+        let vae: Arc<dyn AutoEncoder> = Arc::new(ManagedVae {
+            pool: Arc::clone(&self.pool),
+            inner,
+            device: self.device.clone(),
+        });
         Ok(HashMap::from([("vae".into(), Value::Vae(vae))]))
     }
 }
@@ -409,18 +638,34 @@ impl NodeExecutor for KSamplerNode {
             .and_then(|s| SamplerKind::from_str(s).ok())
             .unwrap_or(SamplerKind::DpmPlusPlus2M);
 
-        let dit = self.pool.get_or_load_dit(
+        let dit_lock = self.pool.get_or_load_dit(
             std::path::Path::new(model_path),
             patches,
             &self.device,
             self.dtype,
         )?;
+        self.pool.ensure_dit_ready(&dit_lock, &self.device)?;
+        let dit_guard = dit_lock.read().unwrap();
+        let dit = &*dit_guard;
         let latent_fmt = Wan21LatentFormat::default();
 
         let use_cuda_graph = params
             .get("use_cuda_graph")
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
+        let cfg_end_percent = params
+            .get("cfg_end_percent")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(1.0) as f32;
+        let fbcache_threshold = params
+            .get("fbcache_threshold")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0) as f32;
+        let fbcache = if fbcache_threshold > 0.0 {
+            Some(FBCacheConfig::new(fbcache_threshold))
+        } else {
+            None
+        };
         let opts = SamplerOptions {
             width: lw * 8,
             height: lh * 8,
@@ -431,6 +676,9 @@ impl NodeExecutor for KSamplerNode {
             sampler,
             batched_cfg: true,
             use_cuda_graph,
+            cfg_start_percent: 0.0,
+            cfg_end_percent,
+            fbcache,
         };
 
         // Offload CPU RGB conversion + JPEG encoding to a bounded worker thread so
@@ -448,7 +696,7 @@ impl NodeExecutor for KSamplerNode {
         });
 
         let sampled = sample_flow_matching(
-            &dit,
+            dit,
             positive,
             negative,
             &opts,
@@ -520,11 +768,17 @@ impl NodeExecutor for VaeDecodeNode {
             Some(Value::Vae(v)) => v,
             _ => bail!("VAEDecode requires a VAE input"),
         };
+        let dims = latent.tensor.dims();
+        let (lh, lw) = match dims.len() {
+            5 => (dims[3], dims[4]),
+            4 => (dims[2], dims[3]),
+            r => bail!("unexpected latent rank {r}"),
+        };
         let tiled = params
             .get("tiled")
             .and_then(|v| v.as_bool())
-            .unwrap_or(true);
-        let tiling = if tiled {
+            .unwrap_or(false);
+        let tiling = if tiled || lh * 8 > 1536 || lw * 8 > 1536 {
             Some(TilingConfig::default())
         } else {
             None
@@ -532,7 +786,8 @@ impl NodeExecutor for VaeDecodeNode {
 
         let latent_fmt = Wan21LatentFormat::default();
         let unscaled = latent_fmt.process_out(&latent.tensor)?;
-        let image = AutoEncoder::decode(vae.as_ref(), &unscaled, tiling)?;
+        let (img_w, img_h, rgb_bytes) = AutoEncoder::decode_rgb_u8(vae.as_ref(), &unscaled, tiling)?;
+        let image = Tensor::from_vec(rgb_bytes, (1, img_h, img_w, 3), &Device::Cpu)?;
         Ok(HashMap::from([("image".into(), Value::Image(Arc::new(image)))]))
     }
 }
@@ -868,6 +1123,28 @@ pub fn build_default_registry(models: &[ModelInfo], models_dir: PathBuf) -> Node
                         default: 3.0,
                     }),
                 },
+                PortSchema {
+                    name: "cfg_end_percent".into(),
+                    port_type: PortType::Float,
+                    optional: true,
+                    widget: Some(WidgetConfig::FloatSlider {
+                        min: 0.1,
+                        max: 1.0,
+                        step: 0.05,
+                        default: 1.0,
+                    }),
+                },
+                PortSchema {
+                    name: "fbcache_threshold".into(),
+                    port_type: PortType::Float,
+                    optional: true,
+                    widget: Some(WidgetConfig::FloatSlider {
+                        min: 0.0,
+                        max: 0.3,
+                        step: 0.01,
+                        default: 0.0,
+                    }),
+                },
             ],
             outputs: vec![PortSchema {
                 name: "latent".into(),
@@ -902,7 +1179,7 @@ pub fn build_default_registry(models: &[ModelInfo], models_dir: PathBuf) -> Node
                     name: "tiled".into(),
                     port_type: PortType::Bool,
                     optional: true,
-                    widget: Some(WidgetConfig::Toggle { default: true }),
+                    widget: Some(WidgetConfig::Toggle { default: false }),
                 },
             ],
             outputs: vec![PortSchema {

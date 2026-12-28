@@ -3,7 +3,9 @@ use std::str::FromStr;
 use std::time::Instant;
 
 use anima_models::anima::{AnimaDiT, AnimaTokenizer, Qwen3TextEncoder, Wan21VaeDecoder};
-use anima_models::common::{SamplerKind, SamplerOptions, Wan21LatentFormat, sample_flow_matching};
+use anima_models::common::{
+    FBCacheConfig, SamplerKind, SamplerOptions, Wan21LatentFormat, sample_flow_matching,
+};
 use anima_weights::LoraPatch;
 use anyhow::Result;
 use candle_core::{DType, Device};
@@ -78,6 +80,30 @@ fn main() -> Result<()> {
     let sampler = SamplerKind::from_str(&sampler_str)?;
     let batched_cfg = !args.iter().any(|a| a == "--no-batch-cfg");
     let use_cuda_graph = !args.iter().any(|a| a == "--no-cuda-graph");
+    let cfg_start_percent: f32 = parse_arg(&args, "--cfg-start")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0.0);
+    let cfg_end_percent: f32 = parse_arg(&args, "--cfg-end")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(1.0);
+    let fbcache_threshold: f32 = parse_arg(&args, "--fbcache")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0.0);
+    let fbcache_max_skip: usize = parse_arg(&args, "--fbcache-max-skip")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(2);
+    let vram_strategy = parse_arg(&args, "--vram-strategy")
+        .unwrap_or_else(|| "normal".to_string())
+        .to_ascii_lowercase();
+    let lowvram_blocks: Option<usize> =
+        parse_arg(&args, "--lowvram-blocks").and_then(|s| s.parse().ok());
+    let fbcache = if fbcache_threshold > 0.0 {
+        let mut c = FBCacheConfig::new(fbcache_threshold);
+        c.max_consecutive_skips = fbcache_max_skip;
+        Some(c)
+    } else {
+        None
+    };
     let loras = parse_loras(&args);
     let out_path = PathBuf::from(
         parse_arg(&args, "--out").unwrap_or_else(|| "output_test.png".to_string()),
@@ -89,7 +115,7 @@ fn main() -> Result<()> {
     let (device, dtype) = (Device::Cpu, DType::F32);
 
     println!(
-        "device={device:?} dtype={dtype:?} size={width}x{height} steps={steps} cfg={cfg} seed={seed} sampler={sampler:?} batched_cfg={batched_cfg} cuda_graph={use_cuda_graph} loras={}",
+        "device={device:?} dtype={dtype:?} size={width}x{height} steps={steps} cfg={cfg} cfg_range=[{cfg_start_percent:.2},{cfg_end_percent:.2}) fbcache={fbcache_threshold:.3}(max_skip={fbcache_max_skip}) vram={vram_strategy} lowvram_blocks={lowvram_blocks:?} seed={seed} sampler={sampler:?} batched_cfg={batched_cfg} cuda_graph={use_cuda_graph} loras={}",
         loras.len()
     );
 
@@ -115,7 +141,35 @@ fn main() -> Result<()> {
     let dit_path = models_dir.join("diffusion_models").join(&dit_name);
     let t0 = Instant::now();
     println!("loading Anima DiT: {}", dit_path.display());
-    let dit = AnimaDiT::from_safetensors_with_patches(&dit_path, &loras, &device, dtype)?;
+    let mut dit = AnimaDiT::from_safetensors_with_patches(&dit_path, &loras, &device, dtype)?;
+    if let Some(keep) = lowvram_blocks {
+        dit.configure_lowvram_blocks(keep, &device)?;
+        println!(
+            "LowVram streaming enabled: {}/{} blocks GPU-resident",
+            dit.resident_block_count(),
+            dit.total_block_count()
+        );
+    } else if vram_strategy == "low" && device.is_cuda() {
+        let (free, _total) = anima_cuda_ops::cuda_mem_info()?;
+        let budget = free.saturating_sub(1536 * 1024 * 1024);
+        let keep = dit.configure_lowvram_budget(budget, &device)?;
+        println!(
+            "LowVram auto budget: free={} MiB, keeping {}/{} blocks GPU-resident",
+            free / (1024 * 1024),
+            keep,
+            dit.total_block_count()
+        );
+    }
+    if let Ok((free, total)) = anima_cuda_ops::cuda_mem_info()
+        && total > 0
+    {
+        println!(
+            "VRAM after DiT load: used={} MiB / total={} MiB (free={} MiB)",
+            (total - free) / (1024 * 1024),
+            total / (1024 * 1024),
+            free / (1024 * 1024)
+        );
+    }
     println!("Anima DiT loaded in {:.2}s", t0.elapsed().as_secs_f32());
 
     let opts = SamplerOptions {
@@ -128,6 +182,9 @@ fn main() -> Result<()> {
         sampler,
         batched_cfg,
         use_cuda_graph,
+        cfg_start_percent,
+        cfg_end_percent,
+        fbcache,
     };
     let t0 = Instant::now();
     let latent = sample_flow_matching(
