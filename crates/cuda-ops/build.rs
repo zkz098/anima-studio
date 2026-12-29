@@ -79,6 +79,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=NVCC_CCBIN");
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
     println!("cargo:rerun-if-env-changed=ANIMA_CUDA_ARCH");
+    println!("cargo:rerun-if-env-changed=ANIMA_BW_ARCH");
     println!("cargo:rerun-if-env-changed=ANIMA_FA2_ARCH");
     println!("cargo:rerun-if-env-changed=ANIMA_CUTLASS_DIR");
 
@@ -104,6 +105,13 @@ fn main() {
     });
 
     let arch = env::var("ANIMA_CUDA_ARCH").unwrap_or_else(|_| "sm_120".to_string());
+    let bw_arch = env::var("ANIMA_BW_ARCH").unwrap_or_else(|_| {
+        if arch == "sm_120" {
+            "sm_120a".to_string()
+        } else {
+            arch.clone()
+        }
+    });
     let fa2_arch = env::var("ANIMA_FA2_ARCH").unwrap_or_else(|_| arch.clone());
     let cutlass_include = env::var("ANIMA_CUTLASS_DIR").unwrap_or_else(|_| {
         "/home/zkz098/.cudaforge/git/checkouts/cutlass-7d49e6c7e2f8896c/include".to_string()
@@ -116,7 +124,7 @@ fn main() {
 
     // Track build configuration changes in a stamp file to force rebuild only when flags change.
     let stamp_path = out_dir.join("build_stamp.txt");
-    let stamp_val = format!("{arch}|{fa2_arch}|{ccbin:?}|{cutlass_include}");
+    let stamp_val = format!("{arch}|{bw_arch}|{fa2_arch}|{ccbin:?}|{cutlass_include}");
     let prev_stamp = fs::read_to_string(&stamp_path).ok();
     let force_all = prev_stamp.as_deref() != Some(stamp_val.as_str());
     if force_all {
@@ -135,7 +143,7 @@ fn main() {
     ) {
         any_rebuilt = true;
         let mut cmd = Command::new(&nvcc);
-        cmd.arg(format!("-arch={arch}"))
+        cmd.arg(format!("-arch={bw_arch}"))
             .arg("-O3")
             .arg("--use_fast_math")
             .arg("-std=c++17")
@@ -295,6 +303,7 @@ fn main() {
     println!("cargo:rustc-link-lib=static=anima_blackwell_ops");
     println!("cargo:rustc-link-lib=cublasLt");
     println!("cargo:rustc-link-lib=cudart");
+    println!("cargo:rustc-link-lib=cuda");
     println!("cargo:rustc-link-lib=dl");
     println!("cargo:rustc-link-lib=stdc++");
 }

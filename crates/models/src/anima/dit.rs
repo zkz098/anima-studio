@@ -1235,6 +1235,18 @@ impl AdalnLoraModulation {
             linear_2: self.linear_2.clone_to_device(device)?,
         })
     }
+
+    fn pin_cpu_tensors(&self, out: &mut Vec<std::sync::Arc<anima_cuda_ops::PinnedHostGuard>>) {
+        self.linear_1.pin_cpu_tensors(out);
+        self.linear_2.pin_cpu_tensors(out);
+    }
+
+    fn clone_to_gpu_async(&self, gpu: &Device) -> Result<Self> {
+        Ok(Self {
+            linear_1: self.linear_1.clone_to_gpu_async(gpu)?,
+            linear_2: self.linear_2.clone_to_gpu_async(gpu)?,
+        })
+    }
 }
 
 impl DiTAttention {
@@ -1284,6 +1296,44 @@ impl DiTAttention {
             output_proj: self.output_proj.clone_to_device(device)?,
         })
     }
+
+    fn pin_cpu_tensors(&self, out: &mut Vec<std::sync::Arc<anima_cuda_ops::PinnedHostGuard>>) {
+        match &self.qkv {
+            QkvProj::Fused(l) => l.pin_cpu_tensors(out),
+            QkvProj::Separate { q, k, v } => {
+                q.pin_cpu_tensors(out);
+                k.pin_cpu_tensors(out);
+                v.pin_cpu_tensors(out);
+            }
+        }
+        if let Some(g) = anima_cuda_ops::pin_cpu_tensor(&self.q_norm_w) {
+            out.push(std::sync::Arc::new(g));
+        }
+        if let Some(g) = anima_cuda_ops::pin_cpu_tensor(&self.k_norm_w) {
+            out.push(std::sync::Arc::new(g));
+        }
+        self.output_proj.pin_cpu_tensors(out);
+    }
+
+    fn clone_to_gpu_async(&self, gpu: &Device) -> Result<Self> {
+        let qkv = match &self.qkv {
+            QkvProj::Fused(l) => QkvProj::Fused(l.clone_to_gpu_async(gpu)?),
+            QkvProj::Separate { q, k, v } => QkvProj::Separate {
+                q: q.clone_to_gpu_async(gpu)?,
+                k: k.clone_to_gpu_async(gpu)?,
+                v: v.clone_to_gpu_async(gpu)?,
+            },
+        };
+        Ok(Self {
+            is_self_attn: self.is_self_attn,
+            n_heads: self.n_heads,
+            head_dim: self.head_dim,
+            qkv,
+            q_norm_w: anima_cuda_ops::copy_h2d_async_tensor(&self.q_norm_w, gpu)?,
+            k_norm_w: anima_cuda_ops::copy_h2d_async_tensor(&self.k_norm_w, gpu)?,
+            output_proj: self.output_proj.clone_to_gpu_async(gpu)?,
+        })
+    }
 }
 
 impl GPT2FeedForward {
@@ -1300,6 +1350,18 @@ impl GPT2FeedForward {
         Ok(Self {
             layer1: self.layer1.clone_to_device(device)?,
             layer2: self.layer2.clone_to_device(device)?,
+        })
+    }
+
+    fn pin_cpu_tensors(&self, out: &mut Vec<std::sync::Arc<anima_cuda_ops::PinnedHostGuard>>) {
+        self.layer1.pin_cpu_tensors(out);
+        self.layer2.pin_cpu_tensors(out);
+    }
+
+    fn clone_to_gpu_async(&self, gpu: &Device) -> Result<Self> {
+        Ok(Self {
+            layer1: self.layer1.clone_to_gpu_async(gpu)?,
+            layer2: self.layer2.clone_to_gpu_async(gpu)?,
         })
     }
 }
@@ -1337,6 +1399,30 @@ impl DiTBlock {
             hidden_size: self.hidden_size,
         })
     }
+
+    fn pin_cpu_tensors(&self, out: &mut Vec<std::sync::Arc<anima_cuda_ops::PinnedHostGuard>>) {
+        self.self_attn.pin_cpu_tensors(out);
+        self.cross_attn.pin_cpu_tensors(out);
+        self.mlp.pin_cpu_tensors(out);
+        self.adaln_self_attn.pin_cpu_tensors(out);
+        self.adaln_cross_attn.pin_cpu_tensors(out);
+        self.adaln_mlp.pin_cpu_tensors(out);
+    }
+
+    fn clone_to_gpu_async(&self, gpu: &Device) -> Result<Self> {
+        Ok(Self {
+            norm_self_attn: self.norm_self_attn.clone(),
+            self_attn: self.self_attn.clone_to_gpu_async(gpu)?,
+            norm_cross_attn: self.norm_cross_attn.clone(),
+            cross_attn: self.cross_attn.clone_to_gpu_async(gpu)?,
+            norm_mlp: self.norm_mlp.clone(),
+            mlp: self.mlp.clone_to_gpu_async(gpu)?,
+            adaln_self_attn: self.adaln_self_attn.clone_to_gpu_async(gpu)?,
+            adaln_cross_attn: self.adaln_cross_attn.clone_to_gpu_async(gpu)?,
+            adaln_mlp: self.adaln_mlp.clone_to_gpu_async(gpu)?,
+            hidden_size: self.hidden_size,
+        })
+    }
 }
 
 /// Candle port of `Anima(MiniTrainDIT)` from ComfyUI.
@@ -1347,6 +1433,9 @@ pub struct AnimaDiT {
     t_embedder: TimestepEmbedding,
     t_embedding_norm: RmsNorm,
     pos_embedder: VideoRopePosition3DEmb,
+    // NOTE: Must be declared before `blocks` so Rust unregisters pinned host memory
+    // before dropping CPU block tensor storages.
+    pinned_regs: Vec<std::sync::Arc<anima_cuda_ops::PinnedHostGuard>>,
     blocks: Vec<DiTBlock>,
     final_layer: FinalLayer,
     llm_adapter: LLMAdapter,
@@ -1403,6 +1492,7 @@ impl AnimaDiT {
             t_embedder,
             t_embedding_norm,
             pos_embedder,
+            pinned_regs: Vec::new(),
             blocks,
             final_layer,
             llm_adapter,
@@ -1679,45 +1769,34 @@ impl AnimaDiT {
             )?;
         }
 
-        // 2. Stream offloaded blocks with 1-block lookahead prefetch on a scoped thread
+        // 2. Stream offloaded blocks with 1-block lookahead prefetch on a dedicated
+        // non-blocking CUDA copy stream using pinned host memory (DMA overlap).
         let gpu = &self.compute_device;
-        let mut cur_gpu = self.blocks[split].clone_to_device(gpu)?;
+        let mut cur_gpu = self.blocks[split].clone_to_gpu_async(gpu)?;
+        anima_cuda_ops::copy_stream_commit()?;
+        anima_cuda_ops::copy_stream_wait(gpu)?;
         for i in split..self.blocks.len() {
-            let next_block = self.blocks.get(i + 1);
-            let next_res: Option<Result<DiTBlock>> = if let Some(nb) = next_block {
-                std::thread::scope(|s| {
-                    let handle = s.spawn(|| nb.clone_to_device(gpu));
-                    let fwd_res = cur_gpu.forward(
-                        hidden.clone(),
-                        t_emb_silu,
-                        adaln_lora,
-                        crossattn_emb,
-                        cache.cross_kv.get(i),
-                        &cache.rope,
-                    );
-                    let pref = handle.join().expect("prefetch thread panicked");
-                    match fwd_res {
-                        Ok(h_out) => {
-                            hidden = h_out;
-                            Some(pref)
-                        }
-                        Err(e) => Some(Err(e)),
-                    }
-                })
+            let next_gpu = if let Some(nb) = self.blocks.get(i + 1) {
+                let pref = nb.clone_to_gpu_async(gpu)?;
+                anima_cuda_ops::copy_stream_commit()?;
+                Some(pref)
             } else {
-                hidden = cur_gpu.forward(
-                    hidden,
-                    t_emb_silu,
-                    adaln_lora,
-                    crossattn_emb,
-                    cache.cross_kv.get(i),
-                    &cache.rope,
-                )?;
                 None
             };
+            hidden = cur_gpu.forward(
+                hidden,
+                t_emb_silu,
+                adaln_lora,
+                crossattn_emb,
+                cache.cross_kv.get(i),
+                &cache.rope,
+            )?;
+            if next_gpu.is_some() {
+                anima_cuda_ops::copy_stream_wait(gpu)?;
+            }
             drop(cur_gpu);
-            if let Some(res) = next_res {
-                cur_gpu = res?;
+            if let Some(pref) = next_gpu {
+                cur_gpu = pref;
             } else {
                 break;
             }
@@ -1840,6 +1919,7 @@ impl AnimaDiT {
     }
 
     pub fn move_to_device(&mut self, device: &Device) -> anyhow::Result<()> {
+        self.pinned_regs.clear();
         let move_lin = |l: &mut Linear| -> Result<()> {
             let w = l.weight().to_device(device)?;
             let b = match l.bias() {
@@ -1876,6 +1956,7 @@ impl AnimaDiT {
         resident_count: usize,
         gpu: &Device,
     ) -> anyhow::Result<()> {
+        self.pinned_regs.clear();
         let n = self.blocks.len();
         let keep = resident_count.max(1).min(n);
         // Ensure non-block modules live on GPU.
@@ -1899,6 +1980,11 @@ impl AnimaDiT {
         for (i, blk) in self.blocks.iter_mut().enumerate() {
             let target = if i < keep { gpu } else { &Device::Cpu };
             blk.move_to_device(target)?;
+        }
+        if anima_cuda_ops::cuda_available() {
+            for blk in self.blocks.iter().skip(keep) {
+                blk.pin_cpu_tensors(&mut self.pinned_regs);
+            }
         }
         self.compute_device = gpu.clone();
         self.resident_blocks = keep;

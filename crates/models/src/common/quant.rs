@@ -121,6 +121,22 @@ impl LoraBypass {
             up_t: self.up_t.to_device(device)?,
         })
     }
+
+    pub fn pin_cpu_tensors(&self, out: &mut Vec<std::sync::Arc<anima_cuda_ops::PinnedHostGuard>>) {
+        if let Some(g) = anima_cuda_ops::pin_cpu_tensor(&self.down_t) {
+            out.push(std::sync::Arc::new(g));
+        }
+        if let Some(g) = anima_cuda_ops::pin_cpu_tensor(&self.up_t) {
+            out.push(std::sync::Arc::new(g));
+        }
+    }
+
+    pub fn clone_to_gpu_async(&self, gpu: &Device) -> candle_core::Result<Self> {
+        Ok(Self {
+            down_t: anima_cuda_ops::copy_h2d_async_tensor(&self.down_t, gpu)?,
+            up_t: anima_cuda_ops::copy_h2d_async_tensor(&self.up_t, gpu)?,
+        })
+    }
 }
 
 /// Unified linear layer supporting dense BF16/F16/F32 weights,
@@ -167,7 +183,37 @@ impl LinearLayer {
                 scale,
                 scale_2,
             } => anima_cuda_ops::nvfp4_linear(x, weight, scale, *scale_2),
-            LinearLayer::Bypass { base, lora } => base.forward(x)? + lora.forward(x)?,
+            LinearLayer::Bypass { base, lora } => {
+                if anima_cuda_ops::cuda_available()
+                    && x.device().is_cuda()
+                    && x.dtype() == DType::BF16
+                {
+                    let lora_out = lora.forward(x)?;
+                    if lora_out.is_contiguous() && lora_out.dtype() == DType::BF16 {
+                        match base.as_ref() {
+                            LinearLayer::Mxfp8 { weight, scale } => {
+                                anima_cuda_ops::mxfp8_linear_add_inplace(
+                                    x, weight, scale, &lora_out,
+                                )?;
+                                return Ok(lora_out);
+                            }
+                            LinearLayer::Nvfp4 {
+                                weight,
+                                scale,
+                                scale_2,
+                            } => {
+                                anima_cuda_ops::nvfp4_linear_add_inplace(
+                                    x, weight, scale, *scale_2, &lora_out,
+                                )?;
+                                return Ok(lora_out);
+                            }
+                            _ => return base.forward(x)? + lora_out,
+                        }
+                    }
+                    return base.forward(x)? + lora_out;
+                }
+                base.forward(x)? + lora.forward(x)?
+            }
         }
     }
 
@@ -253,6 +299,63 @@ impl LinearLayer {
         }
     }
 
+    pub fn pin_cpu_tensors(&self, out: &mut Vec<std::sync::Arc<anima_cuda_ops::PinnedHostGuard>>) {
+        match self {
+            LinearLayer::Dense(l) => {
+                if let Some(g) = anima_cuda_ops::pin_cpu_tensor(l.weight()) {
+                    out.push(std::sync::Arc::new(g));
+                }
+                if let Some(b) = l.bias()
+                    && let Some(g) = anima_cuda_ops::pin_cpu_tensor(b)
+                {
+                    out.push(std::sync::Arc::new(g));
+                }
+            }
+            LinearLayer::Mxfp8 { weight, scale } | LinearLayer::Nvfp4 { weight, scale, .. } => {
+                if let Some(g) = anima_cuda_ops::pin_cpu_tensor(weight) {
+                    out.push(std::sync::Arc::new(g));
+                }
+                if let Some(g) = anima_cuda_ops::pin_cpu_tensor(scale) {
+                    out.push(std::sync::Arc::new(g));
+                }
+            }
+            LinearLayer::Bypass { base, lora } => {
+                base.pin_cpu_tensors(out);
+                lora.pin_cpu_tensors(out);
+            }
+        }
+    }
+
+    pub fn clone_to_gpu_async(&self, gpu: &Device) -> candle_core::Result<Self> {
+        match self {
+            LinearLayer::Dense(l) => {
+                let w = anima_cuda_ops::copy_h2d_async_tensor(l.weight(), gpu)?;
+                let b = match l.bias() {
+                    Some(b) => Some(anima_cuda_ops::copy_h2d_async_tensor(b, gpu)?),
+                    None => None,
+                };
+                Ok(LinearLayer::Dense(Linear::new(w, b)))
+            }
+            LinearLayer::Mxfp8 { weight, scale } => Ok(LinearLayer::Mxfp8 {
+                weight: anima_cuda_ops::copy_h2d_async_tensor(weight, gpu)?,
+                scale: anima_cuda_ops::copy_h2d_async_tensor(scale, gpu)?,
+            }),
+            LinearLayer::Nvfp4 {
+                weight,
+                scale,
+                scale_2,
+            } => Ok(LinearLayer::Nvfp4 {
+                weight: anima_cuda_ops::copy_h2d_async_tensor(weight, gpu)?,
+                scale: anima_cuda_ops::copy_h2d_async_tensor(scale, gpu)?,
+                scale_2: *scale_2,
+            }),
+            LinearLayer::Bypass { base, lora } => Ok(LinearLayer::Bypass {
+                base: Box::new(base.clone_to_gpu_async(gpu)?),
+                lora: lora.clone_to_gpu_async(gpu)?,
+            }),
+        }
+    }
+
     pub fn is_nvfp4(&self) -> bool {
         matches!(self, LinearLayer::Nvfp4 { .. })
     }
@@ -282,6 +385,34 @@ impl LinearLayer {
     pub fn forward_after_gelu(&self, x: &Tensor) -> candle_core::Result<Tensor> {
         if let LinearLayer::Bypass { base, lora } = self {
             let gx = x.gelu_erf()?;
+            if anima_cuda_ops::cuda_available()
+                && gx.device().is_cuda()
+                && gx.dtype() == DType::BF16
+            {
+                let lora_out = lora.forward(&gx)?;
+                if lora_out.is_contiguous() && lora_out.dtype() == DType::BF16 {
+                    match base.as_ref() {
+                        LinearLayer::Mxfp8 { weight, scale } => {
+                            anima_cuda_ops::mxfp8_linear_add_inplace(
+                                &gx, weight, scale, &lora_out,
+                            )?;
+                            return Ok(lora_out);
+                        }
+                        LinearLayer::Nvfp4 {
+                            weight,
+                            scale,
+                            scale_2,
+                        } => {
+                            anima_cuda_ops::nvfp4_linear_add_inplace(
+                                &gx, weight, scale, *scale_2, &lora_out,
+                            )?;
+                            return Ok(lora_out);
+                        }
+                        _ => return base.forward(&gx)? + lora_out,
+                    }
+                }
+                return base.forward(&gx)? + lora_out;
+            }
             return base.forward(&gx)? + lora.forward(&gx)?;
         }
         if anima_cuda_ops::cuda_available() && x.device().is_cuda() && x.dtype() == DType::BF16 {

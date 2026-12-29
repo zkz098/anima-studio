@@ -495,6 +495,40 @@ mod cuda_impl {
             stream: *mut c_void,
         ) -> i32;
 
+        fn anima_mxfp8_linear_add_bf16(
+            x_bf16: *const c_void,
+            w_fp8: *const c_void,
+            w_scale_blocked: *const c_void,
+            y_inout_bf16: *mut c_void,
+            m: i32,
+            n: i32,
+            k: i32,
+            stream: *mut c_void,
+        ) -> i32;
+
+        fn anima_nvfp4_linear_add_bf16(
+            x_bf16: *const c_void,
+            w_fp4: *const c_void,
+            w_scale_blocked: *const c_void,
+            w_scale_2: f32,
+            y_inout_bf16: *mut c_void,
+            m: i32,
+            n: i32,
+            k: i32,
+            stream: *mut c_void,
+        ) -> i32;
+
+        fn anima_cuda_host_register(ptr: *mut c_void, bytes: usize) -> i32;
+        fn anima_cuda_host_unregister(ptr: *mut c_void) -> i32;
+        fn anima_cuda_copy_h2d_async(
+            dst_dev: *mut c_void,
+            src_host: *const c_void,
+            bytes: usize,
+            compute_stream: *mut c_void,
+        ) -> i32;
+        fn anima_cuda_copy_stream_commit() -> i32;
+        fn anima_cuda_copy_stream_wait(compute_stream: *mut c_void) -> i32;
+
         fn anima_cuda_mem_info(free_bytes: *mut usize, total_bytes: *mut usize) -> i32;
     }
 
@@ -567,6 +601,283 @@ mod cuda_impl {
             bail!("anima_cuda_mem_info failed with error code {rc}");
         }
         Ok((free, total))
+    }
+
+    #[derive(Debug)]
+    pub struct PinnedHostGuard {
+        ptr: usize,
+    }
+
+    // SAFETY: `cudaHostUnregister` is thread-safe for a registered host address.
+    unsafe impl Send for PinnedHostGuard {}
+    unsafe impl Sync for PinnedHostGuard {}
+
+    impl Drop for PinnedHostGuard {
+        fn drop(&mut self) {
+            if self.ptr != 0 {
+                unsafe {
+                    let _ = anima_cuda_host_unregister(self.ptr as *mut c_void);
+                }
+                self.ptr = 0;
+            }
+        }
+    }
+
+    fn cpu_tensor_host_range(t: &Tensor) -> Option<(*const u8, usize)> {
+        if !t.device().is_cpu() || !t.is_contiguous() {
+            return None;
+        }
+        let (storage, layout) = t.storage_and_layout();
+        let Storage::Cpu(cs) = &*storage else {
+            return None;
+        };
+        let off = layout.start_offset();
+        let n = layout.shape().elem_count();
+        if n == 0 {
+            return None;
+        }
+        match cs {
+            CpuStorage::U8(v) => v.get(off..off + n).map(|s| (s.as_ptr(), s.len())),
+            CpuStorage::BF16(v) => v
+                .get(off..off + n)
+                .map(|s| (s.as_ptr() as *const u8, s.len() * 2)),
+            CpuStorage::F16(v) => v
+                .get(off..off + n)
+                .map(|s| (s.as_ptr() as *const u8, s.len() * 2)),
+            CpuStorage::F32(v) => v
+                .get(off..off + n)
+                .map(|s| (s.as_ptr() as *const u8, s.len() * 4)),
+            _ => None,
+        }
+    }
+
+    pub fn pin_cpu_tensor(t: &Tensor) -> Option<PinnedHostGuard> {
+        let (ptr, bytes) = cpu_tensor_host_range(t)?;
+        // Only pin meaningfully sized tensors (>= 64 KiB) to avoid driver overhead on tiny norm weights.
+        if bytes < 64 * 1024 {
+            return None;
+        }
+        let rc = unsafe { anima_cuda_host_register(ptr as *mut c_void, bytes) };
+        if rc == 0 {
+            Some(PinnedHostGuard { ptr: ptr as usize })
+        } else {
+            None
+        }
+    }
+
+    pub fn copy_h2d_async_tensor(t: &Tensor, gpu: &Device) -> Result<Tensor> {
+        if !t.device().is_cpu() || !gpu.is_cuda() || !t.is_contiguous() {
+            return t.to_device(gpu);
+        }
+        let Some((src_ptr, bytes)) = cpu_tensor_host_range(t) else {
+            return t.to_device(gpu);
+        };
+        let cuda_dev = gpu.as_cuda_device()?;
+        let stream = cuda_dev.cuda_stream();
+        let elem_count = t.elem_count();
+        let slice = match t.dtype() {
+            DType::U8 => {
+                let s = unsafe { cuda_dev.alloc::<u8>(elem_count) }?;
+                let rc = {
+                    let (dst, _gd) = s.device_ptr(&stream);
+                    unsafe {
+                        anima_cuda_copy_h2d_async(
+                            dst as *mut c_void,
+                            src_ptr as *const c_void,
+                            bytes,
+                            stream.cu_stream() as *mut c_void,
+                        )
+                    }
+                };
+                if rc != 0 {
+                    bail!("anima_cuda_copy_h2d_async (u8) failed: {rc}");
+                }
+                CudaStorageSlice::U8(s)
+            }
+            DType::BF16 => {
+                let s = unsafe { cuda_dev.alloc::<bf16>(elem_count) }?;
+                let rc = {
+                    let (dst, _gd) = s.device_ptr(&stream);
+                    unsafe {
+                        anima_cuda_copy_h2d_async(
+                            dst as *mut c_void,
+                            src_ptr as *const c_void,
+                            bytes,
+                            stream.cu_stream() as *mut c_void,
+                        )
+                    }
+                };
+                if rc != 0 {
+                    bail!("anima_cuda_copy_h2d_async (bf16) failed: {rc}");
+                }
+                CudaStorageSlice::BF16(s)
+            }
+            DType::F16 => {
+                let s = unsafe { cuda_dev.alloc::<half::f16>(elem_count) }?;
+                let rc = {
+                    let (dst, _gd) = s.device_ptr(&stream);
+                    unsafe {
+                        anima_cuda_copy_h2d_async(
+                            dst as *mut c_void,
+                            src_ptr as *const c_void,
+                            bytes,
+                            stream.cu_stream() as *mut c_void,
+                        )
+                    }
+                };
+                if rc != 0 {
+                    bail!("anima_cuda_copy_h2d_async (f16) failed: {rc}");
+                }
+                CudaStorageSlice::F16(s)
+            }
+            DType::F32 => {
+                let s = unsafe { cuda_dev.alloc::<f32>(elem_count) }?;
+                let rc = {
+                    let (dst, _gd) = s.device_ptr(&stream);
+                    unsafe {
+                        anima_cuda_copy_h2d_async(
+                            dst as *mut c_void,
+                            src_ptr as *const c_void,
+                            bytes,
+                            stream.cu_stream() as *mut c_void,
+                        )
+                    }
+                };
+                if rc != 0 {
+                    bail!("anima_cuda_copy_h2d_async (f32) failed: {rc}");
+                }
+                CudaStorageSlice::F32(s)
+            }
+            _ => return t.to_device(gpu),
+        };
+        let storage = CudaStorage {
+            slice,
+            device: cuda_dev.clone(),
+        };
+        Ok(Tensor::from_storage(
+            Storage::Cuda(storage),
+            t.shape().clone(),
+            candle_core::op::BackpropOp::none(),
+            false,
+        ))
+    }
+
+    pub fn copy_stream_commit() -> Result<()> {
+        let rc = unsafe { anima_cuda_copy_stream_commit() };
+        if rc != 0 {
+            bail!("anima_cuda_copy_stream_commit failed with error code {rc}");
+        }
+        Ok(())
+    }
+
+    pub fn copy_stream_wait(gpu: &Device) -> Result<()> {
+        let cuda_dev = gpu.as_cuda_device()?;
+        let stream = cuda_dev.cuda_stream();
+        let rc = unsafe { anima_cuda_copy_stream_wait(stream.cu_stream() as *mut c_void) };
+        if rc != 0 {
+            bail!("anima_cuda_copy_stream_wait failed with error code {rc}");
+        }
+        Ok(())
+    }
+
+    pub fn mxfp8_linear_add_inplace(
+        x: &Tensor,
+        w_fp8: &Tensor,
+        w_scale_blocked: &Tensor,
+        y_inout: &Tensor,
+    ) -> Result<()> {
+        let dims = x.dims();
+        let k = dims[dims.len() - 1];
+        let m: usize = dims[..dims.len() - 1].iter().product();
+        let x2 = x.to_dtype(DType::BF16)?.contiguous()?.reshape((m, k))?;
+        let (n, kw) = w_fp8.dims2()?;
+        if k != kw {
+            bail!("mxfp8_linear_add_inplace shape mismatch: x has K={k}, w has K={kw}");
+        }
+        if !y_inout.is_contiguous() || y_inout.dtype() != DType::BF16 || y_inout.elem_count() != m * n {
+            bail!("mxfp8_linear_add_inplace invalid y_inout");
+        }
+        let (sx, lx) = x2.storage_and_layout();
+        let (sw, lw) = w_fp8.storage_and_layout();
+        let (ss, ls) = w_scale_blocked.storage_and_layout();
+        let (sy, ly) = y_inout.storage_and_layout();
+        let (Storage::Cuda(sx), Storage::Cuda(sw), Storage::Cuda(ss), Storage::Cuda(sy)) =
+            (&*sx, &*sw, &*ss, &*sy)
+        else {
+            bail!("mxfp8_linear_add_inplace requires CUDA tensors");
+        };
+        let stream = sx.device.cuda_stream();
+        let (xp, _gx) = bf16_ptr(sx, lx, &stream)?;
+        let (wp, _gw) = u8_ptr(sw, lw, &stream)?;
+        let (sp, _gs) = u8_ptr(ss, ls, &stream)?;
+        let (yp, _gy) = bf16_ptr(sy, ly, &stream)?;
+        let rc = unsafe {
+            anima_mxfp8_linear_add_bf16(
+                xp as *const c_void,
+                wp as *const c_void,
+                sp as *const c_void,
+                yp as *mut c_void,
+                m as i32,
+                n as i32,
+                k as i32,
+                stream.cu_stream() as *mut c_void,
+            )
+        };
+        if rc != 0 {
+            bail!("anima_mxfp8_linear_add_bf16 failed with error code {rc}");
+        }
+        Ok(())
+    }
+
+    pub fn nvfp4_linear_add_inplace(
+        x: &Tensor,
+        w_fp4: &Tensor,
+        w_scale_blocked: &Tensor,
+        w_scale_2: f32,
+        y_inout: &Tensor,
+    ) -> Result<()> {
+        let dims = x.dims();
+        let k = dims[dims.len() - 1];
+        let m: usize = dims[..dims.len() - 1].iter().product();
+        let x2 = x.to_dtype(DType::BF16)?.contiguous()?.reshape((m, k))?;
+        let (n, kw_packed) = w_fp4.dims2()?;
+        if k != kw_packed * 2 {
+            bail!("nvfp4_linear_add_inplace shape mismatch: x has K={k}, w has {kw_packed}");
+        }
+        if !y_inout.is_contiguous() || y_inout.dtype() != DType::BF16 || y_inout.elem_count() != m * n {
+            bail!("nvfp4_linear_add_inplace invalid y_inout");
+        }
+        let (sx, lx) = x2.storage_and_layout();
+        let (sw, lw) = w_fp4.storage_and_layout();
+        let (ss, ls) = w_scale_blocked.storage_and_layout();
+        let (sy, ly) = y_inout.storage_and_layout();
+        let (Storage::Cuda(sx), Storage::Cuda(sw), Storage::Cuda(ss), Storage::Cuda(sy)) =
+            (&*sx, &*sw, &*ss, &*sy)
+        else {
+            bail!("nvfp4_linear_add_inplace requires CUDA tensors");
+        };
+        let stream = sx.device.cuda_stream();
+        let (xp, _gx) = bf16_ptr(sx, lx, &stream)?;
+        let (wp, _gw) = u8_ptr(sw, lw, &stream)?;
+        let (sp, _gs) = u8_ptr(ss, ls, &stream)?;
+        let (yp, _gy) = bf16_ptr(sy, ly, &stream)?;
+        let rc = unsafe {
+            anima_nvfp4_linear_add_bf16(
+                xp as *const c_void,
+                wp as *const c_void,
+                sp as *const c_void,
+                w_scale_2,
+                yp as *mut c_void,
+                m as i32,
+                n as i32,
+                k as i32,
+                stream.cu_stream() as *mut c_void,
+            )
+        };
+        if rc != 0 {
+            bail!("anima_nvfp4_linear_add_bf16 failed with error code {rc}");
+        }
+        Ok(())
     }
 
     fn bf16_ptr<'a>(
@@ -4144,7 +4455,94 @@ mod cuda_impl {
 }
 
 #[cfg(feature = "cuda")]
-pub use cuda_impl::{CudaGraphExec, capture_cuda_graph, copy_tensor_inplace, launch_cuda_graph};
+pub use cuda_impl::{
+    CudaGraphExec, PinnedHostGuard, capture_cuda_graph, copy_tensor_inplace, launch_cuda_graph,
+};
+
+#[cfg(not(feature = "cuda"))]
+#[derive(Debug)]
+pub struct PinnedHostGuard;
+
+pub fn pin_cpu_tensor(t: &Tensor) -> Option<PinnedHostGuard> {
+    #[cfg(feature = "cuda")]
+    {
+        return cuda_impl::pin_cpu_tensor(t);
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = t;
+        None
+    }
+}
+
+pub fn copy_h2d_async_tensor(t: &Tensor, gpu: &candle_core::Device) -> Result<Tensor> {
+    #[cfg(feature = "cuda")]
+    {
+        return cuda_impl::copy_h2d_async_tensor(t, gpu);
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        t.to_device(gpu)
+    }
+}
+
+pub fn copy_stream_commit() -> Result<()> {
+    #[cfg(feature = "cuda")]
+    {
+        return cuda_impl::copy_stream_commit();
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        Ok(())
+    }
+}
+
+pub fn copy_stream_wait(gpu: &candle_core::Device) -> Result<()> {
+    #[cfg(feature = "cuda")]
+    {
+        return cuda_impl::copy_stream_wait(gpu);
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = gpu;
+        Ok(())
+    }
+}
+
+pub fn mxfp8_linear_add_inplace(
+    x: &Tensor,
+    w_fp8: &Tensor,
+    w_scale_blocked: &Tensor,
+    y_inout: &Tensor,
+) -> Result<()> {
+    #[cfg(feature = "cuda")]
+    {
+        return cuda_impl::mxfp8_linear_add_inplace(x, w_fp8, w_scale_blocked, y_inout);
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (x, w_fp8, w_scale_blocked, y_inout);
+        candle_core::bail!("anima-cuda-ops compiled without `cuda` feature")
+    }
+}
+
+pub fn nvfp4_linear_add_inplace(
+    x: &Tensor,
+    w_fp4: &Tensor,
+    w_scale_blocked: &Tensor,
+    w_scale_2: f32,
+    y_inout: &Tensor,
+) -> Result<()> {
+    #[cfg(feature = "cuda")]
+    {
+        return cuda_impl::nvfp4_linear_add_inplace(x, w_fp4, w_scale_blocked, w_scale_2, y_inout);
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (x, w_fp4, w_scale_blocked, w_scale_2, y_inout);
+        candle_core::bail!("anima-cuda-ops compiled without `cuda` feature")
+    }
+}
 
 pub fn cuda_available() -> bool {
     cfg!(feature = "cuda")
@@ -6012,6 +6410,79 @@ mod tests {
         let cos_g = cosine_sim(&g_got, &g_ref);
         println!("gelu_mxfp8_linear: cos={cos_g:.6}");
         assert!(cos_g > 0.9998, "gelu_mxfp8 cos={cos_g}");
+        Ok(())
+    }
+
+    #[test]
+    fn beta1_inplace_add_and_pinned_async_h2d() -> Result<()> {
+        let dev = Device::new_cuda(0)?;
+        // 1. Pinned host register + async non-blocking copy stream exact byte check
+        let data: Vec<u8> = (0..(128 * 1024)).map(|i| (i * 37 + 13) as u8).collect();
+        let t_cpu = Tensor::from_vec(data.clone(), (128 * 1024,), &Device::Cpu)?;
+        let _pin = pin_cpu_tensor(&t_cpu).expect("pin_cpu_tensor should succeed on 128KiB host tensor");
+        let t_gpu = copy_h2d_async_tensor(&t_cpu, &dev)?;
+        copy_stream_commit()?;
+        copy_stream_wait(&dev)?;
+        let got = t_gpu.to_vec1::<u8>()?;
+        assert_eq!(got, data, "pinned async H2D bytes mismatch");
+
+        // 2. beta=1.0 in-place add on MXFP8 (real checkpoint weights, cache-miss + cache-hit)
+        let mx_path = Path::new("/home/zkz098/ComfyUI/models/diffusion_models/MiaoMiao_RealSkin_Anima_mxfp8.safetensors");
+        if mx_path.exists() {
+            let file = File::open(mx_path)?;
+            let mmap = unsafe { MmapOptions::new().map(&file)? };
+            let st = SafeTensors::deserialize(&mmap)?;
+            let load_mx = |base: &str| -> Result<(Tensor, Tensor)> {
+                let wt = st.tensor(&format!("{base}.weight"))?;
+                let sc = st.tensor(&format!("{base}.weight_scale"))?;
+                let w = Tensor::from_raw_buffer(wt.data(), DType::U8, wt.shape(), &dev)?;
+                let s = Tensor::from_raw_buffer(sc.data(), DType::U8, sc.shape(), &dev)?;
+                Ok((w, s))
+            };
+            let (wq, wqs) = load_mx("net.blocks.2.self_attn.q_proj")?;
+            let x = Tensor::randn(0.0f32, 1.0, (256, 2048), &dev)?.to_dtype(DType::BF16)?;
+            let acc = Tensor::randn(0.0f32, 0.5, (256, 2048), &dev)?.to_dtype(DType::BF16)?;
+            let ref_out = (mxfp8_linear(&x, &wq, &wqs)? + &acc)?
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            for iter in 0..2 {
+                let acc_mut = acc.copy()?;
+                mxfp8_linear_add_inplace(&x, &wq, &wqs, &acc_mut)?;
+                let got_out = acc_mut.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+                let cos = cosine_sim(&got_out, &ref_out);
+                println!("mxfp8_linear_add_inplace iter={iter}: cos={cos:.6}");
+                assert!(cos > 0.9999, "mxfp8 beta=1.0 iter={iter} cos={cos}");
+            }
+        }
+
+        // 3. beta=1.0 in-place add on NVFP4 (real checkpoint weights, cache-miss + cache-hit)
+        let nv_path = Path::new("/home/zkz098/ComfyUI/models/diffusion_models/MiaoMiao RealSkin _Anima2.9b_v1_n_nvfp4.safetensors");
+        if nv_path.exists() {
+            let file = File::open(nv_path)?;
+            let mmap = unsafe { MmapOptions::new().map(&file)? };
+            let st = SafeTensors::deserialize(&mmap)?;
+            let wt = st.tensor("net.blocks.2.self_attn.q_proj.weight")?;
+            let sc = st.tensor("net.blocks.2.self_attn.q_proj.weight_scale")?;
+            let s2t = st.tensor("net.blocks.2.self_attn.q_proj.weight_scale_2")?;
+            let w = Tensor::from_raw_buffer(wt.data(), DType::U8, wt.shape(), &dev)?;
+            let s = Tensor::from_raw_buffer(sc.data(), DType::U8, sc.shape(), &dev)?;
+            let s2 = f32::from_le_bytes(s2t.data()[0..4].try_into().unwrap());
+            let x = Tensor::randn(0.0f32, 1.0, (256, 2048), &dev)?.to_dtype(DType::BF16)?;
+            let acc = Tensor::randn(0.0f32, 0.5, (256, 2048), &dev)?.to_dtype(DType::BF16)?;
+            let ref_out = (nvfp4_linear(&x, &w, &s, s2)? + &acc)?
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            for iter in 0..2 {
+                let acc_mut = acc.copy()?;
+                nvfp4_linear_add_inplace(&x, &w, &s, s2, &acc_mut)?;
+                let got_out = acc_mut.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+                let cos = cosine_sim(&got_out, &ref_out);
+                println!("nvfp4_linear_add_inplace iter={iter}: cos={cos:.6}");
+                assert!(cos > 0.9999, "nvfp4 beta=1.0 iter={iter} cos={cos}");
+            }
+        }
         Ok(())
     }
 }
