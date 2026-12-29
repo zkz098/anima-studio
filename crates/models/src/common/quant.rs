@@ -583,18 +583,46 @@ pub struct NativeQuantWeights {
     pub layers: HashMap<String, LinearLayer>,
 }
 
+/// Parse the transformer block index from a tensor name (e.g. `net.blocks.12.mlp.layer1.weight` -> `Some(12)`).
+pub fn tensor_block_index(name: &str) -> Option<usize> {
+    let pos = name.find("blocks.")?;
+    let rest = &name[pos + 7..];
+    let dot = rest.find('.')?;
+    rest[..dot].parse::<usize>().ok()
+}
+
 /// Load a safetensors checkpoint for zero-dequantization Blackwell execution:
-/// - Quantized `MXFP8`/`NVFP4` linear weights stay packed as `U8` directly on GPU VRAM.
+/// - Quantized `MXFP8`/`NVFP4` linear weights stay packed as `U8`.
 /// - Non-quantized tensors are loaded normally into `VarBuilder`.
 pub fn load_native_blackwell_weights(
     path: &Path,
     device: &Device,
     dtype: DType,
 ) -> Result<(HashMap<String, Tensor>, NativeQuantWeights)> {
+    let (dense_gpu, _dense_cpu, quant_store) =
+        load_native_blackwell_weights_ex(path, device, dtype, None)?;
+    Ok((dense_gpu, quant_store))
+}
+
+/// Parallelized, Direct-to-CPU-aware Blackwell checkpoint loader.
+/// When `resident_blocks = Some(keep)` and `device` is CUDA, all tensors belonging to
+/// `blocks.<idx>.*` with `idx >= keep` are loaded directly from mmap into CPU RAM
+/// (zero GPU allocation / HtoD / DtoH round-trip).
+pub fn load_native_blackwell_weights_ex(
+    path: &Path,
+    device: &Device,
+    dtype: DType,
+    resident_blocks: Option<usize>,
+) -> Result<(
+    HashMap<String, Tensor>,
+    HashMap<String, Tensor>,
+    NativeQuantWeights,
+)> {
     let file = File::open(path)
         .with_context(|| format!("failed to open checkpoint {}", path.display()))?;
     // SAFETY: read-only memory mapping of local safetensors file.
     let mmap = unsafe { MmapOptions::new().map(&file)? };
+    anima_cuda_ops::madvise_willneed(&mmap);
     let st = SafeTensors::deserialize(&mmap)
         .with_context(|| format!("failed to deserialize checkpoint {}", path.display()))?;
 
@@ -604,8 +632,292 @@ pub fn load_native_blackwell_weights(
         .filter_map(|n| n.strip_suffix(".comfy_quant").map(str::to_string))
         .collect();
 
-    let mut dense_tensors: HashMap<String, Tensor> = HashMap::with_capacity(names.len());
+    let is_cpu_target = |name: &str| -> bool {
+        if !device.is_cuda() {
+            return true;
+        }
+        if let Some(keep) = resident_blocks
+            && let Some(idx) = tensor_block_index(name)
+        {
+            return idx >= keep;
+        }
+        false
+    };
+
+    let mut dense_gpu: HashMap<String, Tensor> = HashMap::with_capacity(names.len());
+    let mut dense_cpu: HashMap<String, Tensor> = HashMap::new();
     let mut quant_store = NativeQuantWeights::default();
+
+    #[cfg(feature = "cuda")]
+    if device.is_cuda() && anima_cuda_ops::cuda_available() {
+        enum WorkItem<'a> {
+            GpuUpload {
+                dst_ptr: u64,
+                src: &'a [u8],
+            },
+            CpuRaw {
+                kind: CpuKind,
+                key: String,
+                src: &'a [u8],
+                shape: Vec<usize>,
+                dtype: DType,
+            },
+        }
+        enum CpuKind {
+            Dense,
+            QuantWeight,
+            QuantScale,
+        }
+
+        struct PendingQuant {
+            base: String,
+            is_mxfp8: bool,
+            scale_2: f32,
+            weight_gpu: Option<Tensor>,
+            scale_gpu: Option<Tensor>,
+        }
+
+        let n_workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 8);
+        let stage_bytes = 32 * 1024 * 1024;
+        let pool = anima_cuda_ops::ParallelUploadPool::new(n_workers, stage_bytes)?;
+
+        let mut work: Vec<WorkItem<'_>> = Vec::with_capacity(names.len() * 2);
+        let mut pending_quants: Vec<PendingQuant> = Vec::new();
+        let mut cpu_q_weights: HashMap<String, Tensor> = HashMap::new();
+        let mut cpu_q_scales: HashMap<String, Tensor> = HashMap::new();
+
+        for name in &names {
+            if name.ends_with(".comfy_quant")
+                || name.ends_with(".weight_scale")
+                || name.ends_with(".weight_scale_2")
+                || name.ends_with(".input_scale")
+            {
+                continue;
+            }
+
+            let to_cpu = is_cpu_target(name);
+
+            if let Some(base) = name.strip_suffix(".weight")
+                && quant_bases.contains(base)
+            {
+                let cq_view = st.tensor(&format!("{base}.comfy_quant"))?;
+                let cq_json = std::str::from_utf8(cq_view.data()).unwrap_or("{}");
+                let is_mxfp8 = cq_json.contains("\"mxfp8\"");
+                let is_nvfp4 = cq_json.contains("\"nvfp4\"");
+                if !is_mxfp8 && !is_nvfp4 {
+                    bail!("unsupported comfy_quant format for {base}: {cq_json}");
+                }
+                let scale_2 = if is_nvfp4 {
+                    let s2_view = st.tensor(&format!("{base}.weight_scale_2"))?;
+                    let s2_bytes: [u8; 4] = s2_view
+                        .data()
+                        .try_into()
+                        .context("weight_scale_2 is not 4 bytes (F32)")?;
+                    f32::from_le_bytes(s2_bytes)
+                } else {
+                    1.0f32
+                };
+
+                let w_view = st.tensor(name)?;
+                let s_view = st.tensor(&format!("{base}.weight_scale"))?;
+
+                if to_cpu {
+                    work.push(WorkItem::CpuRaw {
+                        kind: CpuKind::QuantWeight,
+                        key: base.to_string(),
+                        src: w_view.data(),
+                        shape: w_view.shape().to_vec(),
+                        dtype: DType::U8,
+                    });
+                    work.push(WorkItem::CpuRaw {
+                        kind: CpuKind::QuantScale,
+                        key: base.to_string(),
+                        src: s_view.data(),
+                        shape: s_view.shape().to_vec(),
+                        dtype: DType::U8,
+                    });
+                    pending_quants.push(PendingQuant {
+                        base: base.to_string(),
+                        is_mxfp8,
+                        scale_2,
+                        weight_gpu: None,
+                        scale_gpu: None,
+                    });
+                } else {
+                    let (w_t, w_ptr) = anima_cuda_ops::ParallelUploadPool::alloc_uninit_tensor(
+                        DType::U8,
+                        w_view.shape(),
+                        device,
+                    )?;
+                    let (s_t, s_ptr) = anima_cuda_ops::ParallelUploadPool::alloc_uninit_tensor(
+                        DType::U8,
+                        s_view.shape(),
+                        device,
+                    )?;
+                    work.push(WorkItem::GpuUpload {
+                        dst_ptr: w_ptr,
+                        src: w_view.data(),
+                    });
+                    work.push(WorkItem::GpuUpload {
+                        dst_ptr: s_ptr,
+                        src: s_view.data(),
+                    });
+                    pending_quants.push(PendingQuant {
+                        base: base.to_string(),
+                        is_mxfp8,
+                        scale_2,
+                        weight_gpu: Some(w_t),
+                        scale_gpu: Some(s_t),
+                    });
+                }
+                continue;
+            }
+
+            let view = st.tensor(name)?;
+            let dt = st_dtype_to_candle(view.dtype())
+                .with_context(|| format!("unsupported safetensors dtype {:?}", view.dtype()))?;
+            if to_cpu {
+                let target_dt = if dt.is_float() { dtype } else { dt };
+                work.push(WorkItem::CpuRaw {
+                    kind: CpuKind::Dense,
+                    key: name.clone(),
+                    src: view.data(),
+                    shape: view.shape().to_vec(),
+                    dtype: if dt == target_dt { dt } else { dt },
+                });
+                // If float cast is needed on CPU, perform it after parallel copy below.
+                if dt.is_float() && dt != dtype {
+                    // Replace the raw entry with a direct view_to_tensor on CPU.
+                    work.pop();
+                    dense_cpu.insert(name.clone(), view_to_tensor(&view, &Device::Cpu, dtype)?);
+                }
+            } else if dt == dtype || (!dt.is_float() && matches!(dt, DType::U8)) {
+                if matches!(dt, DType::U8 | DType::BF16 | DType::F16 | DType::F32) {
+                    let (t, ptr) = anima_cuda_ops::ParallelUploadPool::alloc_uninit_tensor(
+                        dt,
+                        view.shape(),
+                        device,
+                    )?;
+                    work.push(WorkItem::GpuUpload {
+                        dst_ptr: ptr,
+                        src: view.data(),
+                    });
+                    dense_gpu.insert(name.clone(), t);
+                } else {
+                    dense_gpu.insert(name.clone(), view_to_tensor(&view, device, dtype)?);
+                }
+            } else {
+                dense_gpu.insert(name.clone(), view_to_tensor(&view, device, dtype)?);
+            }
+        }
+
+        // Record event on compute stream after ALL GPU allocations, so worker streams wait safely.
+        pool.mark_allocs(device)?;
+
+        let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let worker_results: Vec<Result<Vec<(CpuKind, String, Tensor)>>> =
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = (0..n_workers)
+                    .map(|wid| {
+                        let pool = &pool;
+                        let work = &work;
+                        let next_idx = &next_idx;
+                        scope.spawn(move || -> Result<Vec<(CpuKind, String, Tensor)>> {
+                            let mut local_cpu: Vec<(CpuKind, String, Tensor)> = Vec::new();
+                            loop {
+                                let idx =
+                                    next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                if idx >= work.len() {
+                                    break;
+                                }
+                                match &work[idx] {
+                                    WorkItem::GpuUpload { dst_ptr, src } => {
+                                        pool.upload_raw(wid, *dst_ptr, src)?;
+                                    }
+                                    WorkItem::CpuRaw {
+                                        kind,
+                                        key,
+                                        src,
+                                        shape,
+                                        dtype: dt,
+                                    } => {
+                                        let t = Tensor::from_raw_buffer(
+                                            src,
+                                            *dt,
+                                            shape.as_slice(),
+                                            &Device::Cpu,
+                                        )?;
+                                        let k = match kind {
+                                            CpuKind::Dense => CpuKind::Dense,
+                                            CpuKind::QuantWeight => CpuKind::QuantWeight,
+                                            CpuKind::QuantScale => CpuKind::QuantScale,
+                                        };
+                                        local_cpu.push((k, key.clone(), t));
+                                    }
+                                }
+                            }
+                            Ok(local_cpu)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("model loader worker panicked"))
+                    .collect()
+            });
+
+        pool.finish()?;
+        drop(pool);
+
+        for res in worker_results {
+            for (kind, key, t) in res? {
+                match kind {
+                    CpuKind::Dense => {
+                        dense_cpu.insert(key, t);
+                    }
+                    CpuKind::QuantWeight => {
+                        cpu_q_weights.insert(key, t);
+                    }
+                    CpuKind::QuantScale => {
+                        cpu_q_scales.insert(key, t);
+                    }
+                }
+            }
+        }
+
+        for pq in pending_quants {
+            let (w_u8, s_u8) = match (pq.weight_gpu, pq.scale_gpu) {
+                (Some(w), Some(s)) => (w, s),
+                _ => {
+                    let w = cpu_q_weights
+                        .remove(&pq.base)
+                        .with_context(|| format!("missing CPU weight for {}", pq.base))?;
+                    let s = cpu_q_scales
+                        .remove(&pq.base)
+                        .with_context(|| format!("missing CPU scale for {}", pq.base))?;
+                    (w, s)
+                }
+            };
+            let layer = if pq.is_mxfp8 {
+                LinearLayer::Mxfp8 {
+                    weight: w_u8,
+                    scale: s_u8,
+                }
+            } else {
+                LinearLayer::Nvfp4 {
+                    weight: w_u8,
+                    scale: s_u8,
+                    scale_2: pq.scale_2,
+                }
+            };
+            quant_store.layers.insert(pq.base, layer);
+        }
+
+        return Ok((dense_gpu, dense_cpu, quant_store));
+    }
 
     for name in &names {
         if name.ends_with(".comfy_quant")
@@ -615,6 +927,8 @@ pub fn load_native_blackwell_weights(
         {
             continue;
         }
+        let to_cpu = is_cpu_target(name);
+        let target_dev = if to_cpu { &Device::Cpu } else { device };
 
         if let Some(base) = name.strip_suffix(".weight")
             && quant_bases.contains(base)
@@ -623,8 +937,8 @@ pub fn load_native_blackwell_weights(
             let cq_json = std::str::from_utf8(cq_view.data()).unwrap_or("{}");
             let w_view = st.tensor(name)?;
             let s_view = st.tensor(&format!("{base}.weight_scale"))?;
-            let w_u8 = Tensor::from_raw_buffer(w_view.data(), DType::U8, w_view.shape(), device)?;
-            let s_u8 = Tensor::from_raw_buffer(s_view.data(), DType::U8, s_view.shape(), device)?;
+            let w_u8 = Tensor::from_raw_buffer(w_view.data(), DType::U8, w_view.shape(), target_dev)?;
+            let s_u8 = Tensor::from_raw_buffer(s_view.data(), DType::U8, s_view.shape(), target_dev)?;
 
             let layer = if cq_json.contains("\"mxfp8\"") {
                 LinearLayer::Mxfp8 {
@@ -651,10 +965,15 @@ pub fn load_native_blackwell_weights(
         }
 
         let view = st.tensor(name)?;
-        dense_tensors.insert(name.clone(), view_to_tensor(&view, device, dtype)?);
+        let t = view_to_tensor(&view, target_dev, dtype)?;
+        if to_cpu {
+            dense_cpu.insert(name.clone(), t);
+        } else {
+            dense_gpu.insert(name.clone(), t);
+        }
     }
 
-    Ok((dense_tensors, quant_store))
+    Ok((dense_gpu, dense_cpu, quant_store))
 }
 
 /// Load a quantized Blackwell checkpoint keeping all MXFP8/NVFP4 weights packed on GPU,
@@ -667,9 +986,28 @@ pub fn load_native_blackwell_weights_with_lora(
     device: &Device,
     dtype: DType,
 ) -> Result<(HashMap<String, Tensor>, NativeQuantWeights)> {
-    let (mut dense_tensors, mut quant_store) = load_native_blackwell_weights(path, device, dtype)?;
+    let (dense_gpu, _dense_cpu, quant_store) =
+        load_native_blackwell_weights_with_lora_ex(path, prefix, patches, device, dtype, None)?;
+    Ok((dense_gpu, quant_store))
+}
+
+/// Direct-to-CPU-aware parallel Blackwell loader with LoRA Bypass support.
+pub fn load_native_blackwell_weights_with_lora_ex(
+    path: &Path,
+    prefix: &str,
+    patches: &[LoraPatch],
+    device: &Device,
+    dtype: DType,
+    resident_blocks: Option<usize>,
+) -> Result<(
+    HashMap<String, Tensor>,
+    HashMap<String, Tensor>,
+    NativeQuantWeights,
+)> {
+    let (mut dense_gpu, mut dense_cpu, mut quant_store) =
+        load_native_blackwell_weights_ex(path, device, dtype, resident_blocks)?;
     if patches.is_empty() {
-        return Ok((dense_tensors, quant_store));
+        return Ok((dense_gpu, dense_cpu, quant_store));
     }
 
     let clean_prefix = prefix.trim_end_matches('.');
@@ -717,17 +1055,12 @@ pub fn load_native_blackwell_weights_with_lora(
                 continue;
             };
 
-            let down = view_to_tensor(&down_v, device, dtype)?;
-            let up = view_to_tensor(&up_v, device, dtype)?;
-            let rank = down.dims()[0] as f64;
             let alpha = st
                 .tensor(&format!("{base}.alpha"))
                 .ok()
                 .and_then(|v| view_to_tensor(&v, &Device::Cpu, DType::F32).ok())
                 .and_then(|t| t.to_scalar::<f32>().ok())
-                .map(|a| a as f64)
-                .unwrap_or(rank);
-            let scale = (patch.strength_model as f64) * (alpha / rank.max(1.0));
+                .map(|a| a as f64);
 
             let norm_base = normalize_lora_base_key(&base);
             let quant_candidates = [
@@ -740,6 +1073,15 @@ pub fn load_native_blackwell_weights_with_lora(
                 .find(|k| quant_store.layers.contains_key(*k))
                 .cloned()
             {
+                let target_dev = if quant_store.layers[&qkey].is_on_gpu() {
+                    device
+                } else {
+                    &Device::Cpu
+                };
+                let down = view_to_tensor(&down_v, target_dev, dtype)?;
+                let up = view_to_tensor(&up_v, target_dev, dtype)?;
+                let rank = down.dims()[0] as f64;
+                let scale = (patch.strength_model as f64) * (alpha.unwrap_or(rank) / rank.max(1.0));
                 let down_t = down.transpose(0, 1)?.contiguous()?;
                 let up_scaled = (up.to_dtype(DType::F32)? * scale)?.to_dtype(dtype)?;
                 let up_t = up_scaled.transpose(0, 1)?.contiguous()?;
@@ -755,16 +1097,24 @@ pub fn load_native_blackwell_weights_with_lora(
             ];
             if let Some(dkey) = dense_candidates
                 .iter()
-                .find(|k| dense_tensors.contains_key(*k))
+                .find(|k| dense_gpu.contains_key(*k) || dense_cpu.contains_key(*k))
                 .cloned()
-                && let Some(orig) = dense_tensors.get(&dkey)
             {
-                let delta = (up.to_dtype(DType::F32)?.matmul(&down.to_dtype(DType::F32)?)? * scale)?;
-                if orig.dims() == delta.dims() {
-                    let merged = (orig.to_dtype(DType::F32)? + delta)?.to_dtype(dtype)?;
-                    dense_tensors.insert(dkey, merged);
-                    dense_merged += 1;
-                    matched_this += 1;
+                let on_cpu = dense_cpu.contains_key(&dkey);
+                let target_dev = if on_cpu { &Device::Cpu } else { device };
+                let down = view_to_tensor(&down_v, target_dev, dtype)?;
+                let up = view_to_tensor(&up_v, target_dev, dtype)?;
+                let rank = down.dims()[0] as f64;
+                let scale = (patch.strength_model as f64) * (alpha.unwrap_or(rank) / rank.max(1.0));
+                let map = if on_cpu { &mut dense_cpu } else { &mut dense_gpu };
+                if let Some(orig) = map.get(&dkey) {
+                    let delta = (up.to_dtype(DType::F32)?.matmul(&down.to_dtype(DType::F32)?)? * scale)?;
+                    if orig.dims() == delta.dims() {
+                        let merged = (orig.to_dtype(DType::F32)? + delta)?.to_dtype(dtype)?;
+                        map.insert(dkey, merged);
+                        dense_merged += 1;
+                        matched_this += 1;
+                    }
                 }
             }
         }
@@ -789,8 +1139,10 @@ pub fn load_native_blackwell_weights_with_lora(
             );
         }
     }
-    println!("attached GPU LoRA bypass to {quant_attached} quantized layers (merged {dense_merged} dense layers)");
-    Ok((dense_tensors, quant_store))
+    println!(
+        "attached GPU LoRA bypass to {quant_attached} quantized layers (merged {dense_merged} dense layers)"
+    );
+    Ok((dense_gpu, dense_cpu, quant_store))
 }
 
 /// Exact OCP FP4 E2M1 lookup table (sign in bit 3, exp in bits 2..1, mantissa in bit 0).

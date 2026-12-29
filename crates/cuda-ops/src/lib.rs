@@ -530,6 +530,20 @@ mod cuda_impl {
         fn anima_cuda_copy_stream_wait(compute_stream: *mut c_void) -> i32;
 
         fn anima_cuda_mem_info(free_bytes: *mut usize, total_bytes: *mut usize) -> i32;
+        fn anima_cuda_mempool_set_threshold(threshold: u64) -> i32;
+        fn anima_cuda_mempool_trim(min_bytes_to_keep: usize) -> i32;
+        fn anima_madvise_willneed(ptr: *const c_void, len: usize) -> i32;
+        fn anima_upload_pool_create(n_workers: i32, stage_bytes: usize) -> *mut c_void;
+        fn anima_upload_pool_mark_allocs(pool: *mut c_void, compute_stream: *mut c_void) -> i32;
+        fn anima_upload_pool_copy_h2d(
+            pool: *mut c_void,
+            worker_id: i32,
+            dst_dev: *mut c_void,
+            src_host: *const c_void,
+            bytes: usize,
+        ) -> i32;
+        fn anima_upload_pool_sync(pool: *mut c_void) -> i32;
+        fn anima_upload_pool_destroy(pool: *mut c_void);
     }
 
     pub struct CudaGraphExec {
@@ -601,6 +615,151 @@ mod cuda_impl {
             bail!("anima_cuda_mem_info failed with error code {rc}");
         }
         Ok((free, total))
+    }
+
+    pub fn cuda_mempool_set_threshold(threshold: u64) -> Result<()> {
+        let rc = unsafe { anima_cuda_mempool_set_threshold(threshold) };
+        if rc != 0 {
+            bail!("anima_cuda_mempool_set_threshold failed with error code {rc}");
+        }
+        Ok(())
+    }
+
+    pub fn cuda_mempool_trim(min_bytes_to_keep: usize) -> Result<()> {
+        let rc = unsafe { anima_cuda_mempool_trim(min_bytes_to_keep) };
+        if rc != 0 {
+            bail!("anima_cuda_mempool_trim failed with error code {rc}");
+        }
+        Ok(())
+    }
+
+    pub fn madvise_willneed(bytes: &[u8]) {
+        if !bytes.is_empty() {
+            unsafe {
+                let _ = anima_madvise_willneed(bytes.as_ptr() as *const c_void, bytes.len());
+            }
+        }
+    }
+
+    pub struct ParallelUploadPool {
+        raw: *mut c_void,
+        n_workers: usize,
+    }
+
+    // SAFETY: Each worker thread accesses only its own `worker_id` pinned buffer and stream.
+    unsafe impl Send for ParallelUploadPool {}
+    unsafe impl Sync for ParallelUploadPool {}
+
+    impl Drop for ParallelUploadPool {
+        fn drop(&mut self) {
+            if !self.raw.is_null() {
+                unsafe { anima_upload_pool_destroy(self.raw) };
+                self.raw = std::ptr::null_mut();
+            }
+        }
+    }
+
+    impl ParallelUploadPool {
+        pub fn new(n_workers: usize, stage_bytes: usize) -> Result<Self> {
+            let n = n_workers.max(1);
+            let raw = unsafe { anima_upload_pool_create(n as i32, stage_bytes) };
+            if raw.is_null() {
+                bail!("anima_upload_pool_create failed (workers={n}, stage={stage_bytes})");
+            }
+            Ok(Self { raw, n_workers: n })
+        }
+
+        pub fn worker_count(&self) -> usize {
+            self.n_workers
+        }
+
+        pub fn alloc_uninit_tensor(dtype: DType, shape: &[usize], gpu: &Device) -> Result<(Tensor, u64)> {
+            let cuda_dev = gpu.as_cuda_device()?;
+            let stream = cuda_dev.cuda_stream();
+            let elems: usize = shape.iter().product();
+            let (slice, ptr) = match dtype {
+                DType::U8 => {
+                    let s = unsafe { cuda_dev.alloc::<u8>(elems) }?;
+                    let p = {
+                        let (p, _g) = s.device_ptr(&stream);
+                        p
+                    };
+                    (CudaStorageSlice::U8(s), p)
+                }
+                DType::BF16 => {
+                    let s = unsafe { cuda_dev.alloc::<bf16>(elems) }?;
+                    let p = {
+                        let (p, _g) = s.device_ptr(&stream);
+                        p
+                    };
+                    (CudaStorageSlice::BF16(s), p)
+                }
+                DType::F16 => {
+                    let s = unsafe { cuda_dev.alloc::<half::f16>(elems) }?;
+                    let p = {
+                        let (p, _g) = s.device_ptr(&stream);
+                        p
+                    };
+                    (CudaStorageSlice::F16(s), p)
+                }
+                DType::F32 => {
+                    let s = unsafe { cuda_dev.alloc::<f32>(elems) }?;
+                    let p = {
+                        let (p, _g) = s.device_ptr(&stream);
+                        p
+                    };
+                    (CudaStorageSlice::F32(s), p)
+                }
+                other => bail!("alloc_uninit_tensor unsupported dtype {other:?}"),
+            };
+            let storage = CudaStorage {
+                slice,
+                device: cuda_dev.clone(),
+            };
+            let tensor = Tensor::from_storage(
+                Storage::Cuda(storage),
+                Shape::from_dims(shape),
+                candle_core::op::BackpropOp::none(),
+                false,
+            );
+            Ok((tensor, ptr))
+        }
+
+        pub fn mark_allocs(&self, gpu: &Device) -> Result<()> {
+            let cuda_dev = gpu.as_cuda_device()?;
+            let stream = cuda_dev.cuda_stream();
+            let rc = unsafe {
+                anima_upload_pool_mark_allocs(self.raw, stream.cu_stream() as *mut c_void)
+            };
+            if rc != 0 {
+                bail!("anima_upload_pool_mark_allocs failed with error code {rc}");
+            }
+            Ok(())
+        }
+
+        pub fn upload_raw(&self, worker_id: usize, dst_dev_ptr: u64, src: &[u8]) -> Result<()> {
+            let rc = unsafe {
+                anima_upload_pool_copy_h2d(
+                    self.raw,
+                    worker_id as i32,
+                    dst_dev_ptr as *mut c_void,
+                    src.as_ptr() as *const c_void,
+                    src.len(),
+                )
+            };
+            if rc != 0 {
+                bail!("anima_upload_pool_copy_h2d failed with error code {rc}");
+            }
+            Ok(())
+        }
+
+        pub fn finish(&self) -> Result<()> {
+            let rc = unsafe { anima_upload_pool_sync(self.raw) };
+            if rc != 0 {
+                bail!("anima_upload_pool_sync failed with error code {rc}");
+            }
+            Ok(())
+        }
     }
 
     #[derive(Debug)]
@@ -4456,8 +4615,44 @@ mod cuda_impl {
 
 #[cfg(feature = "cuda")]
 pub use cuda_impl::{
-    CudaGraphExec, PinnedHostGuard, capture_cuda_graph, copy_tensor_inplace, launch_cuda_graph,
+    CudaGraphExec, ParallelUploadPool, PinnedHostGuard, capture_cuda_graph, copy_tensor_inplace,
+    launch_cuda_graph,
 };
+
+pub fn cuda_mempool_set_threshold(threshold: u64) -> Result<()> {
+    #[cfg(feature = "cuda")]
+    {
+        return cuda_impl::cuda_mempool_set_threshold(threshold);
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = threshold;
+        Ok(())
+    }
+}
+
+pub fn cuda_mempool_trim(min_bytes_to_keep: usize) -> Result<()> {
+    #[cfg(feature = "cuda")]
+    {
+        return cuda_impl::cuda_mempool_trim(min_bytes_to_keep);
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = min_bytes_to_keep;
+        Ok(())
+    }
+}
+
+pub fn madvise_willneed(bytes: &[u8]) {
+    #[cfg(feature = "cuda")]
+    {
+        cuda_impl::madvise_willneed(bytes);
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = bytes;
+    }
+}
 
 #[cfg(not(feature = "cuda"))]
 #[derive(Debug)]
@@ -6483,6 +6678,40 @@ mod tests {
                 assert!(cos > 0.9999, "nvfp4 beta=1.0 iter={iter} cos={cos}");
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn parallel_upload_and_mempool() -> Result<()> {
+        let dev = Device::new_cuda(0)?;
+        cuda_mempool_set_threshold(u64::MAX)?;
+
+        // Verify ParallelUploadPool uploads multi-chunk tensors byte-exactly across workers.
+        let pool = ParallelUploadPool::new(4, 1024 * 1024)?;
+        let n = 3 * 1024 * 1024 + 17;
+        let data0: Vec<u8> = (0..n).map(|i| (i * 13 + 7) as u8).collect();
+        let data1: Vec<u8> = (0..n).map(|i| (i * 29 + 3) as u8).collect();
+        let (t0, p0) = ParallelUploadPool::alloc_uninit_tensor(DType::U8, &[n], &dev)?;
+        let (t1, p1) = ParallelUploadPool::alloc_uninit_tensor(DType::U8, &[n], &dev)?;
+        pool.mark_allocs(&dev)?;
+        std::thread::scope(|s| -> Result<()> {
+            let h0 = s.spawn(|| pool.upload_raw(0, p0, &data0));
+            let h1 = s.spawn(|| pool.upload_raw(1, p1, &data1));
+            h0.join().unwrap()?;
+            h1.join().unwrap()?;
+            Ok(())
+        })?;
+        pool.finish()?;
+        drop(pool);
+
+        assert_eq!(t0.to_vec1::<u8>()?, data0, "worker 0 upload mismatch");
+        assert_eq!(t1.to_vec1::<u8>()?, data1, "worker 1 upload mismatch");
+        drop(t0);
+        drop(t1);
+        cuda_mempool_trim(0)?;
+        let (free, total) = cuda_mem_info()?;
+        println!("parallel_upload_and_mempool ok: free={}/{} MiB", free / (1024 * 1024), total / (1024 * 1024));
+        assert!(total > 0 && free > 0);
         Ok(())
     }
 }

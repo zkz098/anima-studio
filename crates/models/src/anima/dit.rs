@@ -9,7 +9,7 @@ use candle_nn::{Linear, Module, RmsNorm, VarBuilder, linear_no_bias, rms_norm};
 use crate::anima::llm_adapter::{LLMAdapter, LLMAdapterConfig};
 use crate::common::{
     LayerNormNoAffine, LinearLayer, NativeQuantWeights, VideoRopePosition3DEmb,
-    apply_split_half_rope, load_native_blackwell_weights_with_lora,
+    apply_split_half_rope, load_native_blackwell_weights_with_lora_ex,
     load_safetensors_with_quant_and_lora,
 };
 
@@ -1229,13 +1229,6 @@ impl AdalnLoraModulation {
         self.linear_2.move_to_device(device)
     }
 
-    fn clone_to_device(&self, device: &Device) -> Result<Self> {
-        Ok(Self {
-            linear_1: self.linear_1.clone_to_device(device)?,
-            linear_2: self.linear_2.clone_to_device(device)?,
-        })
-    }
-
     fn pin_cpu_tensors(&self, out: &mut Vec<std::sync::Arc<anima_cuda_ops::PinnedHostGuard>>) {
         self.linear_1.pin_cpu_tensors(out);
         self.linear_2.pin_cpu_tensors(out);
@@ -1346,13 +1339,6 @@ impl GPT2FeedForward {
         self.layer2.move_to_device(device)
     }
 
-    fn clone_to_device(&self, device: &Device) -> Result<Self> {
-        Ok(Self {
-            layer1: self.layer1.clone_to_device(device)?,
-            layer2: self.layer2.clone_to_device(device)?,
-        })
-    }
-
     fn pin_cpu_tensors(&self, out: &mut Vec<std::sync::Arc<anima_cuda_ops::PinnedHostGuard>>) {
         self.layer1.pin_cpu_tensors(out);
         self.layer2.pin_cpu_tensors(out);
@@ -1383,21 +1369,6 @@ impl DiTBlock {
         self.adaln_self_attn.move_to_device(device)?;
         self.adaln_cross_attn.move_to_device(device)?;
         self.adaln_mlp.move_to_device(device)
-    }
-
-    fn clone_to_device(&self, device: &Device) -> Result<Self> {
-        Ok(Self {
-            norm_self_attn: self.norm_self_attn.clone(),
-            self_attn: self.self_attn.clone_to_device(device)?,
-            norm_cross_attn: self.norm_cross_attn.clone(),
-            cross_attn: self.cross_attn.clone_to_device(device)?,
-            norm_mlp: self.norm_mlp.clone(),
-            mlp: self.mlp.clone_to_device(device)?,
-            adaln_self_attn: self.adaln_self_attn.clone_to_device(device)?,
-            adaln_cross_attn: self.adaln_cross_attn.clone_to_device(device)?,
-            adaln_mlp: self.adaln_mlp.clone_to_device(device)?,
-            hidden_size: self.hidden_size,
-        })
     }
 
     fn pin_cpu_tensors(&self, out: &mut Vec<std::sync::Arc<anima_cuda_ops::PinnedHostGuard>>) {
@@ -1445,14 +1416,16 @@ pub struct AnimaDiT {
 
 impl AnimaDiT {
     pub fn new(cfg: AnimaConfig, vb: VarBuilder) -> Result<Self> {
-        Self::new_with_quant(cfg, vb, None, "")
+        Self::new_with_quant(cfg, vb, None, None, "", None)
     }
 
     pub fn new_with_quant(
         cfg: AnimaConfig,
         vb: VarBuilder,
+        vb_cpu: Option<VarBuilder>,
         quant: Option<&NativeQuantWeights>,
         raw_prefix: &str,
+        resident_blocks: Option<usize>,
     ) -> Result<Self> {
         let in_ch = cfg.in_channels + usize::from(cfg.concat_padding_mask);
         let patch_dim = in_ch * cfg.patch_spatial * cfg.patch_spatial * cfg.patch_temporal;
@@ -1470,21 +1443,32 @@ impl AnimaDiT {
             cfg.rope_enable_fps_modulation,
         );
 
+        let keep = resident_blocks
+            .map(|k| k.max(1).min(cfg.num_blocks))
+            .unwrap_or(cfg.num_blocks);
+
         let mut blocks = Vec::with_capacity(cfg.num_blocks);
         for i in 0..cfg.num_blocks {
             let block_key = format!("{raw_prefix}blocks.{i}");
-            blocks.push(DiTBlock::new(
-                &cfg,
-                vb.pp(format!("blocks.{i}")),
-                quant,
-                &block_key,
-            )?);
+            let b_vb = if i >= keep
+                && let Some(ref vc) = vb_cpu
+            {
+                vc.pp(format!("blocks.{i}"))
+            } else {
+                vb.pp(format!("blocks.{i}"))
+            };
+            blocks.push(DiTBlock::new(&cfg, b_vb, quant, &block_key)?);
         }
 
         let final_layer = FinalLayer::new(&cfg, vb.pp("final_layer"))?;
         let llm_adapter = LLMAdapter::new(cfg.adapter.clone(), vb.pp("llm_adapter"))?;
-        let resident_blocks = blocks.len();
         let compute_device = vb.device().clone();
+        let mut pinned_regs = Vec::new();
+        if compute_device.is_cuda() && anima_cuda_ops::cuda_available() && keep < blocks.len() {
+            for blk in blocks.iter().skip(keep) {
+                blk.pin_cpu_tensors(&mut pinned_regs);
+            }
+        }
 
         Ok(Self {
             cfg,
@@ -1492,18 +1476,39 @@ impl AnimaDiT {
             t_embedder,
             t_embedding_norm,
             pos_embedder,
-            pinned_regs: Vec::new(),
+            pinned_regs,
             blocks,
             final_layer,
             llm_adapter,
-            resident_blocks,
+            resident_blocks: if compute_device.is_cuda() { keep } else { 0 },
             compute_device,
         })
     }
 
+    /// Estimate how many DiT blocks can stay GPU-resident within `max_vram_bytes`
+    /// without loading the checkpoint first (enabling Direct-to-CPU `LowVram` loading).
+    pub fn estimate_lowvram_blocks(path: &Path, max_vram_bytes: usize) -> anyhow::Result<usize> {
+        let info = inspect_safetensors(path, "diffusion_models")?;
+        let meta = info
+            .anima_meta
+            .ok_or_else(|| anyhow::anyhow!("missing Anima metadata for {}", path.display()))?;
+        let num_blocks = meta.num_blocks.max(1);
+        let file_bytes = std::fs::metadata(path)?.len() as usize;
+        // Reserve ~2 blocks for non-block layers + 2 blocks for streaming ping-pong buffers.
+        let per_blk = file_bytes / (num_blocks + 2);
+        let overhead = per_blk * 4;
+        let avail = max_vram_bytes.saturating_sub(overhead);
+        let keep = if per_blk == 0 {
+            num_blocks
+        } else {
+            (avail / per_blk).max(1).min(num_blocks)
+        };
+        Ok(keep)
+    }
+
     /// Load a BF16/F16/F32/MXFP8/NVFP4 Anima DiT checkpoint directly from a `.safetensors` file.
     pub fn from_safetensors(path: &Path, device: &Device, dtype: DType) -> anyhow::Result<Self> {
-        Self::from_safetensors_with_patches(path, &[], device, dtype)
+        Self::from_safetensors_with_options(path, &[], device, dtype, None)
     }
 
     /// Load an Anima DiT checkpoint (including quantized MXFP8/NVFP4 variants) and
@@ -1513,6 +1518,19 @@ impl AnimaDiT {
         patches: &[LoraPatch],
         device: &Device,
         dtype: DType,
+    ) -> anyhow::Result<Self> {
+        Self::from_safetensors_with_options(path, patches, device, dtype, None)
+    }
+
+    /// Load an Anima DiT checkpoint with optional Direct-to-CPU `resident_blocks`
+    /// (blocks `resident_blocks..N` go straight from mmap into pinned CPU RAM without
+    /// ever touching GPU VRAM).
+    pub fn from_safetensors_with_options(
+        path: &Path,
+        patches: &[LoraPatch],
+        device: &Device,
+        dtype: DType,
+        resident_blocks: Option<usize>,
     ) -> anyhow::Result<Self> {
         if !path.exists() {
             bail!("Anima DiT checkpoint not found: {}", path.display());
@@ -1531,33 +1549,77 @@ impl AnimaDiT {
 
         let cfg = AnimaConfig::from_anima_meta(&meta);
         let prefix = meta.prefix.trim_end_matches('.');
+        let keep_opt = resident_blocks.map(|k| k.max(1).min(cfg.num_blocks));
 
         if !meta.is_quantized && patches.is_empty() {
             // Fast zero-copy path for unquantized checkpoints with no LoRA patches.
             // SAFETY: read-only memory mapping of local safetensors weights.
             let vb = unsafe { VarBuilder::from_mmaped_safetensors(&[path], dtype, device)? };
             let vb = if prefix.is_empty() { vb } else { vb.pp(prefix) };
-            return Ok(Self::new(cfg, vb)?);
+            let vb_cpu = if let Some(keep) = keep_opt
+                && keep < cfg.num_blocks
+                && device.is_cuda()
+            {
+                let vc = unsafe { VarBuilder::from_mmaped_safetensors(&[path], dtype, &Device::Cpu)? };
+                Some(if prefix.is_empty() { vc } else { vc.pp(prefix) })
+            } else {
+                None
+            };
+            return Ok(Self::new_with_quant(
+                cfg,
+                vb,
+                vb_cpu,
+                None,
+                &meta.prefix,
+                keep_opt,
+            )?);
         }
 
         // Blackwell native zero-dequantization path (MXFP8 / NVFP4 Tensor Cores directly on GPU VRAM,
-        // with lossless GPU runtime low-rank LoRA Bypass when patches are non-empty).
+        // with lossless GPU runtime low-rank LoRA Bypass when patches are non-empty,
+        // parallel pinned upload, and Direct-to-CPU loading when `resident_blocks` is set).
         if meta.is_quantized
             && anima_cuda_ops::cuda_available()
             && device.is_cuda()
             && dtype == DType::BF16
         {
-            let (dense, quant) =
-                load_native_blackwell_weights_with_lora(path, &meta.prefix, patches, device, dtype)?;
-            let vb = VarBuilder::from_tensors(dense, dtype, device);
+            let (dense_gpu, dense_cpu, quant) = load_native_blackwell_weights_with_lora_ex(
+                path,
+                &meta.prefix,
+                patches,
+                device,
+                dtype,
+                keep_opt,
+            )?;
+            let vb = VarBuilder::from_tensors(dense_gpu, dtype, device);
             let vb = if prefix.is_empty() { vb } else { vb.pp(prefix) };
-            return Ok(Self::new_with_quant(cfg, vb, Some(&quant), &meta.prefix)?);
+            let vb_cpu = if !dense_cpu.is_empty() {
+                let vc = VarBuilder::from_tensors(dense_cpu, dtype, &Device::Cpu);
+                Some(if prefix.is_empty() { vc } else { vc.pp(prefix) })
+            } else {
+                None
+            };
+            return Ok(Self::new_with_quant(
+                cfg,
+                vb,
+                vb_cpu,
+                Some(&quant),
+                &meta.prefix,
+                keep_opt,
+            )?);
         }
 
         let tensors = load_safetensors_with_quant_and_lora(path, &meta.prefix, patches, device, dtype)?;
         let vb = VarBuilder::from_tensors(tensors, dtype, device);
         let vb = if prefix.is_empty() { vb } else { vb.pp(prefix) };
-        Ok(Self::new(cfg, vb)?)
+        let mut model = Self::new(cfg, vb)?;
+        if let Some(keep) = keep_opt
+            && device.is_cuda()
+            && keep < model.blocks.len()
+        {
+            model.configure_lowvram_blocks(keep, device)?;
+        }
+        Ok(model)
     }
 
     /// Precompute the adapted cross-attention embedding once per prompt so the

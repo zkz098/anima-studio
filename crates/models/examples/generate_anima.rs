@@ -120,6 +120,8 @@ fn main() -> Result<()> {
     );
 
     let total_t0 = Instant::now();
+    #[cfg(feature = "cuda")]
+    let _ = anima_cuda_ops::cuda_mempool_set_threshold(u64::MAX);
 
     // 1. Encode prompts with Qwen3-0.6B, then drop TE to free VRAM.
     let te_path = models_dir.join("text_encoders").join(&te_name);
@@ -130,6 +132,8 @@ fn main() -> Result<()> {
     let pos_cond = te.encode_prompt(&prompt)?;
     let neg_cond = te.encode_prompt(&neg)?;
     drop(te);
+    #[cfg(feature = "cuda")]
+    let _ = anima_cuda_ops::cuda_mempool_trim(0);
     println!(
         "text encoded in {:.2}s (pos={:?}, neg={:?})",
         t0.elapsed().as_secs_f32(),
@@ -137,26 +141,35 @@ fn main() -> Result<()> {
         neg_cond.embeds.dims()
     );
 
-    // 2. Sample latent with Anima DiT, then drop DiT to free VRAM.
+    // 2. Sample latent with Anima DiT (Direct-to-CPU + parallel pinned upload when LowVram), then drop DiT.
     let dit_path = models_dir.join("diffusion_models").join(&dit_name);
     let t0 = Instant::now();
     println!("loading Anima DiT: {}", dit_path.display());
-    let mut dit = AnimaDiT::from_safetensors_with_patches(&dit_path, &loras, &device, dtype)?;
-    if let Some(keep) = lowvram_blocks {
-        dit.configure_lowvram_blocks(keep, &device)?;
-        println!(
-            "LowVram streaming enabled: {}/{} blocks GPU-resident",
-            dit.resident_block_count(),
-            dit.total_block_count()
-        );
+    let requested_keep: Option<usize> = if let Some(keep) = lowvram_blocks {
+        Some(keep)
     } else if vram_strategy == "low" && device.is_cuda() {
         let (free, _total) = anima_cuda_ops::cuda_mem_info()?;
         let budget = free.saturating_sub(1536 * 1024 * 1024);
-        let keep = dit.configure_lowvram_budget(budget, &device)?;
+        let keep = AnimaDiT::estimate_lowvram_blocks(&dit_path, budget)?;
         println!(
-            "LowVram auto budget: free={} MiB, keeping {}/{} blocks GPU-resident",
-            free / (1024 * 1024),
-            keep,
+            "LowVram auto budget (pre-load): free={} MiB, targeting {keep} GPU-resident blocks",
+            free / (1024 * 1024)
+        );
+        Some(keep)
+    } else {
+        None
+    };
+    let dit = AnimaDiT::from_safetensors_with_options(
+        &dit_path,
+        &loras,
+        &device,
+        dtype,
+        requested_keep,
+    )?;
+    if dit.is_streaming_offload() {
+        println!(
+            "LowVram streaming enabled (Direct-to-CPU): {}/{} blocks GPU-resident",
+            dit.resident_block_count(),
             dit.total_block_count()
         );
     }
@@ -202,6 +215,8 @@ fn main() -> Result<()> {
     #[cfg(feature = "cuda")]
     device.synchronize()?;
     drop(dit);
+    #[cfg(feature = "cuda")]
+    let _ = anima_cuda_ops::cuda_mempool_trim(0);
     println!("sampling completed in {:.2}s", t0.elapsed().as_secs_f32());
 
     // 3. Decode latent with Wan2.1 16ch VAE (GPU NCHW->U8 postprocess + separate timing).

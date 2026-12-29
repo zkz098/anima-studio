@@ -175,6 +175,7 @@ impl AutoEncoder for ManagedVae {
 
 impl ModelPool {
     fn free_vram_bytes() -> Option<usize> {
+        let _ = anima_models::cuda_mempool_trim(0);
         anima_models::cuda_mem_info()
             .ok()
             .and_then(|(free, total)| (total > 0).then_some(free))
@@ -185,6 +186,7 @@ impl ModelPool {
             let mut guard = te.write().unwrap();
             if guard.is_on_gpu() {
                 let _ = guard.move_to_device(&Device::Cpu);
+                let _ = anima_models::cuda_mempool_trim(0);
             }
         }
     }
@@ -194,6 +196,7 @@ impl ModelPool {
             let mut guard = vae.write().unwrap();
             if guard.is_on_gpu() {
                 let _ = guard.move_to_device(&Device::Cpu);
+                let _ = anima_models::cuda_mempool_trim(0);
             }
         }
     }
@@ -203,6 +206,7 @@ impl ModelPool {
             let mut guard = dit.write().unwrap();
             if guard.is_on_gpu() || guard.is_streaming_offload() {
                 let _ = guard.move_to_device(&Device::Cpu);
+                let _ = anima_models::cuda_mempool_trim(0);
             }
         }
     }
@@ -359,9 +363,33 @@ impl ModelPool {
         if self.strategy != VramStrategy::HighVram && device.is_cuda() {
             self.offload_te_if_gpu();
             self.offload_vae_if_gpu();
+            let _ = anima_models::cuda_mempool_trim(0);
         }
-        let dit = Arc::new(RwLock::new(AnimaDiT::from_safetensors_with_patches(
-            path, patches, device, dtype,
+        let resident_blocks = if device.is_cuda() {
+            if self.strategy == VramStrategy::LowVram {
+                Self::free_vram_bytes().and_then(|free| {
+                    let budget = free.saturating_sub(VRAM_HEADROOM_BYTES);
+                    AnimaDiT::estimate_lowvram_blocks(path, budget).ok()
+                })
+            } else if self.strategy == VramStrategy::NormalVram
+                && let Some(free) = Self::free_vram_bytes()
+                && let Ok(meta) = std::fs::metadata(path)
+                && free < (meta.len() as usize) + VRAM_HEADROOM_BYTES
+            {
+                let budget = free.saturating_sub(VRAM_HEADROOM_BYTES);
+                AnimaDiT::estimate_lowvram_blocks(path, budget).ok()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let dit = Arc::new(RwLock::new(AnimaDiT::from_safetensors_with_options(
+            path,
+            patches,
+            device,
+            dtype,
+            resident_blocks,
         )?));
         *slot = Some((fp, Arc::clone(&dit)));
         Ok(dit)
