@@ -11,9 +11,7 @@
 
 namespace {
 
-inline int round_multiple(int x, int m) {
-    return ((x + m - 1) / m) * m;
-}
+inline int round_multiple(int x, int m) { return ((x + m - 1) / m) * m; }
 
 std::mutex g_lse_mutex;
 void* g_lse_buf = nullptr;
@@ -41,35 +39,15 @@ void* ensure_lse_buffer(size_t required_bytes, cudaError_t* out_err) {
     return g_lse_buf;
 }
 
-}  // namespace
+} // namespace
 
-extern "C" int anima_fa2_bf16(
-    const void* q_ptr,
-    const void* k_ptr,
-    const void* v_ptr,
-    void* o_ptr,
-    int b,
-    int h,
-    int h_k,
-    int seqlen_q,
-    int seqlen_k,
-    int d,
-    uint32_t q_batch_stride,
-    uint32_t k_batch_stride,
-    uint32_t v_batch_stride,
-    uint32_t o_batch_stride,
-    uint32_t q_row_stride,
-    uint32_t k_row_stride,
-    uint32_t v_row_stride,
-    uint32_t o_row_stride,
-    uint32_t q_head_stride,
-    uint32_t k_head_stride,
-    uint32_t v_head_stride,
-    uint32_t o_head_stride,
-    float softmax_scale,
-    int is_causal,
-    void* stream_ptr
-) {
+extern "C" int anima_fa2_bf16(const void* q_ptr, const void* k_ptr, const void* v_ptr, void* o_ptr, int b, int h,
+                              int h_k, int seqlen_q, int seqlen_k, int d, uint32_t q_batch_stride,
+                              uint32_t k_batch_stride, uint32_t v_batch_stride, uint32_t o_batch_stride,
+                              uint32_t q_row_stride, uint32_t k_row_stride, uint32_t v_row_stride,
+                              uint32_t o_row_stride, uint32_t q_head_stride, uint32_t k_head_stride,
+                              uint32_t v_head_stride, uint32_t o_head_stride, float softmax_scale, int is_causal,
+                              void* stream_ptr) {
     if ((d != 64 && d != 128) || b <= 0 || h <= 0 || h_k <= 0 || (h % h_k) != 0) {
         return -1;
     }

@@ -1,0 +1,99 @@
+baseline = "warden-baseline.json"
+
+[dag]
+roots = [
+    "crates/core/src",
+    "crates/cuda-ops/src",
+    "crates/weights/src",
+    "crates/models/src",
+    "crates/graph/src",
+    "crates/server/src",
+]
+
+[dag.workspace]
+forbid_deps = ["anima-server"]
+
+[[dag.workspace.layers]]
+name = "foundation"
+crates = ["anima-core", "anima-cuda-ops"]
+allow = []
+
+[[dag.workspace.layers]]
+name = "weights"
+crates = ["anima-weights"]
+allow = ["foundation"]
+
+[[dag.workspace.layers]]
+name = "models"
+crates = ["anima-models"]
+allow = ["foundation", "weights"]
+
+[[dag.workspace.layers]]
+name = "graph"
+crates = ["anima-graph"]
+allow = ["foundation", "weights", "models"]
+
+[[dag.workspace.layers]]
+name = "server"
+crates = ["anima-server"]
+allow = ["foundation", "weights", "models", "graph"]
+
+[file_length]
+max_lines = 800
+extensions = ["rs", "cu", "cuh", "h"]
+paths = ["crates"]
+ignore = ["target", "tests"]
+mode = "effective"
+respect_gitignore = true
+
+[complexity]
+max = 25
+paths = ["crates"]
+ignore_tests = true
+ignore = ["target"]
+respect_gitignore = true
+
+[hygiene]
+paths = ["crates"]
+ignore_tests = true
+ignore = ["target"]
+respect_gitignore = true
+forbid_unsafe = false
+require_safety_comment = true
+forbid_unwrap = true
+forbid_dbg = true
+forbid_todo = true
+
+[manifest]
+inherit_fields = ["version", "edition", "license"]
+enforce_workspace_deps = true
+forbid_git_deps = true
+
+[check]
+fmt = false
+clippy = false
+doc = false
+parallel = true
+warn_unused_suppressions = true
+
+[gate]
+include_checks = true
+parallel = true
+
+[[gate.custom_steps]]
+name = "clang-format"
+program = "clang-format"
+args = [
+    "--dry-run",
+    "--Werror",
+    "crates/cuda-ops/csrc/blackwell_ops.cu",
+    "crates/cuda-ops/csrc/fa2/flash_api_bf16.cu",
+    "crates/cuda-ops/csrc/sage/sage_api_bf16.cu",
+]
+fix_args = [
+    "-i",
+    "crates/cuda-ops/csrc/blackwell_ops.cu",
+    "crates/cuda-ops/csrc/fa2/flash_api_bf16.cu",
+    "crates/cuda-ops/csrc/sage/sage_api_bf16.cu",
+]
+read_only = true

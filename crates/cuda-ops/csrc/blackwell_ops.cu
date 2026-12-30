@@ -249,30 +249,18 @@ __device__ __forceinline__ uint8_t f32_to_e8m0_scale(float amax) {
     return static_cast<uint8_t>(exp_val);
 }
 
-__device__ __forceinline__ float e8m0_to_f32(uint8_t b) {
-    return ldexpf(1.0f, static_cast<int>(b) - 127);
-}
+__device__ __forceinline__ float e8m0_to_f32(uint8_t b) { return ldexpf(1.0f, static_cast<int>(b) - 127); }
 
 __device__ __forceinline__ uint8_t f32x2_to_nvfp4_byte(float even_val, float odd_val) {
     // cuBLASLt/ComfyUI NVFP4 byte layout: high nibble = even, low nibble = odd.
     // __nv_cvt_float2_to_fp4x2 places .y in high nibble and .x in low nibble.
-    return static_cast<uint8_t>(
-        __nv_cvt_float2_to_fp4x2(make_float2(odd_val, even_val), __NV_E2M1, cudaRoundNearest)
-    );
+    return static_cast<uint8_t>(__nv_cvt_float2_to_fp4x2(make_float2(odd_val, even_val), __NV_E2M1, cudaRoundNearest));
 }
 
 // Each thread handles 1 group of 32 BF16 elements (one MXFP8 scale block).
-__global__ void quantize_bf16_to_mxfp8_blocked_kernel(
-    const __nv_bfloat16* __restrict__ x,
-    uint8_t* __restrict__ out_q,
-    uint8_t* __restrict__ out_scale,
-    int M,
-    int M_pad,
-    int K,
-    int scale_cols,
-    int scale_cols_pad,
-    int n_cb
-) {
+__global__ void quantize_bf16_to_mxfp8_blocked_kernel(const __nv_bfloat16* __restrict__ x, uint8_t* __restrict__ out_q,
+                                                      uint8_t* __restrict__ out_scale, int M, int M_pad, int K,
+                                                      int scale_cols, int scale_cols_pad, int n_cb) {
     int total_groups = M_pad * scale_cols_pad;
     int gid = blockIdx.x * blockDim.x + threadIdx.x;
     if (gid >= total_groups) return;
@@ -296,11 +284,11 @@ __global__ void quantize_bf16_to_mxfp8_blocked_kernel(
     float vals[32];
     float amax = 0.0f;
     const uint4* sv = reinterpret_cast<const uint4*>(src);
-    #pragma unroll
+#pragma unroll
     for (int v = 0; v < 4; ++v) {
         uint4 pack = sv[v];
         const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&pack);
-        #pragma unroll
+#pragma unroll
         for (int i = 0; i < 4; ++i) {
             float2 f = __bfloat1622float2(p[i]);
             vals[v * 8 + i * 2] = f.x;
@@ -315,7 +303,7 @@ __global__ void quantize_bf16_to_mxfp8_blocked_kernel(
 
     uint8_t* dst = out_q + static_cast<size_t>(r) * K + sc * 32;
     uint8_t packed[32];
-    #pragma unroll
+#pragma unroll
     for (int i = 0; i < 32; ++i) {
         packed[i] = f32_to_e4m3_byte(vals[i] * inv_s);
     }
@@ -334,11 +322,8 @@ __device__ __forceinline__ float atomicMaxFloat(float* addr, float val) {
     return __int_as_float(old);
 }
 
-__global__ void compute_amax_bf16_kernel(
-    const __nv_bfloat16* __restrict__ x,
-    size_t n_elems,
-    float* __restrict__ out_amax
-) {
+__global__ void compute_amax_bf16_kernel(const __nv_bfloat16* __restrict__ x, size_t n_elems,
+                                         float* __restrict__ out_amax) {
     __shared__ float smem[256];
     float local = 0.0f;
     size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -350,7 +335,7 @@ __global__ void compute_amax_bf16_kernel(
         for (size_t v = tid; v < n_vec; v += stride) {
             uint4 pack = xv[v];
             const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&pack);
-            #pragma unroll
+#pragma unroll
             for (int i = 0; i < 4; ++i) {
                 float2 f = __bfloat1622float2(p[i]);
                 local = fmaxf(local, fmaxf(fabsf(f.x), fabsf(f.y)));
@@ -379,17 +364,14 @@ __global__ void compute_amax_bf16_kernel(
     }
 }
 
-__global__ void compute_nvfp4_alpha_kernel(
-    const float* __restrict__ x_amax,
-    float w_scale_2,
-    float* __restrict__ out_alpha
-) {
+__global__ void compute_nvfp4_alpha_kernel(const float* __restrict__ x_amax, float w_scale_2,
+                                           float* __restrict__ out_alpha) {
     float x_scale_2 = fmaxf((*x_amax) / (FP8_E4M3_MAX * FP4_E2M1_MAX), 1e-12f);
     *out_alpha = x_scale_2 * w_scale_2;
 }
 
 __device__ __forceinline__ float warp_reduce_max(float v) {
-    #pragma unroll
+#pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
         v = fmaxf(v, __shfl_xor_sync(0xffffffff, v, offset));
     }
@@ -414,22 +396,12 @@ __device__ __forceinline__ float block_reduce_max_256(float v, float* smem) {
 // Each thread handles 1 group of 16 BF16 elements (one NVFP4 scale block, 8 packed bytes).
 // When `next_amax != nullptr`, all 256 threads participate in a block-wide max reduction
 // and update `next_amax` via atomicMaxFloat for delayed single-pass scaling.
-__global__ void quantize_bf16_to_nvfp4_blocked_kernel(
-    const __nv_bfloat16* __restrict__ x,
-    const float* __restrict__ x_amax,
-    uint8_t* __restrict__ out_q,
-    uint8_t* __restrict__ out_scale,
-    float w_scale_2,
-    float* __restrict__ out_alpha,
-    float headroom,
-    float* __restrict__ next_amax,
-    int M,
-    int M_pad,
-    int K,
-    int scale_cols,
-    int scale_cols_pad,
-    int n_cb
-) {
+__global__ void quantize_bf16_to_nvfp4_blocked_kernel(const __nv_bfloat16* __restrict__ x,
+                                                      const float* __restrict__ x_amax, uint8_t* __restrict__ out_q,
+                                                      uint8_t* __restrict__ out_scale, float w_scale_2,
+                                                      float* __restrict__ out_alpha, float headroom,
+                                                      float* __restrict__ next_amax, int M, int M_pad, int K,
+                                                      int scale_cols, int scale_cols_pad, int n_cb) {
     __shared__ float smem[8];
     int total_groups = M_pad * scale_cols_pad;
     int gid = blockIdx.x * blockDim.x + threadIdx.x;
@@ -460,7 +432,7 @@ __global__ void quantize_bf16_to_nvfp4_blocked_kernel(
             const uint4 v1 = *reinterpret_cast<const uint4*>(src + 8);
             const __nv_bfloat162* p0 = reinterpret_cast<const __nv_bfloat162*>(&v0);
             const __nv_bfloat162* p1 = reinterpret_cast<const __nv_bfloat162*>(&v1);
-            #pragma unroll
+#pragma unroll
             for (int i = 0; i < 4; ++i) {
                 float2 f0 = __bfloat1622float2(p0[i]);
                 vals[2 * i] = f0.x;
@@ -484,7 +456,7 @@ __global__ void quantize_bf16_to_nvfp4_blocked_kernel(
             // Matches ComfyUI/cuBLASLt NVFP4 byte packing:
             // high nibble = even element (2*k), low nibble = odd element (2*k+1).
             uint8_t packed[8];
-            #pragma unroll
+#pragma unroll
             for (int k = 0; k < 8; ++k) {
                 packed[k] = f32x2_to_nvfp4_byte(vals[2 * k] * inv_s, vals[2 * k + 1] * inv_s);
             }
@@ -505,7 +477,7 @@ __global__ void quantize_bf16_to_nvfp4_blocked_kernel(
 // ============================================================================
 
 __device__ __forceinline__ float warp_reduce_sum(float v) {
-    #pragma unroll
+#pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
         v += __shfl_xor_sync(0xffffffff, v, offset);
     }
@@ -528,14 +500,8 @@ __device__ __forceinline__ float block_reduce_sum_256(float v, float* smem) {
 }
 
 // 1. Fused RMSNorm BF16 — 4 warps/block when D <= 256 (zero __syncthreads()).
-__global__ void fused_rmsnorm_warp_bf16_kernel(
-    const __nv_bfloat16* __restrict__ x,
-    const __nv_bfloat16* __restrict__ w,
-    __nv_bfloat16* __restrict__ out,
-    int rows,
-    int D,
-    float eps
-) {
+__global__ void fused_rmsnorm_warp_bf16_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ w,
+                                               __nv_bfloat16* __restrict__ out, int rows, int D, float eps) {
     int warp_id = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
     int row = blockIdx.x * 4 + warp_id;
@@ -552,7 +518,7 @@ __global__ void fused_rmsnorm_warp_bf16_kernel(
         if (active) {
             pack = reinterpret_cast<const uint4*>(xr)[lane];
             const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&pack);
-            #pragma unroll
+#pragma unroll
             for (int i = 0; i < 4; ++i) {
                 float2 f = __bfloat1622float2(p[i]);
                 sum_sq += f.x * f.x + f.y * f.y;
@@ -566,7 +532,7 @@ __global__ void fused_rmsnorm_warp_bf16_kernel(
             const __nv_bfloat162* wptr = reinterpret_cast<const __nv_bfloat162*>(&wp);
             uint4 op;
             __nv_bfloat162* optr = reinterpret_cast<__nv_bfloat162*>(&op);
-            #pragma unroll
+#pragma unroll
             for (int i = 0; i < 4; ++i) {
                 float2 xf = __bfloat1622float2(xp[i]);
                 float2 wf = __bfloat1622float2(wptr[i]);
@@ -590,14 +556,9 @@ __global__ void fused_rmsnorm_warp_bf16_kernel(
     }
 }
 
-__global__ void fused_rmsnorm_block_bf16_kernel(
-    const __nv_bfloat16* __restrict__ x,
-    const __nv_bfloat16* __restrict__ w,
-    __nv_bfloat16* __restrict__ out,
-    int rows,
-    int D,
-    float eps
-) {
+__global__ void fused_rmsnorm_block_bf16_kernel(const __nv_bfloat16* __restrict__ x,
+                                                const __nv_bfloat16* __restrict__ w, __nv_bfloat16* __restrict__ out,
+                                                int rows, int D, float eps) {
     __shared__ float smem[8];
     int row = blockIdx.x;
     if (row >= rows) return;
@@ -620,15 +581,11 @@ __global__ void fused_rmsnorm_block_bf16_kernel(
 
 // 2. Fused AdaLN LayerNorm (affine-free LayerNorm + (1+scale)*x + shift) BF16.
 // Fast register-resident specialization for D == 2048 (8 BF16s per thread, 256 threads).
-__global__ void fused_adaln_layernorm_d2048_bf16_kernel(
-    const __nv_bfloat16* __restrict__ x,
-    const __nv_bfloat16* __restrict__ scale,
-    const __nv_bfloat16* __restrict__ shift,
-    __nv_bfloat16* __restrict__ out,
-    int S,
-    int mod_stride,
-    float eps
-) {
+__global__ void fused_adaln_layernorm_d2048_bf16_kernel(const __nv_bfloat16* __restrict__ x,
+                                                        const __nv_bfloat16* __restrict__ scale,
+                                                        const __nv_bfloat16* __restrict__ shift,
+                                                        __nv_bfloat16* __restrict__ out, int S, int mod_stride,
+                                                        float eps) {
     __shared__ float smem[8];
     int row = blockIdx.x;
     int g = row / S;
@@ -638,7 +595,7 @@ __global__ void fused_adaln_layernorm_d2048_bf16_kernel(
     const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xv);
     float vals[8];
     float sum = 0.0f;
-    #pragma unroll
+#pragma unroll
     for (int i = 0; i < 4; ++i) {
         float2 f = __bfloat1622float2(xp[i]);
         vals[2 * i] = f.x;
@@ -648,7 +605,7 @@ __global__ void fused_adaln_layernorm_d2048_bf16_kernel(
     float mean = block_reduce_sum_256(sum, smem) * (1.0f / 2048.0f);
 
     float sum_sq = 0.0f;
-    #pragma unroll
+#pragma unroll
     for (int i = 0; i < 8; ++i) {
         float c = vals[i] - mean;
         vals[i] = c;
@@ -663,7 +620,7 @@ __global__ void fused_adaln_layernorm_d2048_bf16_kernel(
     const __nv_bfloat162* shp = reinterpret_cast<const __nv_bfloat162*>(&shv);
     uint4 ov;
     __nv_bfloat162* op = reinterpret_cast<__nv_bfloat162*>(&ov);
-    #pragma unroll
+#pragma unroll
     for (int i = 0; i < 4; ++i) {
         float2 scf = __bfloat1622float2(scp[i]);
         float2 shf = __bfloat1622float2(shp[i]);
@@ -674,16 +631,11 @@ __global__ void fused_adaln_layernorm_d2048_bf16_kernel(
     reinterpret_cast<uint4*>(out + static_cast<size_t>(row) * 2048)[v] = ov;
 }
 
-__global__ void fused_adaln_layernorm_bf16_kernel(
-    const __nv_bfloat16* __restrict__ x,
-    const __nv_bfloat16* __restrict__ scale,
-    const __nv_bfloat16* __restrict__ shift,
-    __nv_bfloat16* __restrict__ out,
-    int S,
-    int D,
-    int mod_stride,
-    float eps
-) {
+__global__ void fused_adaln_layernorm_bf16_kernel(const __nv_bfloat16* __restrict__ x,
+                                                  const __nv_bfloat16* __restrict__ scale,
+                                                  const __nv_bfloat16* __restrict__ shift,
+                                                  __nv_bfloat16* __restrict__ out, int S, int D, int mod_stride,
+                                                  float eps) {
     __shared__ float smem[8];
     int row = blockIdx.x;
     int g = row / S;
@@ -721,7 +673,7 @@ __global__ void fused_adaln_layernorm_bf16_kernel(
             const __nv_bfloat162* sc2 = reinterpret_cast<const __nv_bfloat162*>(&scp);
             const __nv_bfloat162* sh2 = reinterpret_cast<const __nv_bfloat162*>(&shp);
             __nv_bfloat162* o2 = reinterpret_cast<__nv_bfloat162*>(&op);
-            #pragma unroll
+#pragma unroll
             for (int i = 0; i < 4; ++i) {
                 float2 xf = __bfloat1622float2(x2[i]);
                 float2 scf = __bfloat1622float2(sc2[i]);
@@ -734,24 +686,18 @@ __global__ void fused_adaln_layernorm_bf16_kernel(
         }
     } else {
         for (int c = threadIdx.x; c < D; c += blockDim.x) {
-            float y = (__bfloat162float(xr[c]) - mean) * inv_std
-                    * (1.0f + __bfloat162float(scr[c])) + __bfloat162float(shr[c]);
+            float y = (__bfloat162float(xr[c]) - mean) * inv_std * (1.0f + __bfloat162float(scr[c])) +
+                      __bfloat162float(shr[c]);
             orow[c] = __float2bfloat16(y);
         }
     }
 }
 
 // 3. Fused 3D split-half RoPE in [B, S, H, D] layout (matches FA2 directly with zero transpose).
-__global__ void fused_rope_3d_bshd_bf16_kernel(
-    const __nv_bfloat16* __restrict__ x,
-    const __nv_bfloat16* __restrict__ cos_ptr,
-    const __nv_bfloat16* __restrict__ sin_ptr,
-    __nv_bfloat16* __restrict__ out,
-    int total_pairs,
-    int S,
-    int H,
-    int D
-) {
+__global__ void fused_rope_3d_bshd_bf16_kernel(const __nv_bfloat16* __restrict__ x,
+                                               const __nv_bfloat16* __restrict__ cos_ptr,
+                                               const __nv_bfloat16* __restrict__ sin_ptr,
+                                               __nv_bfloat16* __restrict__ out, int total_pairs, int S, int H, int D) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= total_pairs) return;
     int half = D >> 1;
@@ -777,16 +723,9 @@ __global__ void fused_rope_3d_bshd_bf16_kernel(
 }
 
 // 4. Fused residual gate: out = x + y * gate (x,y: [G, S, D], gate: [G, gate_stride]).
-__global__ void fused_residual_gate_vec_bf16_kernel(
-    const uint4* __restrict__ x,
-    const uint4* __restrict__ y,
-    const uint4* __restrict__ gate,
-    uint4* __restrict__ out,
-    size_t total_vec,
-    int S,
-    int D_vec,
-    int gate_stride_vec
-) {
+__global__ void fused_residual_gate_vec_bf16_kernel(const uint4* __restrict__ x, const uint4* __restrict__ y,
+                                                    const uint4* __restrict__ gate, uint4* __restrict__ out,
+                                                    size_t total_vec, int S, int D_vec, int gate_stride_vec) {
     size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= total_vec) return;
     size_t row = idx / D_vec;
@@ -801,7 +740,7 @@ __global__ void fused_residual_gate_vec_bf16_kernel(
     const __nv_bfloat162* gp = reinterpret_cast<const __nv_bfloat162*>(&gv);
     uint4 ov;
     __nv_bfloat162* op = reinterpret_cast<__nv_bfloat162*>(&ov);
-    #pragma unroll
+#pragma unroll
     for (int i = 0; i < 4; ++i) {
         float2 xf = __bfloat1622float2(xp[i]);
         float2 yf = __bfloat1622float2(yp[i]);
@@ -811,37 +750,26 @@ __global__ void fused_residual_gate_vec_bf16_kernel(
     out[idx] = ov;
 }
 
-__global__ void fused_residual_gate_scalar_bf16_kernel(
-    const __nv_bfloat16* __restrict__ x,
-    const __nv_bfloat16* __restrict__ y,
-    const __nv_bfloat16* __restrict__ gate,
-    __nv_bfloat16* __restrict__ out,
-    size_t total_elems,
-    int S,
-    int D,
-    int gate_stride
-) {
+__global__ void fused_residual_gate_scalar_bf16_kernel(const __nv_bfloat16* __restrict__ x,
+                                                       const __nv_bfloat16* __restrict__ y,
+                                                       const __nv_bfloat16* __restrict__ gate,
+                                                       __nv_bfloat16* __restrict__ out, size_t total_elems, int S,
+                                                       int D, int gate_stride) {
     size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= total_elems) return;
     size_t row = idx / D;
     int c = static_cast<int>(idx % D);
     int g = static_cast<int>(row / S);
-    float v = __bfloat162float(x[idx])
-            + __bfloat162float(y[idx]) * __bfloat162float(gate[static_cast<size_t>(g) * gate_stride + c]);
+    float v = __bfloat162float(x[idx]) +
+              __bfloat162float(y[idx]) * __bfloat162float(gate[static_cast<size_t>(g) * gate_stride + c]);
     out[idx] = __float2bfloat16(v);
 }
 
 // 5. Fused AdaLN LayerNorm -> NVFP4 blocked quantization (zero BF16 intermediate roundtrip!).
-__global__ void adaln_stats_and_amax_d2048_kernel(
-    const __nv_bfloat16* __restrict__ x,
-    const __nv_bfloat16* __restrict__ scale,
-    const __nv_bfloat16* __restrict__ shift,
-    float* __restrict__ stats,
-    float* __restrict__ out_amax,
-    int S,
-    int mod_stride,
-    float eps
-) {
+__global__ void adaln_stats_and_amax_d2048_kernel(const __nv_bfloat16* __restrict__ x,
+                                                  const __nv_bfloat16* __restrict__ scale,
+                                                  const __nv_bfloat16* __restrict__ shift, float* __restrict__ stats,
+                                                  float* __restrict__ out_amax, int S, int mod_stride, float eps) {
     __shared__ float smem[8];
     int row = blockIdx.x;
     int g = row / S;
@@ -851,7 +779,7 @@ __global__ void adaln_stats_and_amax_d2048_kernel(
     const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xv);
     float vals[8];
     float sum = 0.0f;
-    #pragma unroll
+#pragma unroll
     for (int i = 0; i < 4; ++i) {
         float2 f = __bfloat1622float2(xp[i]);
         vals[2 * i] = f.x;
@@ -861,7 +789,7 @@ __global__ void adaln_stats_and_amax_d2048_kernel(
     float mean = block_reduce_sum_256(sum, smem) * (1.0f / 2048.0f);
 
     float sum_sq = 0.0f;
-    #pragma unroll
+#pragma unroll
     for (int i = 0; i < 8; ++i) {
         float c = vals[i] - mean;
         vals[i] = c;
@@ -880,7 +808,7 @@ __global__ void adaln_stats_and_amax_d2048_kernel(
     const __nv_bfloat162* scp = reinterpret_cast<const __nv_bfloat162*>(&scv);
     const __nv_bfloat162* shp = reinterpret_cast<const __nv_bfloat162*>(&shv);
     float local_max = 0.0f;
-    #pragma unroll
+#pragma unroll
     for (int i = 0; i < 4; ++i) {
         float2 scf = __bfloat1622float2(scp[i]);
         float2 shf = __bfloat1622float2(shp[i]);
@@ -894,17 +822,10 @@ __global__ void adaln_stats_and_amax_d2048_kernel(
     }
 }
 
-__global__ void adaln_stats_and_amax_kernel(
-    const __nv_bfloat16* __restrict__ x,
-    const __nv_bfloat16* __restrict__ scale,
-    const __nv_bfloat16* __restrict__ shift,
-    float* __restrict__ stats,
-    float* __restrict__ out_amax,
-    int S,
-    int D,
-    int mod_stride,
-    float eps
-) {
+__global__ void adaln_stats_and_amax_kernel(const __nv_bfloat16* __restrict__ x,
+                                            const __nv_bfloat16* __restrict__ scale,
+                                            const __nv_bfloat16* __restrict__ shift, float* __restrict__ stats,
+                                            float* __restrict__ out_amax, int S, int D, int mod_stride, float eps) {
     __shared__ float smem[8];
     int row = blockIdx.x;
     int g = row / S;
@@ -933,8 +854,8 @@ __global__ void adaln_stats_and_amax_kernel(
 
     float local_max = 0.0f;
     for (int c = threadIdx.x; c < D; c += blockDim.x) {
-        float y = (__bfloat162float(xr[c]) - mean) * inv_std
-                * (1.0f + __bfloat162float(scr[c])) + __bfloat162float(shr[c]);
+        float y =
+            (__bfloat162float(xr[c]) - mean) * inv_std * (1.0f + __bfloat162float(scr[c])) + __bfloat162float(shr[c]);
         local_max = fmaxf(local_max, fabsf(y));
     }
     float row_max = block_reduce_max_256(local_max, smem);
@@ -943,25 +864,13 @@ __global__ void adaln_stats_and_amax_kernel(
     }
 }
 
-__global__ void adaln_to_nvfp4_blocked_kernel(
-    const __nv_bfloat16* __restrict__ x,
-    const __nv_bfloat16* __restrict__ scale,
-    const __nv_bfloat16* __restrict__ shift,
-    const float* __restrict__ stats,
-    const float* __restrict__ x_amax,
-    uint8_t* __restrict__ out_q,
-    uint8_t* __restrict__ out_scale,
-    float w_scale_2,
-    float* __restrict__ out_alpha,
-    int M,
-    int M_pad,
-    int S,
-    int D,
-    int mod_stride,
-    int scale_cols,
-    int scale_cols_pad,
-    int n_cb
-) {
+__global__ void adaln_to_nvfp4_blocked_kernel(const __nv_bfloat16* __restrict__ x,
+                                              const __nv_bfloat16* __restrict__ scale,
+                                              const __nv_bfloat16* __restrict__ shift, const float* __restrict__ stats,
+                                              const float* __restrict__ x_amax, uint8_t* __restrict__ out_q,
+                                              uint8_t* __restrict__ out_scale, float w_scale_2,
+                                              float* __restrict__ out_alpha, int M, int M_pad, int S, int D,
+                                              int mod_stride, int scale_cols, int scale_cols_pad, int n_cb) {
     int total_groups = M_pad * scale_cols_pad;
     int gid = blockIdx.x * blockDim.x + threadIdx.x;
     if (gid >= total_groups) return;
@@ -1007,7 +916,7 @@ __global__ void adaln_to_nvfp4_blocked_kernel(
     const __nv_bfloat162* s1p = reinterpret_cast<const __nv_bfloat162*>(&s1);
     const __nv_bfloat162* h0p = reinterpret_cast<const __nv_bfloat162*>(&h0);
     const __nv_bfloat162* h1p = reinterpret_cast<const __nv_bfloat162*>(&h1);
-    #pragma unroll
+#pragma unroll
     for (int i = 0; i < 4; ++i) {
         float2 xf0 = __bfloat1622float2(x0p[i]);
         float2 sf0 = __bfloat1622float2(s0p[i]);
@@ -1038,7 +947,7 @@ __global__ void adaln_to_nvfp4_blocked_kernel(
 
     uint8_t* dst = out_q + static_cast<size_t>(r) * packed_cols + sc * 8;
     uint8_t packed[8];
-    #pragma unroll
+#pragma unroll
     for (int k = 0; k < 8; ++k) {
         packed[k] = f32x2_to_nvfp4_byte(vals[2 * k] * inv_s, vals[2 * k + 1] * inv_s);
     }
@@ -1050,16 +959,10 @@ __global__ void adaln_to_nvfp4_blocked_kernel(
 // Dynamic SMEM: ONLY s_q (16 KB) + s_k (8 KB) + s_v (8 KB) + s_scores/s_p (8 KB) = 40 KB at D=128!
 // Keeping o_frag[K_STEPS] in registers eliminates s_o (32 KB) and 4 MB/block of SMEM round-trips.
 template <int HEAD_DIM>
-__global__ void flash_attn_wmma_bf16_kernel(
-    const __nv_bfloat16* __restrict__ q_ptr,
-    const __nv_bfloat16* __restrict__ k_ptr,
-    const __nv_bfloat16* __restrict__ v_ptr,
-    __nv_bfloat16* __restrict__ o_ptr,
-    int Sq,
-    int Sk,
-    float scale,
-    int is_causal
-) {
+__global__ void flash_attn_wmma_bf16_kernel(const __nv_bfloat16* __restrict__ q_ptr,
+                                            const __nv_bfloat16* __restrict__ k_ptr,
+                                            const __nv_bfloat16* __restrict__ v_ptr, __nv_bfloat16* __restrict__ o_ptr,
+                                            int Sq, int Sk, float scale, int is_causal) {
     using namespace nvcuda;
     constexpr int BR = 64;
     constexpr int BC = 32;
@@ -1114,7 +1017,7 @@ __global__ void flash_attn_wmma_bf16_kernel(
     // Register-resident Q and O fragments for this warp (16 rows x HEAD_DIM).
     wmma::fragment<wmma::accumulator, 16, 16, 16, float> o_frag[K_STEPS];
     wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> q_frag[K_STEPS];
-    #pragma unroll
+#pragma unroll
     for (int k_step = 0; k_step < K_STEPS; ++k_step) {
         wmma::fill_fragment(o_frag[k_step], 0.0f);
         wmma::load_matrix_sync(q_frag[k_step], s_q + warp_row * HEAD_DIM + k_step * 16, HEAD_DIM);
@@ -1141,23 +1044,18 @@ __global__ void flash_attn_wmma_bf16_kernel(
         }
         __syncthreads();
 
-        // 3. Tensor Core Q @ K^T -> s_scores[warp_row..+16, 0..BC]
-        #pragma unroll
+// 3. Tensor Core Q @ K^T -> s_scores[warp_row..+16, 0..BC]
+#pragma unroll
         for (int j_tile = 0; j_tile < BC_TILES; ++j_tile) {
             wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc;
             wmma::fill_fragment(acc, 0.0f);
-            #pragma unroll
+#pragma unroll
             for (int k_step = 0; k_step < K_STEPS; ++k_step) {
                 wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::col_major> b_frag;
                 wmma::load_matrix_sync(b_frag, s_k + (j_tile * 16) * HEAD_DIM + k_step * 16, HEAD_DIM);
                 wmma::mma_sync(acc, q_frag[k_step], b_frag, acc);
             }
-            wmma::store_matrix_sync(
-                s_scores + warp_row * BC + j_tile * 16,
-                acc,
-                BC,
-                wmma::mem_row_major
-            );
+            wmma::store_matrix_sync(s_scores + warp_row * BC + j_tile * 16, acc, BC, wmma::mem_row_major);
         }
         __syncwarp();
 
@@ -1170,7 +1068,7 @@ __global__ void flash_attn_wmma_bf16_kernel(
 
         float row_max = -INFINITY;
         float vals[16];
-        #pragma unroll
+#pragma unroll
         for (int c = 0; c < 16; ++c) {
             int col = col_start + c;
             int g_k = kv_start + col;
@@ -1192,7 +1090,7 @@ __global__ void flash_attn_wmma_bf16_kernel(
         float alpha = (m_old == -INFINITY || m_new == -INFINITY) ? 0.0f : expf(m_old - m_new);
 
         float row_sum = 0.0f;
-        #pragma unroll
+#pragma unroll
         for (int c = 0; c < 16; ++c) {
             float p = (vals[c] == -INFINITY || m_new == -INFINITY) ? 0.0f : expf(vals[c] - m_new);
             row_sum += p;
@@ -1215,7 +1113,7 @@ __global__ void flash_attn_wmma_bf16_kernel(
         int group_id = lane >> 2;
         float a0 = s_alpha[warp_row + group_id];
         float a1 = s_alpha[warp_row + group_id + 8];
-        #pragma unroll
+#pragma unroll
         for (int d_tile = 0; d_tile < K_STEPS; ++d_tile) {
             o_frag[d_tile].x[0] *= a0;
             o_frag[d_tile].x[1] *= a0;
@@ -1227,12 +1125,12 @@ __global__ void flash_attn_wmma_bf16_kernel(
             o_frag[d_tile].x[7] *= a1;
         }
 
-        // 5. Tensor Core O += P @ V directly into register-resident o_frag!
-        #pragma unroll
+// 5. Tensor Core O += P @ V directly into register-resident o_frag!
+#pragma unroll
         for (int bc_t = 0; bc_t < BC_TILES; ++bc_t) {
             wmma::fragment<wmma::matrix_a, 16, 16, 16, __nv_bfloat16, wmma::row_major> p_frag;
             wmma::load_matrix_sync(p_frag, s_p + warp_row * BC + bc_t * 16, BC);
-            #pragma unroll
+#pragma unroll
             for (int d_tile = 0; d_tile < K_STEPS; ++d_tile) {
                 wmma::fragment<wmma::matrix_b, 16, 16, 16, __nv_bfloat16, wmma::row_major> v_frag;
                 wmma::load_matrix_sync(v_frag, s_v + (bc_t * 16) * HEAD_DIM + d_tile * 16, HEAD_DIM);
@@ -1248,11 +1146,12 @@ __global__ void flash_attn_wmma_bf16_kernel(
     float l1 = s_l[warp_row + group_id + 8];
     float inv0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
     float inv1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
-    float* s_out = reinterpret_cast<float*>(s_q); // reuse s_q (16/32 KB) only wait: s_q is 16KB for D=128 (BF16) -> 64*128*2=16KB!
+    float* s_out =
+        reinterpret_cast<float*>(s_q); // reuse s_q (16/32 KB) only wait: s_q is 16KB for D=128 (BF16) -> 64*128*2=16KB!
     // Use s_q (16 KB) in two halves or write elementwise via o_frag -> BF16 directly using s_scores (8KB) per warp?
     // Even simpler: store per-tile 16x16 float into s_scores[warp_id*256] (only 1KB per warp!) and write BF16 to global!
     float* s_tile_out = s_scores + warp_id * 256;
-    #pragma unroll
+#pragma unroll
     for (int d_tile = 0; d_tile < K_STEPS; ++d_tile) {
         o_frag[d_tile].x[0] *= inv0;
         o_frag[d_tile].x[1] *= inv0;
@@ -1277,37 +1176,16 @@ __global__ void flash_attn_wmma_bf16_kernel(
     (void)s_out;
 }
 
-int run_block_scaled_matmul(
-    DeviceState& st,
-    cudaDataType_t ab_type,
-    cublasLtMatmulMatrixScale_t scale_mode,
-    const void* w_ptr,
-    const void* w_scale_ptr,
-    const void* x_q_ptr,
-    const void* x_scale_ptr,
-    void* y_ptr,
-    int M,
-    int M_pad,
-    int N,
-    int K,
-    const void* alpha_ptr,
-    cublasLtPointerMode_t ptr_mode,
-    cudaStream_t stream,
-    float beta_val = 0.0f
-) {
+int run_block_scaled_matmul(DeviceState& st, cudaDataType_t ab_type, cublasLtMatmulMatrixScale_t scale_mode,
+                            const void* w_ptr, const void* w_scale_ptr, const void* x_q_ptr, const void* x_scale_ptr,
+                            void* y_ptr, int M, int M_pad, int N, int K, const void* alpha_ptr,
+                            cublasLtPointerMode_t ptr_mode, cudaStream_t stream, float beta_val = 0.0f) {
     int has_beta = (beta_val != 0.0f) ? 1 : 0;
-    auto key = std::make_tuple(
-        static_cast<int>(ab_type),
-        static_cast<int>(ptr_mode),
-        M_pad,
-        N,
-        K,
-        has_beta
-    );
+    auto key = std::make_tuple(static_cast<int>(ab_type), static_cast<int>(ptr_mode), M_pad, N, K, has_beta);
 
     const void* beta_ptr = (ptr_mode == CUBLASLT_POINTER_MODE_DEVICE)
-        ? static_cast<const void*>(has_beta ? st.beta_one : st.beta_zero)
-        : &beta_val;
+                               ? static_cast<const void*>(has_beta ? st.beta_one : st.beta_zero)
+                               : &beta_val;
     void* d_out = y_ptr;
     if (M_pad != M) {
         if (!st.ensure_y_pad(static_cast<size_t>(M_pad) * N)) {
@@ -1315,13 +1193,8 @@ int run_block_scaled_matmul(
         }
         d_out = st.y_pad;
         if (has_beta) {
-            cudaMemcpyAsync(
-                d_out,
-                y_ptr,
-                static_cast<size_t>(M) * N * sizeof(__nv_bfloat16),
-                cudaMemcpyDeviceToDevice,
-                stream
-            );
+            cudaMemcpyAsync(d_out, y_ptr, static_cast<size_t>(M) * N * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice,
+                            stream);
         }
     }
 
@@ -1336,10 +1209,14 @@ int run_block_scaled_matmul(
         cublasLtMatmulDescSetAttribute(plan.op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &trans_a, sizeof(trans_a));
         cublasLtMatmulDescSetAttribute(plan.op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &trans_b, sizeof(trans_b));
         cublasLtMatmulDescSetAttribute(plan.op_desc, CUBLASLT_MATMUL_DESC_POINTER_MODE, &ptr_mode, sizeof(ptr_mode));
-        cublasLtMatmulDescSetAttribute(plan.op_desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &scale_mode, sizeof(scale_mode));
-        cublasLtMatmulDescSetAttribute(plan.op_desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &scale_mode, sizeof(scale_mode));
-        cublasLtMatmulDescSetAttribute(plan.op_desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &w_scale_ptr, sizeof(w_scale_ptr));
-        cublasLtMatmulDescSetAttribute(plan.op_desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &x_scale_ptr, sizeof(x_scale_ptr));
+        cublasLtMatmulDescSetAttribute(plan.op_desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &scale_mode,
+                                       sizeof(scale_mode));
+        cublasLtMatmulDescSetAttribute(plan.op_desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &scale_mode,
+                                       sizeof(scale_mode));
+        cublasLtMatmulDescSetAttribute(plan.op_desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &w_scale_ptr,
+                                       sizeof(w_scale_ptr));
+        cublasLtMatmulDescSetAttribute(plan.op_desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &x_scale_ptr,
+                                       sizeof(x_scale_ptr));
 
         if (cublasLtMatrixLayoutCreate(&plan.a_desc, ab_type, K, N, K) != CUBLAS_STATUS_SUCCESS ||
             cublasLtMatrixLayoutCreate(&plan.b_desc, ab_type, K, M_pad, K) != CUBLAS_STATUS_SUCCESS ||
@@ -1357,9 +1234,9 @@ int run_block_scaled_matmul(
         constexpr int MAX_ALGOS = 24;
         cublasLtMatmulHeuristicResult_t heuristics[MAX_ALGOS];
         int returned = 0;
-        cublasStatus_t h_st = cublasLtMatmulAlgoGetHeuristic(
-            st.handle, plan.op_desc, plan.a_desc, plan.b_desc, plan.c_desc, plan.c_desc, pref, MAX_ALGOS, heuristics, &returned
-        );
+        cublasStatus_t h_st =
+            cublasLtMatmulAlgoGetHeuristic(st.handle, plan.op_desc, plan.a_desc, plan.b_desc, plan.c_desc, plan.c_desc,
+                                           pref, MAX_ALGOS, heuristics, &returned);
         cublasLtMatmulPreferenceDestroy(pref);
         if (h_st != CUBLAS_STATUS_SUCCESS || returned == 0) {
             fprintf(stderr, "cublasLtMatmulAlgoGetHeuristic failed: status=%d returned=%d (M_pad=%d N=%d K=%d)\n",
@@ -1385,30 +1262,17 @@ int run_block_scaled_matmul(
                 float best_ms = 1e30f;
                 int best_idx = 0;
                 for (int i = 0; i < returned; ++i) {
-                    cublasStatus_t w_st = cublasLtMatmul(
-                        st.handle, plan.op_desc, alpha_ptr,
-                        w_ptr, plan.a_desc,
-                        x_q_ptr, plan.b_desc,
-                        beta_ptr,
-                        tune_out, plan.c_desc,
-                        tune_out, plan.c_desc,
-                        &heuristics[i].algo,
-                        st.workspace, WORKSPACE_BYTES, stream
-                    );
+                    cublasStatus_t w_st =
+                        cublasLtMatmul(st.handle, plan.op_desc, alpha_ptr, w_ptr, plan.a_desc, x_q_ptr, plan.b_desc,
+                                       beta_ptr, tune_out, plan.c_desc, tune_out, plan.c_desc, &heuristics[i].algo,
+                                       st.workspace, WORKSPACE_BYTES, stream);
                     if (w_st != CUBLAS_STATUS_SUCCESS) continue;
                     cudaEventRecord(ev_start, stream);
                     bool ok = true;
                     for (int rep = 0; rep < 2; ++rep) {
-                        if (cublasLtMatmul(
-                                st.handle, plan.op_desc, alpha_ptr,
-                                w_ptr, plan.a_desc,
-                                x_q_ptr, plan.b_desc,
-                                beta_ptr,
-                                tune_out, plan.c_desc,
-                                tune_out, plan.c_desc,
-                                &heuristics[i].algo,
-                                st.workspace, WORKSPACE_BYTES, stream
-                            ) != CUBLAS_STATUS_SUCCESS) {
+                        if (cublasLtMatmul(st.handle, plan.op_desc, alpha_ptr, w_ptr, plan.a_desc, x_q_ptr, plan.b_desc,
+                                           beta_ptr, tune_out, plan.c_desc, tune_out, plan.c_desc, &heuristics[i].algo,
+                                           st.workspace, WORKSPACE_BYTES, stream) != CUBLAS_STATUS_SUCCESS) {
                             ok = false;
                             break;
                         }
@@ -1431,37 +1295,22 @@ int run_block_scaled_matmul(
     }
 
     DeviceState::CachedPlan& plan = it->second;
-    cublasLtMatmulDescSetAttribute(plan.op_desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &w_scale_ptr, sizeof(w_scale_ptr));
-    cublasLtMatmulDescSetAttribute(plan.op_desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &x_scale_ptr, sizeof(x_scale_ptr));
+    cublasLtMatmulDescSetAttribute(plan.op_desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &w_scale_ptr,
+                                   sizeof(w_scale_ptr));
+    cublasLtMatmulDescSetAttribute(plan.op_desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &x_scale_ptr,
+                                   sizeof(x_scale_ptr));
 
-    cublasStatus_t m_st = cublasLtMatmul(
-        st.handle,
-        plan.op_desc,
-        alpha_ptr,
-        w_ptr, plan.a_desc,
-        x_q_ptr, plan.b_desc,
-        beta_ptr,
-        d_out, plan.c_desc,
-        d_out, plan.c_desc,
-        &plan.algo,
-        st.workspace,
-        WORKSPACE_BYTES,
-        stream
-    );
+    cublasStatus_t m_st =
+        cublasLtMatmul(st.handle, plan.op_desc, alpha_ptr, w_ptr, plan.a_desc, x_q_ptr, plan.b_desc, beta_ptr, d_out,
+                       plan.c_desc, d_out, plan.c_desc, &plan.algo, st.workspace, WORKSPACE_BYTES, stream);
     if (m_st != CUBLAS_STATUS_SUCCESS) {
-        fprintf(stderr, "cublasLtMatmul failed: status=%d (M_pad=%d N=%d K=%d)\n",
-                static_cast<int>(m_st), M_pad, N, K);
+        fprintf(stderr, "cublasLtMatmul failed: status=%d (M_pad=%d N=%d K=%d)\n", static_cast<int>(m_st), M_pad, N, K);
         return -15;
     }
 
     if (M_pad != M) {
-        cudaMemcpyAsync(
-            y_ptr,
-            d_out,
-            static_cast<size_t>(M) * N * sizeof(__nv_bfloat16),
-            cudaMemcpyDeviceToDevice,
-            stream
-        );
+        cudaMemcpyAsync(y_ptr, d_out, static_cast<size_t>(M) * N * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice,
+                        stream);
     }
 
     return 0;
@@ -1471,16 +1320,8 @@ int run_block_scaled_matmul(
 
 extern "C" {
 
-int anima_mxfp8_linear_bf16(
-    const void* x_bf16,
-    const void* w_fp8,
-    const void* w_scale_blocked,
-    void* y_bf16,
-    int M,
-    int N,
-    int K,
-    void* stream_ptr
-) {
+int anima_mxfp8_linear_bf16(const void* x_bf16, const void* w_fp8, const void* w_scale_blocked, void* y_bf16, int M,
+                            int N, int K, void* stream_ptr) {
     if ((K % 32) != 0 || (N % 16) != 0) return -1;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     DeviceState& st = get_state();
@@ -1499,48 +1340,17 @@ int anima_mxfp8_linear_bf16(
     int threads = 256;
     int blocks = (total_groups + threads - 1) / threads;
     quantize_bf16_to_mxfp8_blocked_kernel<<<blocks, threads, 0, stream>>>(
-        reinterpret_cast<const __nv_bfloat16*>(x_bf16),
-        st.x_q,
-        st.x_scale,
-        M,
-        M_pad,
-        K,
-        scale_cols,
-        scale_cols_pad,
-        n_cb
-    );
+        reinterpret_cast<const __nv_bfloat16*>(x_bf16), st.x_q, st.x_scale, M, M_pad, K, scale_cols, scale_cols_pad,
+        n_cb);
 
     float alpha = 1.0f;
-    return run_block_scaled_matmul(
-        st,
-        CUDA_R_8F_E4M3,
-        CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0,
-        w_fp8,
-        w_scale_blocked,
-        st.x_q,
-        st.x_scale,
-        y_bf16,
-        M,
-        M_pad,
-        N,
-        K,
-        &alpha,
-        CUBLASLT_POINTER_MODE_HOST,
-        stream
-    );
+    return run_block_scaled_matmul(st, CUDA_R_8F_E4M3, CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0, w_fp8, w_scale_blocked,
+                                   st.x_q, st.x_scale, y_bf16, M, M_pad, N, K, &alpha, CUBLASLT_POINTER_MODE_HOST,
+                                   stream);
 }
 
-int anima_nvfp4_linear_bf16(
-    const void* x_bf16,
-    const void* w_fp4,
-    const void* w_scale_blocked,
-    float w_scale_2,
-    void* y_bf16,
-    int M,
-    int N,
-    int K,
-    void* stream_ptr
-) {
+int anima_nvfp4_linear_bf16(const void* x_bf16, const void* w_fp4, const void* w_scale_blocked, float w_scale_2,
+                            void* y_bf16, int M, int N, int K, void* stream_ptr) {
     if ((K % 16) != 0 || (N % 16) != 0) return -1;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     DeviceState& st = get_state();
@@ -1568,85 +1378,30 @@ int anima_nvfp4_linear_bf16(
     if (d_pair && !is_first) {
         cudaMemsetAsync(d_pair + 1, 0, sizeof(float), stream);
         quantize_bf16_to_nvfp4_blocked_kernel<<<blocks, threads, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(x_bf16),
-            d_pair,
-            st.x_q,
-            st.x_scale,
-            w_scale_2,
-            st.alpha_buf,
-            DELAYED_HEADROOM,
-            d_pair + 1,
-            M,
-            M_pad,
-            K,
-            scale_cols,
-            scale_cols_pad,
-            n_cb
-        );
+            reinterpret_cast<const __nv_bfloat16*>(x_bf16), d_pair, st.x_q, st.x_scale, w_scale_2, st.alpha_buf,
+            DELAYED_HEADROOM, d_pair + 1, M, M_pad, K, scale_cols, scale_cols_pad, n_cb);
         cudaMemcpyAsync(d_pair, d_pair + 1, sizeof(float), cudaMemcpyDeviceToDevice, stream);
     } else {
         cudaMemsetAsync(st.amax_buf, 0, sizeof(float), stream);
         size_t n_elems = static_cast<size_t>(M) * K;
         int amax_blocks = static_cast<int>(min(static_cast<size_t>(256), (n_elems + 255) / 256));
-        compute_amax_bf16_kernel<<<amax_blocks, 256, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(x_bf16),
-            n_elems,
-            st.amax_buf
-        );
+        compute_amax_bf16_kernel<<<amax_blocks, 256, 0, stream>>>(reinterpret_cast<const __nv_bfloat16*>(x_bf16),
+                                                                  n_elems, st.amax_buf);
         quantize_bf16_to_nvfp4_blocked_kernel<<<blocks, threads, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(x_bf16),
-            st.amax_buf,
-            st.x_q,
-            st.x_scale,
-            w_scale_2,
-            st.alpha_buf,
-            1.0f,
-            nullptr,
-            M,
-            M_pad,
-            K,
-            scale_cols,
-            scale_cols_pad,
-            n_cb
-        );
+            reinterpret_cast<const __nv_bfloat16*>(x_bf16), st.amax_buf, st.x_q, st.x_scale, w_scale_2, st.alpha_buf,
+            1.0f, nullptr, M, M_pad, K, scale_cols, scale_cols_pad, n_cb);
         if (d_pair) {
             cudaMemcpyAsync(d_pair, st.amax_buf, sizeof(float), cudaMemcpyDeviceToDevice, stream);
         }
     }
 
-    return run_block_scaled_matmul(
-        st,
-        CUDA_R_4F_E2M1,
-        CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3,
-        w_fp4,
-        w_scale_blocked,
-        st.x_q,
-        st.x_scale,
-        y_bf16,
-        M,
-        M_pad,
-        N,
-        K,
-        st.alpha_buf,
-        CUBLASLT_POINTER_MODE_DEVICE,
-        stream
-    );
+    return run_block_scaled_matmul(st, CUDA_R_4F_E2M1, CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3, w_fp4, w_scale_blocked,
+                                   st.x_q, st.x_scale, y_bf16, M, M_pad, N, K, st.alpha_buf,
+                                   CUBLASLT_POINTER_MODE_DEVICE, stream);
 }
 
-int anima_flash_attn_bf16(
-    const void* q_ptr,
-    const void* k_ptr,
-    const void* v_ptr,
-    void* o_ptr,
-    int B,
-    int H,
-    int Sq,
-    int Sk,
-    int D,
-    float scale,
-    int is_causal,
-    void* stream_ptr
-) {
+int anima_flash_attn_bf16(const void* q_ptr, const void* k_ptr, const void* v_ptr, void* o_ptr, int B, int H, int Sq,
+                          int Sk, int D, float scale, int is_causal, void* stream_ptr) {
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     constexpr int BR = 64;
     constexpr int BC = 32;
@@ -1656,44 +1411,30 @@ int anima_flash_attn_bf16(
 
     if (D == 128) {
         static bool attr_set_128 = false;
-        size_t smem = (BR * 128 + 2 * BC * 128 + BR * BC) * sizeof(__nv_bfloat16)
-                    + (BR * BC + 3 * BR) * sizeof(float);
+        size_t smem = (BR * 128 + 2 * BC * 128 + BR * BC) * sizeof(__nv_bfloat16) + (BR * BC + 3 * BR) * sizeof(float);
         if (!attr_set_128) {
-            cudaFuncSetAttribute(
-                flash_attn_wmma_bf16_kernel<128>,
-                cudaFuncAttributeMaxDynamicSharedMemorySize,
-                static_cast<int>(smem)
-            );
+            cudaFuncSetAttribute(flash_attn_wmma_bf16_kernel<128>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 static_cast<int>(smem));
             attr_set_128 = true;
         }
         flash_attn_wmma_bf16_kernel<128><<<grid, block, smem, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(q_ptr),
-            reinterpret_cast<const __nv_bfloat16*>(k_ptr),
-            reinterpret_cast<const __nv_bfloat16*>(v_ptr),
-            reinterpret_cast<__nv_bfloat16*>(o_ptr),
-            Sq, Sk, scale, is_causal
-        );
+            reinterpret_cast<const __nv_bfloat16*>(q_ptr), reinterpret_cast<const __nv_bfloat16*>(k_ptr),
+            reinterpret_cast<const __nv_bfloat16*>(v_ptr), reinterpret_cast<__nv_bfloat16*>(o_ptr), Sq, Sk, scale,
+            is_causal);
         return 0;
     }
     if (D == 64) {
         static bool attr_set_64 = false;
-        size_t smem = (BR * 64 + 2 * BC * 64 + BR * BC) * sizeof(__nv_bfloat16)
-                    + (BR * BC + 3 * BR) * sizeof(float);
+        size_t smem = (BR * 64 + 2 * BC * 64 + BR * BC) * sizeof(__nv_bfloat16) + (BR * BC + 3 * BR) * sizeof(float);
         if (!attr_set_64) {
-            cudaFuncSetAttribute(
-                flash_attn_wmma_bf16_kernel<64>,
-                cudaFuncAttributeMaxDynamicSharedMemorySize,
-                static_cast<int>(smem)
-            );
+            cudaFuncSetAttribute(flash_attn_wmma_bf16_kernel<64>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                 static_cast<int>(smem));
             attr_set_64 = true;
         }
         flash_attn_wmma_bf16_kernel<64><<<grid, block, smem, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(q_ptr),
-            reinterpret_cast<const __nv_bfloat16*>(k_ptr),
-            reinterpret_cast<const __nv_bfloat16*>(v_ptr),
-            reinterpret_cast<__nv_bfloat16*>(o_ptr),
-            Sq, Sk, scale, is_causal
-        );
+            reinterpret_cast<const __nv_bfloat16*>(q_ptr), reinterpret_cast<const __nv_bfloat16*>(k_ptr),
+            reinterpret_cast<const __nv_bfloat16*>(v_ptr), reinterpret_cast<__nv_bfloat16*>(o_ptr), Sq, Sk, scale,
+            is_causal);
         return 0;
     }
     return -1;
@@ -1761,81 +1502,41 @@ int anima_cuda_stream_sync(void* stream_ptr) {
     return static_cast<int>(cudaStreamSynchronize(stream));
 }
 
-int anima_fused_rmsnorm_bf16(
-    const void* x,
-    const void* w,
-    void* out,
-    int rows,
-    int D,
-    float eps,
-    void* stream_ptr
-) {
+int anima_fused_rmsnorm_bf16(const void* x, const void* w, void* out, int rows, int D, float eps, void* stream_ptr) {
     if (rows <= 0 || D <= 0) return -1;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     if (D <= 256) {
         int blocks = (rows + 3) / 4;
-        fused_rmsnorm_warp_bf16_kernel<<<blocks, 128, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(x),
-            reinterpret_cast<const __nv_bfloat16*>(w),
-            reinterpret_cast<__nv_bfloat16*>(out),
-            rows, D, eps
-        );
+        fused_rmsnorm_warp_bf16_kernel<<<blocks, 128, 0, stream>>>(reinterpret_cast<const __nv_bfloat16*>(x),
+                                                                   reinterpret_cast<const __nv_bfloat16*>(w),
+                                                                   reinterpret_cast<__nv_bfloat16*>(out), rows, D, eps);
     } else {
-        fused_rmsnorm_block_bf16_kernel<<<rows, 256, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(x),
-            reinterpret_cast<const __nv_bfloat16*>(w),
-            reinterpret_cast<__nv_bfloat16*>(out),
-            rows, D, eps
-        );
+        fused_rmsnorm_block_bf16_kernel<<<rows, 256, 0, stream>>>(reinterpret_cast<const __nv_bfloat16*>(x),
+                                                                  reinterpret_cast<const __nv_bfloat16*>(w),
+                                                                  reinterpret_cast<__nv_bfloat16*>(out), rows, D, eps);
     }
     return static_cast<int>(cudaGetLastError());
 }
 
-int anima_fused_adaln_layernorm_bf16(
-    const void* x,
-    const void* scale,
-    const void* shift,
-    void* out,
-    int G,
-    int S,
-    int D,
-    float eps,
-    void* stream_ptr
-) {
+int anima_fused_adaln_layernorm_bf16(const void* x, const void* scale, const void* shift, void* out, int G, int S,
+                                     int D, float eps, void* stream_ptr) {
     if (G <= 0 || S <= 0 || D <= 0) return -1;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     int rows = G * S;
     if (D == 2048) {
         fused_adaln_layernorm_d2048_bf16_kernel<<<rows, 256, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(x),
-            reinterpret_cast<const __nv_bfloat16*>(scale),
-            reinterpret_cast<const __nv_bfloat16*>(shift),
-            reinterpret_cast<__nv_bfloat16*>(out),
-            S, D, eps
-        );
+            reinterpret_cast<const __nv_bfloat16*>(x), reinterpret_cast<const __nv_bfloat16*>(scale),
+            reinterpret_cast<const __nv_bfloat16*>(shift), reinterpret_cast<__nv_bfloat16*>(out), S, D, eps);
     } else {
         fused_adaln_layernorm_bf16_kernel<<<rows, 256, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(x),
-            reinterpret_cast<const __nv_bfloat16*>(scale),
-            reinterpret_cast<const __nv_bfloat16*>(shift),
-            reinterpret_cast<__nv_bfloat16*>(out),
-            S, D, D, eps
-        );
+            reinterpret_cast<const __nv_bfloat16*>(x), reinterpret_cast<const __nv_bfloat16*>(scale),
+            reinterpret_cast<const __nv_bfloat16*>(shift), reinterpret_cast<__nv_bfloat16*>(out), S, D, D, eps);
     }
     return static_cast<int>(cudaGetLastError());
 }
 
-int anima_fused_adaln_layernorm_packed_bf16(
-    const void* x,
-    const void* mod_sum,
-    void* out,
-    int G,
-    int S,
-    int D,
-    int mod_stride,
-    float eps,
-    void* stream_ptr
-) {
+int anima_fused_adaln_layernorm_packed_bf16(const void* x, const void* mod_sum, void* out, int G, int S, int D,
+                                            int mod_stride, float eps, void* stream_ptr) {
     if (G <= 0 || S <= 0 || D <= 0 || mod_stride < 2 * D) return -1;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     int rows = G * S;
@@ -1843,60 +1544,31 @@ int anima_fused_adaln_layernorm_packed_bf16(
     const auto* scale = shift + D;
     if (D == 2048 && (mod_stride & 7) == 0) {
         fused_adaln_layernorm_d2048_bf16_kernel<<<rows, 256, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(x),
-            scale,
-            shift,
-            reinterpret_cast<__nv_bfloat16*>(out),
-            S, mod_stride, eps
-        );
+            reinterpret_cast<const __nv_bfloat16*>(x), scale, shift, reinterpret_cast<__nv_bfloat16*>(out), S,
+            mod_stride, eps);
     } else {
-        fused_adaln_layernorm_bf16_kernel<<<rows, 256, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(x),
-            scale,
-            shift,
-            reinterpret_cast<__nv_bfloat16*>(out),
-            S, D, mod_stride, eps
-        );
+        fused_adaln_layernorm_bf16_kernel<<<rows, 256, 0, stream>>>(reinterpret_cast<const __nv_bfloat16*>(x), scale,
+                                                                    shift, reinterpret_cast<__nv_bfloat16*>(out), S, D,
+                                                                    mod_stride, eps);
     }
     return static_cast<int>(cudaGetLastError());
 }
 
-int anima_fused_rope_3d_bshd_bf16(
-    const void* x,
-    const void* cos_ptr,
-    const void* sin_ptr,
-    void* out,
-    int B,
-    int S,
-    int H,
-    int D,
-    void* stream_ptr
-) {
+int anima_fused_rope_3d_bshd_bf16(const void* x, const void* cos_ptr, const void* sin_ptr, void* out, int B, int S,
+                                  int H, int D, void* stream_ptr) {
     if (B <= 0 || S <= 0 || H <= 0 || D <= 0 || (D & 1) != 0) return -1;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     int total_pairs = B * S * H * (D >> 1);
     int threads = 256;
     int blocks = (total_pairs + threads - 1) / threads;
     fused_rope_3d_bshd_bf16_kernel<<<blocks, threads, 0, stream>>>(
-        reinterpret_cast<const __nv_bfloat16*>(x),
-        reinterpret_cast<const __nv_bfloat16*>(cos_ptr),
-        reinterpret_cast<const __nv_bfloat16*>(sin_ptr),
-        reinterpret_cast<__nv_bfloat16*>(out),
-        total_pairs, S, H, D
-    );
+        reinterpret_cast<const __nv_bfloat16*>(x), reinterpret_cast<const __nv_bfloat16*>(cos_ptr),
+        reinterpret_cast<const __nv_bfloat16*>(sin_ptr), reinterpret_cast<__nv_bfloat16*>(out), total_pairs, S, H, D);
     return static_cast<int>(cudaGetLastError());
 }
 
-int anima_fused_residual_gate_bf16(
-    const void* x,
-    const void* y,
-    const void* gate,
-    void* out,
-    int G,
-    int S,
-    int D,
-    void* stream_ptr
-) {
+int anima_fused_residual_gate_bf16(const void* x, const void* y, const void* gate, void* out, int G, int S, int D,
+                                   void* stream_ptr) {
     if (G <= 0 || S <= 0 || D <= 0) return -1;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     if ((D & 7) == 0) {
@@ -1905,38 +1577,21 @@ int anima_fused_residual_gate_bf16(
         int threads = 256;
         int blocks = static_cast<int>((total_vec + threads - 1) / threads);
         fused_residual_gate_vec_bf16_kernel<<<blocks, threads, 0, stream>>>(
-            reinterpret_cast<const uint4*>(x),
-            reinterpret_cast<const uint4*>(y),
-            reinterpret_cast<const uint4*>(gate),
-            reinterpret_cast<uint4*>(out),
-            total_vec, S, d_vec, d_vec
-        );
+            reinterpret_cast<const uint4*>(x), reinterpret_cast<const uint4*>(y), reinterpret_cast<const uint4*>(gate),
+            reinterpret_cast<uint4*>(out), total_vec, S, d_vec, d_vec);
     } else {
         size_t total_elems = static_cast<size_t>(G) * S * D;
         int threads = 256;
         int blocks = static_cast<int>((total_elems + threads - 1) / threads);
         fused_residual_gate_scalar_bf16_kernel<<<blocks, threads, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(x),
-            reinterpret_cast<const __nv_bfloat16*>(y),
-            reinterpret_cast<const __nv_bfloat16*>(gate),
-            reinterpret_cast<__nv_bfloat16*>(out),
-            total_elems, S, D, D
-        );
+            reinterpret_cast<const __nv_bfloat16*>(x), reinterpret_cast<const __nv_bfloat16*>(y),
+            reinterpret_cast<const __nv_bfloat16*>(gate), reinterpret_cast<__nv_bfloat16*>(out), total_elems, S, D, D);
     }
     return static_cast<int>(cudaGetLastError());
 }
 
-int anima_fused_residual_gate_packed_bf16(
-    const void* x,
-    const void* y,
-    const void* mod_sum,
-    void* out,
-    int G,
-    int S,
-    int D,
-    int mod_stride,
-    void* stream_ptr
-) {
+int anima_fused_residual_gate_packed_bf16(const void* x, const void* y, const void* mod_sum, void* out, int G, int S,
+                                          int D, int mod_stride, void* stream_ptr) {
     if (G <= 0 || S <= 0 || D <= 0 || mod_stride < 3 * D) return -1;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     const auto* gate = reinterpret_cast<const __nv_bfloat16*>(mod_sum) + 2 * D;
@@ -1947,40 +1602,21 @@ int anima_fused_residual_gate_packed_bf16(
         int threads = 256;
         int blocks = static_cast<int>((total_vec + threads - 1) / threads);
         fused_residual_gate_vec_bf16_kernel<<<blocks, threads, 0, stream>>>(
-            reinterpret_cast<const uint4*>(x),
-            reinterpret_cast<const uint4*>(y),
-            reinterpret_cast<const uint4*>(gate),
-            reinterpret_cast<uint4*>(out),
-            total_vec, S, d_vec, stride_vec
-        );
+            reinterpret_cast<const uint4*>(x), reinterpret_cast<const uint4*>(y), reinterpret_cast<const uint4*>(gate),
+            reinterpret_cast<uint4*>(out), total_vec, S, d_vec, stride_vec);
     } else {
         size_t total_elems = static_cast<size_t>(G) * S * D;
         int threads = 256;
         int blocks = static_cast<int>((total_elems + threads - 1) / threads);
         fused_residual_gate_scalar_bf16_kernel<<<blocks, threads, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(x),
-            reinterpret_cast<const __nv_bfloat16*>(y),
-            gate,
-            reinterpret_cast<__nv_bfloat16*>(out),
-            total_elems, S, D, mod_stride
-        );
+            reinterpret_cast<const __nv_bfloat16*>(x), reinterpret_cast<const __nv_bfloat16*>(y), gate,
+            reinterpret_cast<__nv_bfloat16*>(out), total_elems, S, D, mod_stride);
     }
     return static_cast<int>(cudaGetLastError());
 }
 
-int anima_adaln_quantize_nvfp4_bf16(
-    const void* x,
-    const void* scale,
-    const void* shift,
-    void* out_q,
-    void* out_scale,
-    void* out_amax,
-    int G,
-    int S,
-    int D,
-    float eps,
-    void* stream_ptr
-) {
+int anima_adaln_quantize_nvfp4_bf16(const void* x, const void* scale, const void* shift, void* out_q, void* out_scale,
+                                    void* out_amax, int G, int S, int D, float eps, void* stream_ptr) {
     if (G <= 0 || S <= 0 || D <= 0 || (D % 16) != 0) return -1;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     DeviceState& st = get_state();
@@ -1998,55 +1634,30 @@ int anima_adaln_quantize_nvfp4_bf16(
     cudaMemsetAsync(out_amax, 0, sizeof(float), stream);
     if (D == 2048) {
         adaln_stats_and_amax_d2048_kernel<<<M, 256, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(x),
-            reinterpret_cast<const __nv_bfloat16*>(scale),
-            reinterpret_cast<const __nv_bfloat16*>(shift),
-            st.adaln_stats,
-            reinterpret_cast<float*>(out_amax),
-            S, D, eps
-        );
+            reinterpret_cast<const __nv_bfloat16*>(x), reinterpret_cast<const __nv_bfloat16*>(scale),
+            reinterpret_cast<const __nv_bfloat16*>(shift), st.adaln_stats, reinterpret_cast<float*>(out_amax), S, D,
+            eps);
     } else {
         adaln_stats_and_amax_kernel<<<M, 256, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(x),
-            reinterpret_cast<const __nv_bfloat16*>(scale),
-            reinterpret_cast<const __nv_bfloat16*>(shift),
-            st.adaln_stats,
-            reinterpret_cast<float*>(out_amax),
-            S, D, D, eps
-        );
+            reinterpret_cast<const __nv_bfloat16*>(x), reinterpret_cast<const __nv_bfloat16*>(scale),
+            reinterpret_cast<const __nv_bfloat16*>(shift), st.adaln_stats, reinterpret_cast<float*>(out_amax), S, D, D,
+            eps);
     }
 
     int total_groups = M_pad * scale_cols_pad;
     int threads = 256;
     int blocks = (total_groups + threads - 1) / threads;
     adaln_to_nvfp4_blocked_kernel<<<blocks, threads, 0, stream>>>(
-        reinterpret_cast<const __nv_bfloat16*>(x),
-        reinterpret_cast<const __nv_bfloat16*>(scale),
-        reinterpret_cast<const __nv_bfloat16*>(shift),
-        st.adaln_stats,
-        reinterpret_cast<const float*>(out_amax),
-        reinterpret_cast<uint8_t*>(out_q),
-        reinterpret_cast<uint8_t*>(out_scale),
-        1.0f,
-        nullptr,
-        M, M_pad, S, D, D, scale_cols, scale_cols_pad, n_cb
-    );
+        reinterpret_cast<const __nv_bfloat16*>(x), reinterpret_cast<const __nv_bfloat16*>(scale),
+        reinterpret_cast<const __nv_bfloat16*>(shift), st.adaln_stats, reinterpret_cast<const float*>(out_amax),
+        reinterpret_cast<uint8_t*>(out_q), reinterpret_cast<uint8_t*>(out_scale), 1.0f, nullptr, M, M_pad, S, D, D,
+        scale_cols, scale_cols_pad, n_cb);
     return static_cast<int>(cudaGetLastError());
 }
 
-int anima_nvfp4_linear_prequant_bf16(
-    const void* x_q,
-    const void* x_scale,
-    const void* x_amax,
-    const void* w_fp4,
-    const void* w_scale_blocked,
-    float w_scale_2,
-    void* y_bf16,
-    int M,
-    int N,
-    int K,
-    void* stream_ptr
-) {
+int anima_nvfp4_linear_prequant_bf16(const void* x_q, const void* x_scale, const void* x_amax, const void* w_fp4,
+                                     const void* w_scale_blocked, float w_scale_2, void* y_bf16, int M, int N, int K,
+                                     void* stream_ptr) {
     if ((K % 16) != 0 || (N % 16) != 0) return -1;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     DeviceState& st = get_state();
@@ -2054,48 +1665,23 @@ int anima_nvfp4_linear_prequant_bf16(
     if (!st.ensure_init()) return -2;
 
     int M_pad = ((M + 127) / 128) * 128;
-    compute_nvfp4_alpha_kernel<<<1, 1, 0, stream>>>(
-        reinterpret_cast<const float*>(x_amax),
-        w_scale_2,
-        st.alpha_buf
-    );
+    compute_nvfp4_alpha_kernel<<<1, 1, 0, stream>>>(reinterpret_cast<const float*>(x_amax), w_scale_2, st.alpha_buf);
 
-    return run_block_scaled_matmul(
-        st,
-        CUDA_R_4F_E2M1,
-        CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3,
-        w_fp4,
-        w_scale_blocked,
-        x_q,
-        x_scale,
-        y_bf16,
-        M,
-        M_pad,
-        N,
-        K,
-        st.alpha_buf,
-        CUBLASLT_POINTER_MODE_DEVICE,
-        stream
-    );
+    return run_block_scaled_matmul(st, CUDA_R_4F_E2M1, CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3, w_fp4, w_scale_blocked,
+                                   x_q, x_scale, y_bf16, M, M_pad, N, K, st.alpha_buf, CUBLASLT_POINTER_MODE_DEVICE,
+                                   stream);
 }
 
 // ============================================================================
 // Additional Lossless Fused Kernels (RMSNorm+3D RoPE, GELU->NVFP4, Scratch AdaLN->NVFP4/QKV)
 // ============================================================================
 
-__global__ void fused_rmsnorm_rope_3d_bshd_d128_bf16_kernel(
-    const __nv_bfloat16* __restrict__ x,
-    const __nv_bfloat16* __restrict__ w,
-    const __nv_bfloat16* __restrict__ cos_ptr,
-    const __nv_bfloat16* __restrict__ sin_ptr,
-    __nv_bfloat16* __restrict__ out,
-    int total_rows,
-    int S,
-    int H,
-    int x_row_stride,
-    int x_col_offset,
-    float eps
-) {
+__global__ void fused_rmsnorm_rope_3d_bshd_d128_bf16_kernel(const __nv_bfloat16* __restrict__ x,
+                                                            const __nv_bfloat16* __restrict__ w,
+                                                            const __nv_bfloat16* __restrict__ cos_ptr,
+                                                            const __nv_bfloat16* __restrict__ sin_ptr,
+                                                            __nv_bfloat16* __restrict__ out, int total_rows, int S,
+                                                            int H, int x_row_stride, int x_col_offset, float eps) {
     int warp_id = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
     int row = blockIdx.x * 4 + warp_id;
@@ -2138,19 +1724,9 @@ __global__ void fused_rmsnorm_rope_3d_bshd_d128_bf16_kernel(
 }
 
 __global__ void fused_rmsnorm_rope_3d_bshd_generic_bf16_kernel(
-    const __nv_bfloat16* __restrict__ x,
-    const __nv_bfloat16* __restrict__ w,
-    const __nv_bfloat16* __restrict__ cos_ptr,
-    const __nv_bfloat16* __restrict__ sin_ptr,
-    __nv_bfloat16* __restrict__ out,
-    int total_rows,
-    int S,
-    int H,
-    int D,
-    int x_row_stride,
-    int x_col_offset,
-    float eps
-) {
+    const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ w, const __nv_bfloat16* __restrict__ cos_ptr,
+    const __nv_bfloat16* __restrict__ sin_ptr, __nv_bfloat16* __restrict__ out, int total_rows, int S, int H, int D,
+    int x_row_stride, int x_col_offset, float eps) {
     int warp_id = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
     int row = blockIdx.x * 4 + warp_id;
@@ -2185,15 +1761,10 @@ __global__ void fused_rmsnorm_rope_3d_bshd_generic_bf16_kernel(
     }
 }
 
-__device__ __forceinline__ float gelu_erf_f32(float x) {
-    return 0.5f * x * (1.0f + erff(x * 0.7071067811865475f));
-}
+__device__ __forceinline__ float gelu_erf_f32(float x) { return 0.5f * x * (1.0f + erff(x * 0.7071067811865475f)); }
 
-__global__ void compute_gelu_amax_bf16_kernel(
-    const __nv_bfloat16* __restrict__ x,
-    size_t n_elems,
-    float* __restrict__ out_amax
-) {
+__global__ void compute_gelu_amax_bf16_kernel(const __nv_bfloat16* __restrict__ x, size_t n_elems,
+                                              float* __restrict__ out_amax) {
     __shared__ float smem[256];
     float local = 0.0f;
     size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -2205,7 +1776,7 @@ __global__ void compute_gelu_amax_bf16_kernel(
         for (size_t v = tid; v < n_vec; v += stride) {
             uint4 pack = xv[v];
             const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&pack);
-            #pragma unroll
+#pragma unroll
             for (int i = 0; i < 4; ++i) {
                 float2 f = __bfloat1622float2(p[i]);
                 local = fmaxf(local, fmaxf(f.x, f.y));
@@ -2234,11 +1805,8 @@ __global__ void compute_gelu_amax_bf16_kernel(
     }
 }
 
-__global__ void finalize_gelu_amax_and_alpha_kernel(
-    float* __restrict__ inout_amax,
-    float w_scale_2,
-    float* __restrict__ out_alpha
-) {
+__global__ void finalize_gelu_amax_and_alpha_kernel(float* __restrict__ inout_amax, float w_scale_2,
+                                                    float* __restrict__ out_alpha) {
     float max_x = *inout_amax;
     // GELU_erf(x) is strictly increasing for x >= 0 and has global min ~ -0.1700404 at x ~ -0.7518.
     float gelu_amax = fmaxf(gelu_erf_f32(max_x), 0.1700404f);
@@ -2247,32 +1815,19 @@ __global__ void finalize_gelu_amax_and_alpha_kernel(
     *out_alpha = x_scale_2 * w_scale_2;
 }
 
-__global__ void gelu_to_nvfp4_blocked_kernel(
-    const __nv_bfloat16* __restrict__ x,
-    const float* __restrict__ x_amax,
-    uint8_t* __restrict__ out_q,
-    uint8_t* __restrict__ out_scale,
-    float w_scale_2,
-    float* __restrict__ out_alpha,
-    float headroom,
-    int use_direct_amax,
-    float* __restrict__ next_amax,
-    int M,
-    int M_pad,
-    int K,
-    int scale_cols,
-    int scale_cols_pad,
-    int n_cb
-) {
+__global__ void gelu_to_nvfp4_blocked_kernel(const __nv_bfloat16* __restrict__ x, const float* __restrict__ x_amax,
+                                             uint8_t* __restrict__ out_q, uint8_t* __restrict__ out_scale,
+                                             float w_scale_2, float* __restrict__ out_alpha, float headroom,
+                                             int use_direct_amax, float* __restrict__ next_amax, int M, int M_pad,
+                                             int K, int scale_cols, int scale_cols_pad, int n_cb) {
     __shared__ float smem[8];
     int total_groups = M_pad * scale_cols_pad;
     int gid = blockIdx.x * blockDim.x + threadIdx.x;
     float amax = 0.0f;
 
     if (gid < total_groups) {
-        float gelu_amax = use_direct_amax
-            ? fmaxf((*x_amax) * headroom, 0.1700404f)
-            : fmaxf(gelu_erf_f32(*x_amax), 0.1700404f);
+        float gelu_amax =
+            use_direct_amax ? fmaxf((*x_amax) * headroom, 0.1700404f) : fmaxf(gelu_erf_f32(*x_amax), 0.1700404f);
         float x_scale_2 = fmaxf(gelu_amax / (FP8_E4M3_MAX * FP4_E2M1_MAX), 1e-12f);
         if (gid == 0 && out_alpha != nullptr) {
             *out_alpha = x_scale_2 * w_scale_2;
@@ -2297,7 +1852,7 @@ __global__ void gelu_to_nvfp4_blocked_kernel(
             const uint4 v1 = *reinterpret_cast<const uint4*>(src + 8);
             const __nv_bfloat162* p0 = reinterpret_cast<const __nv_bfloat162*>(&v0);
             const __nv_bfloat162* p1 = reinterpret_cast<const __nv_bfloat162*>(&v1);
-            #pragma unroll
+#pragma unroll
             for (int i = 0; i < 4; ++i) {
                 float2 f0 = __bfloat1622float2(p0[i]);
                 float g0 = gelu_erf_f32(f0.x);
@@ -2324,7 +1879,7 @@ __global__ void gelu_to_nvfp4_blocked_kernel(
 
             uint8_t* dst = out_q + static_cast<size_t>(r) * packed_cols + sc * 8;
             uint8_t packed[8];
-            #pragma unroll
+#pragma unroll
             for (int k = 0; k < 8; ++k) {
                 packed[k] = f32x2_to_nvfp4_byte(vals[2 * k] * inv_s, vals[2 * k + 1] * inv_s);
             }
@@ -2343,21 +1898,9 @@ __global__ void gelu_to_nvfp4_blocked_kernel(
 // Single-pass AdaLN(D=2048) -> NVFP4 blocked quantization with delayed amax scaling.
 // Grid: M_pad, Block: 256 (8 elems/thread). 2 adjacent threads form 1 NVFP4 group of 16 elems.
 __global__ void adaln_to_nvfp4_d2048_singlepass_kernel(
-    const __nv_bfloat16* __restrict__ x,
-    const __nv_bfloat16* __restrict__ mod_sum,
-    const float* __restrict__ cur_amax,
-    float* __restrict__ next_amax,
-    uint8_t* __restrict__ out_q,
-    uint8_t* __restrict__ out_scale,
-    float w_scale_2,
-    float* __restrict__ out_alpha,
-    float headroom,
-    int M,
-    int S,
-    int mod_stride,
-    int n_cb,
-    float eps
-) {
+    const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ mod_sum, const float* __restrict__ cur_amax,
+    float* __restrict__ next_amax, uint8_t* __restrict__ out_q, uint8_t* __restrict__ out_scale, float w_scale_2,
+    float* __restrict__ out_alpha, float headroom, int M, int S, int mod_stride, int n_cb, float eps) {
     __shared__ float smem[8];
     int row = blockIdx.x;
     int v = threadIdx.x;
@@ -2382,7 +1925,7 @@ __global__ void adaln_to_nvfp4_d2048_singlepass_kernel(
     const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xv);
     float vals[8];
     float sum = 0.0f;
-    #pragma unroll
+#pragma unroll
     for (int i = 0; i < 4; ++i) {
         float2 f = __bfloat1622float2(xp[i]);
         vals[2 * i] = f.x;
@@ -2391,7 +1934,7 @@ __global__ void adaln_to_nvfp4_d2048_singlepass_kernel(
     }
     float mean = block_reduce_sum_256(sum, smem) * (1.0f / 2048.0f);
     float sum_sq = 0.0f;
-    #pragma unroll
+#pragma unroll
     for (int i = 0; i < 8; ++i) {
         float c = vals[i] - mean;
         vals[i] = c;
@@ -2407,7 +1950,7 @@ __global__ void adaln_to_nvfp4_d2048_singlepass_kernel(
     const __nv_bfloat162* scp = reinterpret_cast<const __nv_bfloat162*>(&scv);
     const __nv_bfloat162* shp = reinterpret_cast<const __nv_bfloat162*>(&shv);
     float local_max = 0.0f;
-    #pragma unroll
+#pragma unroll
     for (int i = 0; i < 4; ++i) {
         float2 scf = __bfloat1622float2(scp[i]);
         float2 shf = __bfloat1622float2(shp[i]);
@@ -2431,7 +1974,7 @@ __global__ void adaln_to_nvfp4_d2048_singlepass_kernel(
     }
 
     uint8_t packed[4];
-    #pragma unroll
+#pragma unroll
     for (int k = 0; k < 4; ++k) {
         packed[k] = f32x2_to_nvfp4_byte(vals[2 * k] * inv_s, vals[2 * k + 1] * inv_s);
     }
@@ -2445,25 +1988,11 @@ __global__ void adaln_to_nvfp4_d2048_singlepass_kernel(
 
 // Single-pass ResidualGate + AdaLN(D=2048) -> NVFP4 blocked quantization with delayed amax scaling.
 __global__ void residual_gate_adaln_to_nvfp4_d2048_singlepass_kernel(
-    const __nv_bfloat16* __restrict__ x,
-    const __nv_bfloat16* __restrict__ y,
-    const __nv_bfloat16* __restrict__ mod_prev,
-    const __nv_bfloat16* __restrict__ mod_next,
-    const float* __restrict__ cur_amax,
-    float* __restrict__ next_amax,
-    __nv_bfloat16* __restrict__ out_x,
-    uint8_t* __restrict__ out_q,
-    uint8_t* __restrict__ out_scale,
-    float w_scale_2,
-    float* __restrict__ out_alpha,
-    float headroom,
-    int M,
-    int S,
-    int mod_prev_stride,
-    int mod_next_stride,
-    int n_cb,
-    float eps
-) {
+    const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ y,
+    const __nv_bfloat16* __restrict__ mod_prev, const __nv_bfloat16* __restrict__ mod_next,
+    const float* __restrict__ cur_amax, float* __restrict__ next_amax, __nv_bfloat16* __restrict__ out_x,
+    uint8_t* __restrict__ out_q, uint8_t* __restrict__ out_scale, float w_scale_2, float* __restrict__ out_alpha,
+    float headroom, int M, int S, int mod_prev_stride, int mod_next_stride, int n_cb, float eps) {
     __shared__ float smem[8];
     int row = blockIdx.x;
     int v = threadIdx.x;
@@ -2496,7 +2025,7 @@ __global__ void residual_gate_adaln_to_nvfp4_d2048_singlepass_kernel(
     __nv_bfloat162* oxp = reinterpret_cast<__nv_bfloat162*>(&oxv);
     float vals[8];
     float sum = 0.0f;
-    #pragma unroll
+#pragma unroll
     for (int i = 0; i < 4; ++i) {
         float2 xf = __bfloat1622float2(xp[i]);
         float2 yf = __bfloat1622float2(yp[i]);
@@ -2514,7 +2043,7 @@ __global__ void residual_gate_adaln_to_nvfp4_d2048_singlepass_kernel(
 
     float mean = block_reduce_sum_256(sum, smem) * (1.0f / 2048.0f);
     float sum_sq = 0.0f;
-    #pragma unroll
+#pragma unroll
     for (int i = 0; i < 8; ++i) {
         float c = vals[i] - mean;
         vals[i] = c;
@@ -2530,7 +2059,7 @@ __global__ void residual_gate_adaln_to_nvfp4_d2048_singlepass_kernel(
     const __nv_bfloat162* scp = reinterpret_cast<const __nv_bfloat162*>(&scv);
     const __nv_bfloat162* shp = reinterpret_cast<const __nv_bfloat162*>(&shv);
     float local_max = 0.0f;
-    #pragma unroll
+#pragma unroll
     for (int i = 0; i < 4; ++i) {
         float2 scf = __bfloat1622float2(scp[i]);
         float2 shf = __bfloat1622float2(shp[i]);
@@ -2553,7 +2082,7 @@ __global__ void residual_gate_adaln_to_nvfp4_d2048_singlepass_kernel(
     }
 
     uint8_t packed[4];
-    #pragma unroll
+#pragma unroll
     for (int k = 0; k < 4; ++k) {
         packed[k] = f32x2_to_nvfp4_byte(vals[2 * k] * inv_s, vals[2 * k + 1] * inv_s);
     }
@@ -2565,58 +2094,29 @@ __global__ void residual_gate_adaln_to_nvfp4_d2048_singlepass_kernel(
     }
 }
 
-int anima_fused_rmsnorm_rope_3d_bshd_bf16(
-    const void* x,
-    const void* w,
-    const void* cos_ptr,
-    const void* sin_ptr,
-    void* out,
-    int B,
-    int S,
-    int H,
-    int D,
-    int x_row_stride,
-    int x_col_offset,
-    float eps,
-    void* stream_ptr
-) {
+int anima_fused_rmsnorm_rope_3d_bshd_bf16(const void* x, const void* w, const void* cos_ptr, const void* sin_ptr,
+                                          void* out, int B, int S, int H, int D, int x_row_stride, int x_col_offset,
+                                          float eps, void* stream_ptr) {
     if (B <= 0 || S <= 0 || H <= 0 || D <= 0 || (D & 1) != 0) return -1;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     int total_rows = B * S * H;
     int blocks = (total_rows + 3) / 4;
     if (D == 128) {
         fused_rmsnorm_rope_3d_bshd_d128_bf16_kernel<<<blocks, 128, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(x),
-            reinterpret_cast<const __nv_bfloat16*>(w),
-            reinterpret_cast<const __nv_bfloat16*>(cos_ptr),
-            reinterpret_cast<const __nv_bfloat16*>(sin_ptr),
-            reinterpret_cast<__nv_bfloat16*>(out),
-            total_rows, S, H, x_row_stride, x_col_offset, eps
-        );
+            reinterpret_cast<const __nv_bfloat16*>(x), reinterpret_cast<const __nv_bfloat16*>(w),
+            reinterpret_cast<const __nv_bfloat16*>(cos_ptr), reinterpret_cast<const __nv_bfloat16*>(sin_ptr),
+            reinterpret_cast<__nv_bfloat16*>(out), total_rows, S, H, x_row_stride, x_col_offset, eps);
     } else {
         fused_rmsnorm_rope_3d_bshd_generic_bf16_kernel<<<blocks, 128, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(x),
-            reinterpret_cast<const __nv_bfloat16*>(w),
-            reinterpret_cast<const __nv_bfloat16*>(cos_ptr),
-            reinterpret_cast<const __nv_bfloat16*>(sin_ptr),
-            reinterpret_cast<__nv_bfloat16*>(out),
-            total_rows, S, H, D, x_row_stride, x_col_offset, eps
-        );
+            reinterpret_cast<const __nv_bfloat16*>(x), reinterpret_cast<const __nv_bfloat16*>(w),
+            reinterpret_cast<const __nv_bfloat16*>(cos_ptr), reinterpret_cast<const __nv_bfloat16*>(sin_ptr),
+            reinterpret_cast<__nv_bfloat16*>(out), total_rows, S, H, D, x_row_stride, x_col_offset, eps);
     }
     return static_cast<int>(cudaGetLastError());
 }
 
-int anima_gelu_nvfp4_linear_bf16(
-    const void* x_bf16,
-    const void* w_fp4,
-    const void* w_scale_blocked,
-    float w_scale_2,
-    void* y_bf16,
-    int M,
-    int N,
-    int K,
-    void* stream_ptr
-) {
+int anima_gelu_nvfp4_linear_bf16(const void* x_bf16, const void* w_fp4, const void* w_scale_blocked, float w_scale_2,
+                                 void* y_bf16, int M, int N, int K, void* stream_ptr) {
     if ((K % 16) != 0 || (N % 16) != 0) return -1;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     DeviceState& st = get_state();
@@ -2644,78 +2144,33 @@ int anima_gelu_nvfp4_linear_bf16(
     if (d_pair && !is_first) {
         cudaMemsetAsync(d_pair + 1, 0, sizeof(float), stream);
         gelu_to_nvfp4_blocked_kernel<<<blocks, threads, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(x_bf16),
-            d_pair,
-            st.x_q,
-            st.x_scale,
-            w_scale_2,
-            st.alpha_buf,
-            DELAYED_HEADROOM,
-            1,
-            d_pair + 1,
-            M, M_pad, K, scale_cols, scale_cols_pad, n_cb
-        );
+            reinterpret_cast<const __nv_bfloat16*>(x_bf16), d_pair, st.x_q, st.x_scale, w_scale_2, st.alpha_buf,
+            DELAYED_HEADROOM, 1, d_pair + 1, M, M_pad, K, scale_cols, scale_cols_pad, n_cb);
         cudaMemcpyAsync(d_pair, d_pair + 1, sizeof(float), cudaMemcpyDeviceToDevice, stream);
     } else {
         cudaMemsetAsync(st.amax_buf, 0, sizeof(float), stream);
         size_t n_elems = static_cast<size_t>(M) * K;
         int amax_blocks = static_cast<int>(min(static_cast<size_t>(256), ((n_elems >> 3) + 255) / 256));
         if (amax_blocks < 1) amax_blocks = 1;
-        compute_gelu_amax_bf16_kernel<<<amax_blocks, 256, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(x_bf16),
-            n_elems,
-            st.amax_buf
-        );
+        compute_gelu_amax_bf16_kernel<<<amax_blocks, 256, 0, stream>>>(reinterpret_cast<const __nv_bfloat16*>(x_bf16),
+                                                                       n_elems, st.amax_buf);
         gelu_to_nvfp4_blocked_kernel<<<blocks, threads, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(x_bf16),
-            st.amax_buf,
-            st.x_q,
-            st.x_scale,
-            w_scale_2,
-            st.alpha_buf,
-            1.0f,
-            0,
-            d_pair ? (d_pair + 1) : nullptr,
-            M, M_pad, K, scale_cols, scale_cols_pad, n_cb
-        );
+            reinterpret_cast<const __nv_bfloat16*>(x_bf16), st.amax_buf, st.x_q, st.x_scale, w_scale_2, st.alpha_buf,
+            1.0f, 0, d_pair ? (d_pair + 1) : nullptr, M, M_pad, K, scale_cols, scale_cols_pad, n_cb);
         if (d_pair) {
             // Note: next_amax already holds exact post-GELU amax from the full pass above.
             cudaMemcpyAsync(d_pair, d_pair + 1, sizeof(float), cudaMemcpyDeviceToDevice, stream);
         }
     }
 
-    return run_block_scaled_matmul(
-        st,
-        CUDA_R_4F_E2M1,
-        CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3,
-        w_fp4,
-        w_scale_blocked,
-        st.x_q,
-        st.x_scale,
-        y_bf16,
-        M, M_pad, N, K,
-        st.alpha_buf,
-        CUBLASLT_POINTER_MODE_DEVICE,
-        stream
-    );
+    return run_block_scaled_matmul(st, CUDA_R_4F_E2M1, CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3, w_fp4, w_scale_blocked,
+                                   st.x_q, st.x_scale, y_bf16, M, M_pad, N, K, st.alpha_buf,
+                                   CUBLASLT_POINTER_MODE_DEVICE, stream);
 }
 
-static int run_adaln_to_scratch_nvfp4(
-    DeviceState& st,
-    const void* x,
-    const void* scale,
-    const void* shift,
-    int G,
-    int S,
-    int K,
-    int mod_stride,
-    float eps,
-    float w_scale_2,
-    float* out_alpha,
-    int* out_M,
-    int* out_M_pad,
-    cudaStream_t stream
-) {
+static int run_adaln_to_scratch_nvfp4(DeviceState& st, const void* x, const void* scale, const void* shift, int G,
+                                      int S, int K, int mod_stride, float eps, float w_scale_2, float* out_alpha,
+                                      int* out_M, int* out_M_pad, cudaStream_t stream) {
     int M = G * S;
     int M_pad = ((M + 127) / 128) * 128;
     int scale_cols = K / 16;
@@ -2730,60 +2185,30 @@ static int run_adaln_to_scratch_nvfp4(
     cudaMemsetAsync(st.amax_buf, 0, sizeof(float), stream);
     if (K == 2048 && (mod_stride & 7) == 0) {
         adaln_stats_and_amax_d2048_kernel<<<M, 256, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(x),
-            reinterpret_cast<const __nv_bfloat16*>(scale),
-            reinterpret_cast<const __nv_bfloat16*>(shift),
-            st.adaln_stats,
-            st.amax_buf,
-            S, mod_stride, eps
-        );
+            reinterpret_cast<const __nv_bfloat16*>(x), reinterpret_cast<const __nv_bfloat16*>(scale),
+            reinterpret_cast<const __nv_bfloat16*>(shift), st.adaln_stats, st.amax_buf, S, mod_stride, eps);
     } else {
         adaln_stats_and_amax_kernel<<<M, 256, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(x),
-            reinterpret_cast<const __nv_bfloat16*>(scale),
-            reinterpret_cast<const __nv_bfloat16*>(shift),
-            st.adaln_stats,
-            st.amax_buf,
-            S, K, mod_stride, eps
-        );
+            reinterpret_cast<const __nv_bfloat16*>(x), reinterpret_cast<const __nv_bfloat16*>(scale),
+            reinterpret_cast<const __nv_bfloat16*>(shift), st.adaln_stats, st.amax_buf, S, K, mod_stride, eps);
     }
 
     int total_groups = M_pad * scale_cols_pad;
     int threads = 256;
     int blocks = (total_groups + threads - 1) / threads;
     adaln_to_nvfp4_blocked_kernel<<<blocks, threads, 0, stream>>>(
-        reinterpret_cast<const __nv_bfloat16*>(x),
-        reinterpret_cast<const __nv_bfloat16*>(scale),
-        reinterpret_cast<const __nv_bfloat16*>(shift),
-        st.adaln_stats,
-        st.amax_buf,
-        st.x_q,
-        st.x_scale,
-        w_scale_2,
-        out_alpha,
-        M, M_pad, S, K, mod_stride, scale_cols, scale_cols_pad, n_cb
-    );
+        reinterpret_cast<const __nv_bfloat16*>(x), reinterpret_cast<const __nv_bfloat16*>(scale),
+        reinterpret_cast<const __nv_bfloat16*>(shift), st.adaln_stats, st.amax_buf, st.x_q, st.x_scale, w_scale_2,
+        out_alpha, M, M_pad, S, K, mod_stride, scale_cols, scale_cols_pad, n_cb);
 
     *out_M = M;
     *out_M_pad = M_pad;
     return 0;
 }
 
-int anima_adaln_nvfp4_linear_bf16(
-    const void* x,
-    const void* scale,
-    const void* shift,
-    const void* w_fp4,
-    const void* w_scale_blocked,
-    float w_scale_2,
-    void* y_bf16,
-    int G,
-    int S,
-    int N,
-    int K,
-    float eps,
-    void* stream_ptr
-) {
+int anima_adaln_nvfp4_linear_bf16(const void* x, const void* scale, const void* shift, const void* w_fp4,
+                                  const void* w_scale_blocked, float w_scale_2, void* y_bf16, int G, int S, int N,
+                                  int K, float eps, void* stream_ptr) {
     if (G <= 0 || S <= 0 || (K % 16) != 0 || (N % 16) != 0) return -1;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     DeviceState& st = get_state();
@@ -2791,42 +2216,18 @@ int anima_adaln_nvfp4_linear_bf16(
     if (!st.ensure_init()) return -2;
 
     int M = 0, M_pad = 0;
-    int rc = run_adaln_to_scratch_nvfp4(
-        st, x, scale, shift, G, S, K, K, eps, w_scale_2, st.alpha_buf, &M, &M_pad, stream
-    );
+    int rc =
+        run_adaln_to_scratch_nvfp4(st, x, scale, shift, G, S, K, K, eps, w_scale_2, st.alpha_buf, &M, &M_pad, stream);
     if (rc != 0) return rc;
 
-    return run_block_scaled_matmul(
-        st,
-        CUDA_R_4F_E2M1,
-        CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3,
-        w_fp4,
-        w_scale_blocked,
-        st.x_q,
-        st.x_scale,
-        y_bf16,
-        M, M_pad, N, K,
-        st.alpha_buf,
-        CUBLASLT_POINTER_MODE_DEVICE,
-        stream
-    );
+    return run_block_scaled_matmul(st, CUDA_R_4F_E2M1, CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3, w_fp4, w_scale_blocked,
+                                   st.x_q, st.x_scale, y_bf16, M, M_pad, N, K, st.alpha_buf,
+                                   CUBLASLT_POINTER_MODE_DEVICE, stream);
 }
 
-int anima_adaln_nvfp4_linear_packed_bf16(
-    const void* x,
-    const void* mod_sum,
-    const void* w_fp4,
-    const void* w_scale_blocked,
-    float w_scale_2,
-    void* y_bf16,
-    int G,
-    int S,
-    int N,
-    int K,
-    int mod_stride,
-    float eps,
-    void* stream_ptr
-) {
+int anima_adaln_nvfp4_linear_packed_bf16(const void* x, const void* mod_sum, const void* w_fp4,
+                                         const void* w_scale_blocked, float w_scale_2, void* y_bf16, int G, int S,
+                                         int N, int K, int mod_stride, float eps, void* stream_ptr) {
     if (G <= 0 || S <= 0 || (K % 16) != 0 || (N % 16) != 0 || mod_stride < 2 * K) return -1;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     DeviceState& st = get_state();
@@ -2850,106 +2251,43 @@ int anima_adaln_nvfp4_linear_packed_bf16(
         if (d_pair && !is_first) {
             cudaMemsetAsync(d_pair + 1, 0, sizeof(float), stream);
             adaln_to_nvfp4_d2048_singlepass_kernel<<<M_pad, 256, 0, stream>>>(
-                reinterpret_cast<const __nv_bfloat16*>(x),
-                reinterpret_cast<const __nv_bfloat16*>(mod_sum),
-                d_pair,
-                d_pair + 1,
-                st.x_q,
-                st.x_scale,
-                w_scale_2,
-                st.alpha_buf,
-                DELAYED_HEADROOM,
-                M, S, mod_stride, n_cb, eps
-            );
+                reinterpret_cast<const __nv_bfloat16*>(x), reinterpret_cast<const __nv_bfloat16*>(mod_sum), d_pair,
+                d_pair + 1, st.x_q, st.x_scale, w_scale_2, st.alpha_buf, DELAYED_HEADROOM, M, S, mod_stride, n_cb, eps);
             cudaMemcpyAsync(d_pair, d_pair + 1, sizeof(float), cudaMemcpyDeviceToDevice, stream);
-            return run_block_scaled_matmul(
-                st,
-                CUDA_R_4F_E2M1,
-                CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3,
-                w_fp4,
-                w_scale_blocked,
-                st.x_q,
-                st.x_scale,
-                y_bf16,
-                M, M_pad, N, K,
-                st.alpha_buf,
-                CUBLASLT_POINTER_MODE_DEVICE,
-                stream
-            );
+            return run_block_scaled_matmul(st, CUDA_R_4F_E2M1, CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3, w_fp4,
+                                           w_scale_blocked, st.x_q, st.x_scale, y_bf16, M, M_pad, N, K, st.alpha_buf,
+                                           CUBLASLT_POINTER_MODE_DEVICE, stream);
         }
         const auto* shift = reinterpret_cast<const __nv_bfloat16*>(mod_sum);
         const auto* scale = shift + K;
         int m_out = 0, mp_out = 0;
-        int rc = run_adaln_to_scratch_nvfp4(
-            st, x, scale, shift, G, S, K, mod_stride, eps, w_scale_2, st.alpha_buf, &m_out, &mp_out, stream
-        );
+        int rc = run_adaln_to_scratch_nvfp4(st, x, scale, shift, G, S, K, mod_stride, eps, w_scale_2, st.alpha_buf,
+                                            &m_out, &mp_out, stream);
         if (rc != 0) return rc;
         if (d_pair) {
             cudaMemcpyAsync(d_pair, st.amax_buf, sizeof(float), cudaMemcpyDeviceToDevice, stream);
         }
-        return run_block_scaled_matmul(
-            st,
-            CUDA_R_4F_E2M1,
-            CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3,
-            w_fp4,
-            w_scale_blocked,
-            st.x_q,
-            st.x_scale,
-            y_bf16,
-            m_out, mp_out, N, K,
-            st.alpha_buf,
-            CUBLASLT_POINTER_MODE_DEVICE,
-            stream
-        );
+        return run_block_scaled_matmul(st, CUDA_R_4F_E2M1, CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3, w_fp4,
+                                       w_scale_blocked, st.x_q, st.x_scale, y_bf16, m_out, mp_out, N, K, st.alpha_buf,
+                                       CUBLASLT_POINTER_MODE_DEVICE, stream);
     }
 
     const auto* shift = reinterpret_cast<const __nv_bfloat16*>(mod_sum);
     const auto* scale = shift + K;
     int m_out = 0, mp_out = 0;
-    int rc = run_adaln_to_scratch_nvfp4(
-        st, x, scale, shift, G, S, K, mod_stride, eps, w_scale_2, st.alpha_buf, &m_out, &mp_out, stream
-    );
+    int rc = run_adaln_to_scratch_nvfp4(st, x, scale, shift, G, S, K, mod_stride, eps, w_scale_2, st.alpha_buf, &m_out,
+                                        &mp_out, stream);
     if (rc != 0) return rc;
 
-    return run_block_scaled_matmul(
-        st,
-        CUDA_R_4F_E2M1,
-        CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3,
-        w_fp4,
-        w_scale_blocked,
-        st.x_q,
-        st.x_scale,
-        y_bf16,
-        m_out, mp_out, N, K,
-        st.alpha_buf,
-        CUBLASLT_POINTER_MODE_DEVICE,
-        stream
-    );
+    return run_block_scaled_matmul(st, CUDA_R_4F_E2M1, CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3, w_fp4, w_scale_blocked,
+                                   st.x_q, st.x_scale, y_bf16, m_out, mp_out, N, K, st.alpha_buf,
+                                   CUBLASLT_POINTER_MODE_DEVICE, stream);
 }
 
-int anima_adaln_nvfp4_qkv_bf16(
-    const void* x,
-    const void* scale,
-    const void* shift,
-    const void* wq,
-    const void* wqs,
-    float s2q,
-    const void* wk,
-    const void* wks,
-    float s2k,
-    const void* wv,
-    const void* wvs,
-    float s2v,
-    void* out_q,
-    void* out_k,
-    void* out_v,
-    int G,
-    int S,
-    int N,
-    int K,
-    float eps,
-    void* stream_ptr
-) {
+int anima_adaln_nvfp4_qkv_bf16(const void* x, const void* scale, const void* shift, const void* wq, const void* wqs,
+                               float s2q, const void* wk, const void* wks, float s2k, const void* wv, const void* wvs,
+                               float s2v, void* out_q, void* out_k, void* out_v, int G, int S, int N, int K, float eps,
+                               void* stream_ptr) {
     if (G <= 0 || S <= 0 || (K % 16) != 0 || (N % 16) != 0) return -1;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     DeviceState& st = get_state();
@@ -2957,9 +2295,7 @@ int anima_adaln_nvfp4_qkv_bf16(
     if (!st.ensure_init()) return -2;
 
     int M = 0, M_pad = 0;
-    int rc = run_adaln_to_scratch_nvfp4(
-        st, x, scale, shift, G, S, K, K, eps, 1.0f, nullptr, &M, &M_pad, stream
-    );
+    int rc = run_adaln_to_scratch_nvfp4(st, x, scale, shift, G, S, K, K, eps, 1.0f, nullptr, &M, &M_pad, stream);
     if (rc != 0) return rc;
 
     const void* ws[3] = {wq, wk, wv};
@@ -2968,48 +2304,18 @@ int anima_adaln_nvfp4_qkv_bf16(
     void* outs[3] = {out_q, out_k, out_v};
     for (int i = 0; i < 3; ++i) {
         compute_nvfp4_alpha_kernel<<<1, 1, 0, stream>>>(st.amax_buf, s2s[i], st.alpha_buf);
-        rc = run_block_scaled_matmul(
-            st,
-            CUDA_R_4F_E2M1,
-            CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3,
-            ws[i],
-            wss[i],
-            st.x_q,
-            st.x_scale,
-            outs[i],
-            M, M_pad, N, K,
-            st.alpha_buf,
-            CUBLASLT_POINTER_MODE_DEVICE,
-            stream
-        );
+        rc = run_block_scaled_matmul(st, CUDA_R_4F_E2M1, CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3, ws[i], wss[i],
+                                     st.x_q, st.x_scale, outs[i], M, M_pad, N, K, st.alpha_buf,
+                                     CUBLASLT_POINTER_MODE_DEVICE, stream);
         if (rc != 0) return rc;
     }
     return 0;
 }
 
-int anima_adaln_nvfp4_qkv_packed_bf16(
-    const void* x,
-    const void* mod_sum,
-    const void* wq,
-    const void* wqs,
-    float s2q,
-    const void* wk,
-    const void* wks,
-    float s2k,
-    const void* wv,
-    const void* wvs,
-    float s2v,
-    void* out_q,
-    void* out_k,
-    void* out_v,
-    int G,
-    int S,
-    int N,
-    int K,
-    int mod_stride,
-    float eps,
-    void* stream_ptr
-) {
+int anima_adaln_nvfp4_qkv_packed_bf16(const void* x, const void* mod_sum, const void* wq, const void* wqs, float s2q,
+                                      const void* wk, const void* wks, float s2k, const void* wv, const void* wvs,
+                                      float s2v, void* out_q, void* out_k, void* out_v, int G, int S, int N, int K,
+                                      int mod_stride, float eps, void* stream_ptr) {
     if (G <= 0 || S <= 0 || (K % 16) != 0 || (N % 16) != 0 || mod_stride < 2 * K) return -1;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     DeviceState& st = get_state();
@@ -3019,9 +2325,8 @@ int anima_adaln_nvfp4_qkv_packed_bf16(
     const auto* shift = reinterpret_cast<const __nv_bfloat16*>(mod_sum);
     const auto* scale = shift + K;
     int M = 0, M_pad = 0;
-    int rc = run_adaln_to_scratch_nvfp4(
-        st, x, scale, shift, G, S, K, mod_stride, eps, 1.0f, nullptr, &M, &M_pad, stream
-    );
+    int rc =
+        run_adaln_to_scratch_nvfp4(st, x, scale, shift, G, S, K, mod_stride, eps, 1.0f, nullptr, &M, &M_pad, stream);
     if (rc != 0) return rc;
 
     const void* ws[3] = {wq, wk, wv};
@@ -3030,20 +2335,9 @@ int anima_adaln_nvfp4_qkv_packed_bf16(
     void* outs[3] = {out_q, out_k, out_v};
     for (int i = 0; i < 3; ++i) {
         compute_nvfp4_alpha_kernel<<<1, 1, 0, stream>>>(st.amax_buf, s2s[i], st.alpha_buf);
-        rc = run_block_scaled_matmul(
-            st,
-            CUDA_R_4F_E2M1,
-            CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3,
-            ws[i],
-            wss[i],
-            st.x_q,
-            st.x_scale,
-            outs[i],
-            M, M_pad, N, K,
-            st.alpha_buf,
-            CUBLASLT_POINTER_MODE_DEVICE,
-            stream
-        );
+        rc = run_block_scaled_matmul(st, CUDA_R_4F_E2M1, CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3, ws[i], wss[i],
+                                     st.x_q, st.x_scale, outs[i], M, M_pad, N, K, st.alpha_buf,
+                                     CUBLASLT_POINTER_MODE_DEVICE, stream);
         if (rc != 0) return rc;
     }
     return 0;
@@ -3057,15 +2351,9 @@ int anima_adaln_nvfp4_qkv_packed_bf16(
 // Coalesced NCHW layout: x, out [B, C, HW], gamma [C].
 // ============================================================================
 template <bool APPLY_SILU>
-__global__ void fused_channel_rmsnorm_bf16_vec_kernel(
-    const __nv_bfloat162* __restrict__ x,
-    const __nv_bfloat16* __restrict__ gamma,
-    __nv_bfloat162* __restrict__ out,
-    int B,
-    int C,
-    int HW2,
-    float scale_c
-) {
+__global__ void
+fused_channel_rmsnorm_bf16_vec_kernel(const __nv_bfloat162* __restrict__ x, const __nv_bfloat16* __restrict__ gamma,
+                                      __nv_bfloat162* __restrict__ out, int B, int C, int HW2, float scale_c) {
     __shared__ float s_gamma[512];
     const bool use_smem = (C <= 512);
     if (use_smem) {
@@ -3108,15 +2396,9 @@ __global__ void fused_channel_rmsnorm_bf16_vec_kernel(
 }
 
 template <bool APPLY_SILU>
-__global__ void fused_channel_rmsnorm_bf16_scalar_kernel(
-    const __nv_bfloat16* __restrict__ x,
-    const __nv_bfloat16* __restrict__ gamma,
-    __nv_bfloat16* __restrict__ out,
-    int B,
-    int C,
-    int HW,
-    float scale_c
-) {
+__global__ void
+fused_channel_rmsnorm_bf16_scalar_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ gamma,
+                                         __nv_bfloat16* __restrict__ out, int B, int C, int HW, float scale_c) {
     __shared__ float s_gamma[512];
     const bool use_smem = (C <= 512);
     if (use_smem) {
@@ -3153,16 +2435,8 @@ __global__ void fused_channel_rmsnorm_bf16_scalar_kernel(
     }
 }
 
-extern "C" int anima_fused_channel_rmsnorm_bf16(
-    const void* x,
-    const void* gamma,
-    void* out,
-    int B,
-    int C,
-    int HW,
-    int apply_silu,
-    void* stream_ptr
-) {
+extern "C" int anima_fused_channel_rmsnorm_bf16(const void* x, const void* gamma, void* out, int B, int C, int HW,
+                                                int apply_silu, void* stream_ptr) {
     if (B <= 0 || C <= 0 || HW <= 0) return -1;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     float scale_c = sqrtf(static_cast<float>(C));
@@ -3173,35 +2447,23 @@ extern "C" int anima_fused_channel_rmsnorm_bf16(
         dim3 grid((HW2 + threads - 1) / threads, B);
         if (apply_silu) {
             fused_channel_rmsnorm_bf16_vec_kernel<true><<<grid, threads, 0, stream>>>(
-                reinterpret_cast<const __nv_bfloat162*>(x),
-                reinterpret_cast<const __nv_bfloat16*>(gamma),
-                reinterpret_cast<__nv_bfloat162*>(out),
-                B, C, HW2, scale_c
-            );
+                reinterpret_cast<const __nv_bfloat162*>(x), reinterpret_cast<const __nv_bfloat16*>(gamma),
+                reinterpret_cast<__nv_bfloat162*>(out), B, C, HW2, scale_c);
         } else {
             fused_channel_rmsnorm_bf16_vec_kernel<false><<<grid, threads, 0, stream>>>(
-                reinterpret_cast<const __nv_bfloat162*>(x),
-                reinterpret_cast<const __nv_bfloat16*>(gamma),
-                reinterpret_cast<__nv_bfloat162*>(out),
-                B, C, HW2, scale_c
-            );
+                reinterpret_cast<const __nv_bfloat162*>(x), reinterpret_cast<const __nv_bfloat16*>(gamma),
+                reinterpret_cast<__nv_bfloat162*>(out), B, C, HW2, scale_c);
         }
     } else {
         dim3 grid((HW + threads - 1) / threads, B);
         if (apply_silu) {
             fused_channel_rmsnorm_bf16_scalar_kernel<true><<<grid, threads, 0, stream>>>(
-                reinterpret_cast<const __nv_bfloat16*>(x),
-                reinterpret_cast<const __nv_bfloat16*>(gamma),
-                reinterpret_cast<__nv_bfloat16*>(out),
-                B, C, HW, scale_c
-            );
+                reinterpret_cast<const __nv_bfloat16*>(x), reinterpret_cast<const __nv_bfloat16*>(gamma),
+                reinterpret_cast<__nv_bfloat16*>(out), B, C, HW, scale_c);
         } else {
             fused_channel_rmsnorm_bf16_scalar_kernel<false><<<grid, threads, 0, stream>>>(
-                reinterpret_cast<const __nv_bfloat16*>(x),
-                reinterpret_cast<const __nv_bfloat16*>(gamma),
-                reinterpret_cast<__nv_bfloat16*>(out),
-                B, C, HW, scale_c
-            );
+                reinterpret_cast<const __nv_bfloat16*>(x), reinterpret_cast<const __nv_bfloat16*>(gamma),
+                reinterpret_cast<__nv_bfloat16*>(out), B, C, HW, scale_c);
         }
     }
     return static_cast<int>(cudaGetLastError());
@@ -3210,18 +2472,13 @@ extern "C" int anima_fused_channel_rmsnorm_bf16(
 // ============================================================================
 // Fused ResidualGate + Next AdaLN (eliminates [B, S, D] HBM round-trip)
 // ============================================================================
-__global__ void fused_residual_gate_adaln_d2048_bf16_kernel(
-    const __nv_bfloat16* __restrict__ x,
-    const __nv_bfloat16* __restrict__ y,
-    const __nv_bfloat16* __restrict__ mod_prev,
-    const __nv_bfloat16* __restrict__ mod_next,
-    __nv_bfloat16* __restrict__ out_x,
-    __nv_bfloat16* __restrict__ out_norm,
-    int S,
-    int mod_prev_stride,
-    int mod_next_stride,
-    float eps
-) {
+__global__ void fused_residual_gate_adaln_d2048_bf16_kernel(const __nv_bfloat16* __restrict__ x,
+                                                            const __nv_bfloat16* __restrict__ y,
+                                                            const __nv_bfloat16* __restrict__ mod_prev,
+                                                            const __nv_bfloat16* __restrict__ mod_next,
+                                                            __nv_bfloat16* __restrict__ out_x,
+                                                            __nv_bfloat16* __restrict__ out_norm, int S,
+                                                            int mod_prev_stride, int mod_next_stride, float eps) {
     __shared__ float smem[8];
     int row = blockIdx.x;
     int g = row / S;
@@ -3239,7 +2496,7 @@ __global__ void fused_residual_gate_adaln_d2048_bf16_kernel(
     float sum = 0.0f;
     uint4 oxv;
     __nv_bfloat162* oxp = reinterpret_cast<__nv_bfloat162*>(&oxv);
-    #pragma unroll
+#pragma unroll
     for (int i = 0; i < 4; ++i) {
         float2 xf = __bfloat1622float2(xp[i]);
         float2 yf = __bfloat1622float2(yp[i]);
@@ -3256,7 +2513,7 @@ __global__ void fused_residual_gate_adaln_d2048_bf16_kernel(
 
     float mean = block_reduce_sum_256(sum, smem) * (1.0f / 2048.0f);
     float sum_sq = 0.0f;
-    #pragma unroll
+#pragma unroll
     for (int i = 0; i < 8; ++i) {
         float c = vals[i] - mean;
         vals[i] = c;
@@ -3273,7 +2530,7 @@ __global__ void fused_residual_gate_adaln_d2048_bf16_kernel(
     const __nv_bfloat162* shp = reinterpret_cast<const __nv_bfloat162*>(&shv);
     uint4 ov;
     __nv_bfloat162* op = reinterpret_cast<__nv_bfloat162*>(&ov);
-    #pragma unroll
+#pragma unroll
     for (int i = 0; i < 4; ++i) {
         float2 scf = __bfloat1622float2(scp[i]);
         float2 shf = __bfloat1622float2(shp[i]);
@@ -3284,19 +2541,13 @@ __global__ void fused_residual_gate_adaln_d2048_bf16_kernel(
     reinterpret_cast<uint4*>(out_norm + row_off)[v] = ov;
 }
 
-__global__ void fused_residual_gate_adaln_generic_bf16_kernel(
-    const __nv_bfloat16* __restrict__ x,
-    const __nv_bfloat16* __restrict__ y,
-    const __nv_bfloat16* __restrict__ mod_prev,
-    const __nv_bfloat16* __restrict__ mod_next,
-    __nv_bfloat16* __restrict__ out_x,
-    __nv_bfloat16* __restrict__ out_norm,
-    int S,
-    int D,
-    int mod_prev_stride,
-    int mod_next_stride,
-    float eps
-) {
+__global__ void fused_residual_gate_adaln_generic_bf16_kernel(const __nv_bfloat16* __restrict__ x,
+                                                              const __nv_bfloat16* __restrict__ y,
+                                                              const __nv_bfloat16* __restrict__ mod_prev,
+                                                              const __nv_bfloat16* __restrict__ mod_next,
+                                                              __nv_bfloat16* __restrict__ out_x,
+                                                              __nv_bfloat16* __restrict__ out_norm, int S, int D,
+                                                              int mod_prev_stride, int mod_next_stride, float eps) {
     __shared__ float smem[8];
     int row = blockIdx.x;
     int g = row / S;
@@ -3330,18 +2581,10 @@ __global__ void fused_residual_gate_adaln_generic_bf16_kernel(
 }
 
 __global__ void residual_gate_adaln_stats_amax_d2048_kernel(
-    const __nv_bfloat16* __restrict__ x,
-    const __nv_bfloat16* __restrict__ y,
-    const __nv_bfloat16* __restrict__ mod_prev,
-    const __nv_bfloat16* __restrict__ mod_next,
-    __nv_bfloat16* __restrict__ out_x,
-    float* __restrict__ stats,
-    float* __restrict__ out_amax,
-    int S,
-    int mod_prev_stride,
-    int mod_next_stride,
-    float eps
-) {
+    const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ y,
+    const __nv_bfloat16* __restrict__ mod_prev, const __nv_bfloat16* __restrict__ mod_next,
+    __nv_bfloat16* __restrict__ out_x, float* __restrict__ stats, float* __restrict__ out_amax, int S,
+    int mod_prev_stride, int mod_next_stride, float eps) {
     __shared__ float smem[8];
     int row = blockIdx.x;
     int g = row / S;
@@ -3359,7 +2602,7 @@ __global__ void residual_gate_adaln_stats_amax_d2048_kernel(
     float sum = 0.0f;
     uint4 oxv;
     __nv_bfloat162* oxp = reinterpret_cast<__nv_bfloat162*>(&oxv);
-    #pragma unroll
+#pragma unroll
     for (int i = 0; i < 4; ++i) {
         float2 xf = __bfloat1622float2(xp[i]);
         float2 yf = __bfloat1622float2(yp[i]);
@@ -3374,7 +2617,7 @@ __global__ void residual_gate_adaln_stats_amax_d2048_kernel(
 
     float mean = block_reduce_sum_256(sum, smem) * (1.0f / 2048.0f);
     float sum_sq = 0.0f;
-    #pragma unroll
+#pragma unroll
     for (int i = 0; i < 8; ++i) {
         float c = vals[i] - mean;
         vals[i] = c;
@@ -3395,7 +2638,7 @@ __global__ void residual_gate_adaln_stats_amax_d2048_kernel(
     const __nv_bfloat162* scp = reinterpret_cast<const __nv_bfloat162*>(&scv);
     const __nv_bfloat162* shp = reinterpret_cast<const __nv_bfloat162*>(&shv);
     float local_max = 0.0f;
-    #pragma unroll
+#pragma unroll
     for (int i = 0; i < 4; ++i) {
         float2 scf = __bfloat1622float2(scp[i]);
         float2 shf = __bfloat1622float2(shp[i]);
@@ -3410,19 +2653,10 @@ __global__ void residual_gate_adaln_stats_amax_d2048_kernel(
 }
 
 __global__ void residual_gate_adaln_stats_amax_generic_kernel(
-    const __nv_bfloat16* __restrict__ x,
-    const __nv_bfloat16* __restrict__ y,
-    const __nv_bfloat16* __restrict__ mod_prev,
-    const __nv_bfloat16* __restrict__ mod_next,
-    __nv_bfloat16* __restrict__ out_x,
-    float* __restrict__ stats,
-    float* __restrict__ out_amax,
-    int S,
-    int D,
-    int mod_prev_stride,
-    int mod_next_stride,
-    float eps
-) {
+    const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ y,
+    const __nv_bfloat16* __restrict__ mod_prev, const __nv_bfloat16* __restrict__ mod_next,
+    __nv_bfloat16* __restrict__ out_x, float* __restrict__ stats, float* __restrict__ out_amax, int S, int D,
+    int mod_prev_stride, int mod_next_stride, float eps) {
     __shared__ float smem[8];
     int row = blockIdx.x;
     int g = row / S;
@@ -3465,67 +2699,35 @@ __global__ void residual_gate_adaln_stats_amax_generic_kernel(
     }
 }
 
-extern "C" int anima_residual_gate_adaln_layernorm_packed_bf16(
-    const void* x,
-    const void* y,
-    const void* mod_prev,
-    const void* mod_next,
-    void* out_x,
-    void* out_norm,
-    int G,
-    int S,
-    int D,
-    int mod_prev_stride,
-    int mod_next_stride,
-    float eps,
-    void* stream_ptr
-) {
+extern "C" int anima_residual_gate_adaln_layernorm_packed_bf16(const void* x, const void* y, const void* mod_prev,
+                                                               const void* mod_next, void* out_x, void* out_norm, int G,
+                                                               int S, int D, int mod_prev_stride, int mod_next_stride,
+                                                               float eps, void* stream_ptr) {
     if (G <= 0 || S <= 0 || D <= 0 || mod_prev_stride < 3 * D || mod_next_stride < 2 * D) return -1;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     int rows = G * S;
     if (D == 2048 && (mod_prev_stride & 7) == 0 && (mod_next_stride & 7) == 0) {
         fused_residual_gate_adaln_d2048_bf16_kernel<<<rows, 256, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(x),
-            reinterpret_cast<const __nv_bfloat16*>(y),
-            reinterpret_cast<const __nv_bfloat16*>(mod_prev),
-            reinterpret_cast<const __nv_bfloat16*>(mod_next),
-            reinterpret_cast<__nv_bfloat16*>(out_x),
-            reinterpret_cast<__nv_bfloat16*>(out_norm),
-            S, mod_prev_stride, mod_next_stride, eps
-        );
+            reinterpret_cast<const __nv_bfloat16*>(x), reinterpret_cast<const __nv_bfloat16*>(y),
+            reinterpret_cast<const __nv_bfloat16*>(mod_prev), reinterpret_cast<const __nv_bfloat16*>(mod_next),
+            reinterpret_cast<__nv_bfloat16*>(out_x), reinterpret_cast<__nv_bfloat16*>(out_norm), S, mod_prev_stride,
+            mod_next_stride, eps);
     } else {
         fused_residual_gate_adaln_generic_bf16_kernel<<<rows, 256, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(x),
-            reinterpret_cast<const __nv_bfloat16*>(y),
-            reinterpret_cast<const __nv_bfloat16*>(mod_prev),
-            reinterpret_cast<const __nv_bfloat16*>(mod_next),
-            reinterpret_cast<__nv_bfloat16*>(out_x),
-            reinterpret_cast<__nv_bfloat16*>(out_norm),
-            S, D, mod_prev_stride, mod_next_stride, eps
-        );
+            reinterpret_cast<const __nv_bfloat16*>(x), reinterpret_cast<const __nv_bfloat16*>(y),
+            reinterpret_cast<const __nv_bfloat16*>(mod_prev), reinterpret_cast<const __nv_bfloat16*>(mod_next),
+            reinterpret_cast<__nv_bfloat16*>(out_x), reinterpret_cast<__nv_bfloat16*>(out_norm), S, D, mod_prev_stride,
+            mod_next_stride, eps);
     }
     return static_cast<int>(cudaGetLastError());
 }
 
-extern "C" int anima_residual_gate_adaln_nvfp4_linear_packed_bf16(
-    const void* x,
-    const void* y,
-    const void* mod_prev,
-    const void* mod_next,
-    const void* w_fp4,
-    const void* w_scale_blocked,
-    float w_scale_2,
-    void* out_x,
-    void* out_lin,
-    int G,
-    int S,
-    int N,
-    int K,
-    int mod_prev_stride,
-    int mod_next_stride,
-    float eps,
-    void* stream_ptr
-) {
+extern "C" int anima_residual_gate_adaln_nvfp4_linear_packed_bf16(const void* x, const void* y, const void* mod_prev,
+                                                                  const void* mod_next, const void* w_fp4,
+                                                                  const void* w_scale_blocked, float w_scale_2,
+                                                                  void* out_x, void* out_lin, int G, int S, int N,
+                                                                  int K, int mod_prev_stride, int mod_next_stride,
+                                                                  float eps, void* stream_ptr) {
     if (G <= 0 || S <= 0 || (K % 16) != 0 || (N % 16) != 0 || mod_prev_stride < 3 * K || mod_next_stride < 2 * K) {
         return -1;
     }
@@ -3548,41 +2750,20 @@ extern "C" int anima_residual_gate_adaln_nvfp4_linear_packed_bf16(
     constexpr float DELAYED_HEADROOM = 1.15f;
     bool is_first = true;
     float* d_pair = (!exact_amax && K == 2048 && (mod_prev_stride & 7) == 0 && (mod_next_stride & 7) == 0)
-        ? st.get_or_create_delayed_amax(w_fp4, w_scale_2, &is_first)
-        : nullptr;
+                        ? st.get_or_create_delayed_amax(w_fp4, w_scale_2, &is_first)
+                        : nullptr;
 
     if (d_pair && !is_first) {
         cudaMemsetAsync(d_pair + 1, 0, sizeof(float), stream);
         residual_gate_adaln_to_nvfp4_d2048_singlepass_kernel<<<M_pad, 256, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(x),
-            reinterpret_cast<const __nv_bfloat16*>(y),
-            reinterpret_cast<const __nv_bfloat16*>(mod_prev),
-            reinterpret_cast<const __nv_bfloat16*>(mod_next),
-            d_pair,
-            d_pair + 1,
-            reinterpret_cast<__nv_bfloat16*>(out_x),
-            st.x_q,
-            st.x_scale,
-            w_scale_2,
-            st.alpha_buf,
-            DELAYED_HEADROOM,
-            M, S, mod_prev_stride, mod_next_stride, n_cb, eps
-        );
+            reinterpret_cast<const __nv_bfloat16*>(x), reinterpret_cast<const __nv_bfloat16*>(y),
+            reinterpret_cast<const __nv_bfloat16*>(mod_prev), reinterpret_cast<const __nv_bfloat16*>(mod_next), d_pair,
+            d_pair + 1, reinterpret_cast<__nv_bfloat16*>(out_x), st.x_q, st.x_scale, w_scale_2, st.alpha_buf,
+            DELAYED_HEADROOM, M, S, mod_prev_stride, mod_next_stride, n_cb, eps);
         cudaMemcpyAsync(d_pair, d_pair + 1, sizeof(float), cudaMemcpyDeviceToDevice, stream);
-        return run_block_scaled_matmul(
-            st,
-            CUDA_R_4F_E2M1,
-            CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3,
-            w_fp4,
-            w_scale_blocked,
-            st.x_q,
-            st.x_scale,
-            out_lin,
-            M, M_pad, N, K,
-            st.alpha_buf,
-            CUBLASLT_POINTER_MODE_DEVICE,
-            stream
-        );
+        return run_block_scaled_matmul(st, CUDA_R_4F_E2M1, CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3, w_fp4,
+                                       w_scale_blocked, st.x_q, st.x_scale, out_lin, M, M_pad, N, K, st.alpha_buf,
+                                       CUBLASLT_POINTER_MODE_DEVICE, stream);
     }
 
     if (!st.ensure_adaln_stats(static_cast<size_t>(M) * 2)) return -5;
@@ -3590,26 +2771,16 @@ extern "C" int anima_residual_gate_adaln_nvfp4_linear_packed_bf16(
     cudaMemsetAsync(st.amax_buf, 0, sizeof(float), stream);
     if (K == 2048 && (mod_prev_stride & 7) == 0 && (mod_next_stride & 7) == 0) {
         residual_gate_adaln_stats_amax_d2048_kernel<<<M, 256, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(x),
-            reinterpret_cast<const __nv_bfloat16*>(y),
-            reinterpret_cast<const __nv_bfloat16*>(mod_prev),
-            reinterpret_cast<const __nv_bfloat16*>(mod_next),
-            reinterpret_cast<__nv_bfloat16*>(out_x),
-            st.adaln_stats,
-            st.amax_buf,
-            S, mod_prev_stride, mod_next_stride, eps
-        );
+            reinterpret_cast<const __nv_bfloat16*>(x), reinterpret_cast<const __nv_bfloat16*>(y),
+            reinterpret_cast<const __nv_bfloat16*>(mod_prev), reinterpret_cast<const __nv_bfloat16*>(mod_next),
+            reinterpret_cast<__nv_bfloat16*>(out_x), st.adaln_stats, st.amax_buf, S, mod_prev_stride, mod_next_stride,
+            eps);
     } else {
         residual_gate_adaln_stats_amax_generic_kernel<<<M, 256, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(x),
-            reinterpret_cast<const __nv_bfloat16*>(y),
-            reinterpret_cast<const __nv_bfloat16*>(mod_prev),
-            reinterpret_cast<const __nv_bfloat16*>(mod_next),
-            reinterpret_cast<__nv_bfloat16*>(out_x),
-            st.adaln_stats,
-            st.amax_buf,
-            S, K, mod_prev_stride, mod_next_stride, eps
-        );
+            reinterpret_cast<const __nv_bfloat16*>(x), reinterpret_cast<const __nv_bfloat16*>(y),
+            reinterpret_cast<const __nv_bfloat16*>(mod_prev), reinterpret_cast<const __nv_bfloat16*>(mod_next),
+            reinterpret_cast<__nv_bfloat16*>(out_x), st.adaln_stats, st.amax_buf, S, K, mod_prev_stride,
+            mod_next_stride, eps);
     }
 
     const auto* shift = reinterpret_cast<const __nv_bfloat16*>(mod_next);
@@ -3618,47 +2789,22 @@ extern "C" int anima_residual_gate_adaln_nvfp4_linear_packed_bf16(
     int threads = 256;
     int blocks = (total_groups + threads - 1) / threads;
     adaln_to_nvfp4_blocked_kernel<<<blocks, threads, 0, stream>>>(
-        reinterpret_cast<const __nv_bfloat16*>(out_x),
-        scale,
-        shift,
-        st.adaln_stats,
-        st.amax_buf,
-        st.x_q,
-        st.x_scale,
-        w_scale_2,
-        st.alpha_buf,
-        M, M_pad, S, K, mod_next_stride, scale_cols, scale_cols_pad, n_cb
-    );
+        reinterpret_cast<const __nv_bfloat16*>(out_x), scale, shift, st.adaln_stats, st.amax_buf, st.x_q, st.x_scale,
+        w_scale_2, st.alpha_buf, M, M_pad, S, K, mod_next_stride, scale_cols, scale_cols_pad, n_cb);
     if (d_pair) {
         cudaMemcpyAsync(d_pair, st.amax_buf, sizeof(float), cudaMemcpyDeviceToDevice, stream);
     }
 
-    return run_block_scaled_matmul(
-        st,
-        CUDA_R_4F_E2M1,
-        CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3,
-        w_fp4,
-        w_scale_blocked,
-        st.x_q,
-        st.x_scale,
-        out_lin,
-        M, M_pad, N, K,
-        st.alpha_buf,
-        CUBLASLT_POINTER_MODE_DEVICE,
-        stream
-    );
+    return run_block_scaled_matmul(st, CUDA_R_4F_E2M1, CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3, w_fp4, w_scale_blocked,
+                                   st.x_q, st.x_scale, out_lin, M, M_pad, N, K, st.alpha_buf,
+                                   CUBLASLT_POINTER_MODE_DEVICE, stream);
 }
 
 // ============================================================================
 // VAE GPU Postprocess: NCHW BF16 [-1, 1] -> NHWC U8 [0, 255]
 // ============================================================================
-__global__ void vae_nchw_bf16_to_nhwc_u8_kernel(
-    const __nv_bfloat16* __restrict__ in_nchw,
-    uint8_t* __restrict__ out_nhwc,
-    int B,
-    int H,
-    int W
-) {
+__global__ void vae_nchw_bf16_to_nhwc_u8_kernel(const __nv_bfloat16* __restrict__ in_nchw,
+                                                uint8_t* __restrict__ out_nhwc, int B, int H, int W) {
     int hw = H * W;
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     int total = B * hw;
@@ -3667,7 +2813,7 @@ __global__ void vae_nchw_bf16_to_nhwc_u8_kernel(
     int p = idx % hw;
     size_t base = static_cast<size_t>(b) * 3 * hw + p;
     size_t out_base = static_cast<size_t>(idx) * 3;
-    #pragma unroll
+#pragma unroll
     for (int c = 0; c < 3; ++c) {
         float v = (__bfloat162float(in_nchw[base + static_cast<size_t>(c) * hw]) + 1.0f) * 0.5f;
         v = fminf(fmaxf(v, 0.0f), 1.0f);
@@ -3675,48 +2821,34 @@ __global__ void vae_nchw_bf16_to_nhwc_u8_kernel(
     }
 }
 
-extern "C" int anima_vae_nchw_to_rgb_u8(
-    const void* in_nchw_bf16,
-    void* out_nhwc_u8,
-    int B,
-    int H,
-    int W,
-    void* stream_ptr
-) {
+extern "C" int anima_vae_nchw_to_rgb_u8(const void* in_nchw_bf16, void* out_nhwc_u8, int B, int H, int W,
+                                        void* stream_ptr) {
     if (B <= 0 || H <= 0 || W <= 0) return -1;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     int total = B * H * W;
     int threads = 256;
     int blocks = (total + threads - 1) / threads;
     vae_nchw_bf16_to_nhwc_u8_kernel<<<blocks, threads, 0, stream>>>(
-        reinterpret_cast<const __nv_bfloat16*>(in_nchw_bf16),
-        reinterpret_cast<uint8_t*>(out_nhwc_u8),
-        B, H, W
-    );
+        reinterpret_cast<const __nv_bfloat16*>(in_nchw_bf16), reinterpret_cast<uint8_t*>(out_nhwc_u8), B, H, W);
     return static_cast<int>(cudaGetLastError());
 }
 
 // ============================================================================
 // Vectorized GPU FP8 E4M3 scale rescaling (zero DtoH/HtoD sync on NVFP4 QKV fusion)
 // ============================================================================
-__global__ void rescale_fp8_e4m3_u8_kernel(
-    const uint8_t* __restrict__ in_u8,
-    uint8_t* __restrict__ out_u8,
-    float ratio,
-    size_t n
-) {
+__global__ void rescale_fp8_e4m3_u8_kernel(const uint8_t* __restrict__ in_u8, uint8_t* __restrict__ out_u8, float ratio,
+                                           size_t n) {
     size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
     size_t n_vec = n >> 4;
-    if ((reinterpret_cast<uintptr_t>(in_u8) & 15) == 0 &&
-        (reinterpret_cast<uintptr_t>(out_u8) & 15) == 0) {
+    if ((reinterpret_cast<uintptr_t>(in_u8) & 15) == 0 && (reinterpret_cast<uintptr_t>(out_u8) & 15) == 0) {
         const uint4* iv = reinterpret_cast<const uint4*>(in_u8);
         uint4* ov = reinterpret_cast<uint4*>(out_u8);
         for (size_t i = tid; i < n_vec; i += stride) {
             uint4 pack = iv[i];
             const uint8_t* ib = reinterpret_cast<const uint8_t*>(&pack);
             uint8_t ob[16];
-            #pragma unroll
+#pragma unroll
             for (int k = 0; k < 16; ++k) {
                 uint8_t b = ib[k];
                 if (b == 0 || b == 0x80 || (b & 0x7F) == 0x7F) {
@@ -3757,37 +2889,23 @@ __global__ void rescale_fp8_e4m3_u8_kernel(
     }
 }
 
-extern "C" int anima_rescale_fp8_e4m3_u8(
-    const void* in_u8,
-    void* out_u8,
-    float ratio,
-    size_t n,
-    void* stream_ptr
-) {
+extern "C" int anima_rescale_fp8_e4m3_u8(const void* in_u8, void* out_u8, float ratio, size_t n, void* stream_ptr) {
     if (n == 0) return 0;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     size_t n_vec = (n + 15) >> 4;
     int threads = 256;
     int blocks = static_cast<int>(min(static_cast<size_t>(4096), (n_vec + threads - 1) / threads));
     if (blocks < 1) blocks = 1;
-    rescale_fp8_e4m3_u8_kernel<<<blocks, threads, 0, stream>>>(
-        reinterpret_cast<const uint8_t*>(in_u8),
-        reinterpret_cast<uint8_t*>(out_u8),
-        ratio,
-        n
-    );
+    rescale_fp8_e4m3_u8_kernel<<<blocks, threads, 0, stream>>>(reinterpret_cast<const uint8_t*>(in_u8),
+                                                               reinterpret_cast<uint8_t*>(out_u8), ratio, n);
     return static_cast<int>(cudaGetLastError());
 }
 
 // ============================================================================
 // FBCache helpers: relative L1 diff reduction & static-buffer add/sub
 // ============================================================================
-__global__ void rel_l1_diff_bf16_kernel(
-    const __nv_bfloat16* __restrict__ a,
-    const __nv_bfloat16* __restrict__ b,
-    float* __restrict__ out_pair,
-    size_t n
-) {
+__global__ void rel_l1_diff_bf16_kernel(const __nv_bfloat16* __restrict__ a, const __nv_bfloat16* __restrict__ b,
+                                        float* __restrict__ out_pair, size_t n) {
     float diff_sum = 0.0f;
     float denom_sum = 0.0f;
     size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -3802,7 +2920,7 @@ __global__ void rel_l1_diff_bf16_kernel(
             uint2 pb = bv[i];
             const __nv_bfloat16* ah = reinterpret_cast<const __nv_bfloat16*>(&pa);
             const __nv_bfloat16* bh = reinterpret_cast<const __nv_bfloat16*>(&pb);
-            #pragma unroll
+#pragma unroll
             for (int k = 0; k < 4; ++k) {
                 float fa = __bfloat162float(ah[k]);
                 float fb = __bfloat162float(bh[k]);
@@ -3825,7 +2943,7 @@ __global__ void rel_l1_diff_bf16_kernel(
         }
     }
 
-    #pragma unroll
+#pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
         diff_sum += __shfl_down_sync(0xffffffff, diff_sum, offset);
         denom_sum += __shfl_down_sync(0xffffffff, denom_sum, offset);
@@ -3844,7 +2962,7 @@ __global__ void rel_l1_diff_bf16_kernel(
     if (warp == 0) {
         float bd = (lane < 8) ? s_diff[lane] : 0.0f;
         float bn = (lane < 8) ? s_denom[lane] : 0.0f;
-        #pragma unroll
+#pragma unroll
         for (int offset = 4; offset > 0; offset >>= 1) {
             bd += __shfl_down_sync(0xffffffff, bd, offset);
             bn += __shfl_down_sync(0xffffffff, bn, offset);
@@ -3856,13 +2974,7 @@ __global__ void rel_l1_diff_bf16_kernel(
     }
 }
 
-extern "C" int anima_rel_l1_diff_bf16(
-    const void* a,
-    const void* b,
-    float* out_pair_host,
-    size_t n,
-    void* stream_ptr
-) {
+extern "C" int anima_rel_l1_diff_bf16(const void* a, const void* b, float* out_pair_host, size_t n, void* stream_ptr) {
     if (n == 0) {
         out_pair_host[0] = 0.0f;
         out_pair_host[1] = 1.0f;
@@ -3881,11 +2993,7 @@ extern "C" int anima_rel_l1_diff_bf16(
     int blocks = static_cast<int>(min(static_cast<size_t>(512), (n_vec + threads - 1) / threads));
     if (blocks < 1) blocks = 1;
     rel_l1_diff_bf16_kernel<<<blocks, threads, 0, stream>>>(
-        reinterpret_cast<const __nv_bfloat16*>(a),
-        reinterpret_cast<const __nv_bfloat16*>(b),
-        st.rel_l1_pair,
-        n
-    );
+        reinterpret_cast<const __nv_bfloat16*>(a), reinterpret_cast<const __nv_bfloat16*>(b), st.rel_l1_pair, n);
     err = cudaGetLastError();
     if (err != cudaSuccess) return static_cast<int>(err);
 
@@ -3896,15 +3004,12 @@ extern "C" int anima_rel_l1_diff_bf16(
 }
 
 template <bool IS_ADD>
-__global__ void elemwise_into_bf16_kernel(
-    const __nv_bfloat16* __restrict__ a,
-    const __nv_bfloat16* __restrict__ b,
-    __nv_bfloat16* __restrict__ out,
-    size_t n
-) {
+__global__ void elemwise_into_bf16_kernel(const __nv_bfloat16* __restrict__ a, const __nv_bfloat16* __restrict__ b,
+                                          __nv_bfloat16* __restrict__ out, size_t n) {
     size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     size_t stride = static_cast<size_t>(gridDim.x) * blockDim.x;
-    if (((reinterpret_cast<uintptr_t>(a) | reinterpret_cast<uintptr_t>(b) | reinterpret_cast<uintptr_t>(out)) & 15) == 0) {
+    if (((reinterpret_cast<uintptr_t>(a) | reinterpret_cast<uintptr_t>(b) | reinterpret_cast<uintptr_t>(out)) & 15) ==
+        0) {
         size_t n_vec = n >> 3;
         const uint4* av = reinterpret_cast<const uint4*>(a);
         const uint4* bv = reinterpret_cast<const uint4*>(b);
@@ -3916,7 +3021,7 @@ __global__ void elemwise_into_bf16_kernel(
             const __nv_bfloat162* a2 = reinterpret_cast<const __nv_bfloat162*>(&pa);
             const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&pb);
             __nv_bfloat162* o2 = reinterpret_cast<__nv_bfloat162*>(&po);
-            #pragma unroll
+#pragma unroll
             for (int k = 0; k < 4; ++k) {
                 o2[k] = IS_ADD ? __hadd2(a2[k], b2[k]) : __hsub2(a2[k], b2[k]);
             }
@@ -3932,47 +3037,29 @@ __global__ void elemwise_into_bf16_kernel(
     }
 }
 
-extern "C" int anima_sub_into_bf16(
-    const void* a,
-    const void* b,
-    void* out,
-    size_t n,
-    void* stream_ptr
-) {
+extern "C" int anima_sub_into_bf16(const void* a, const void* b, void* out, size_t n, void* stream_ptr) {
     if (n == 0) return 0;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     size_t n_vec = (n + 7) >> 3;
     int threads = 256;
     int blocks = static_cast<int>(min(static_cast<size_t>(4096), (n_vec + threads - 1) / threads));
     if (blocks < 1) blocks = 1;
-    elemwise_into_bf16_kernel<false><<<blocks, threads, 0, stream>>>(
-        reinterpret_cast<const __nv_bfloat16*>(a),
-        reinterpret_cast<const __nv_bfloat16*>(b),
-        reinterpret_cast<__nv_bfloat16*>(out),
-        n
-    );
+    elemwise_into_bf16_kernel<false><<<blocks, threads, 0, stream>>>(reinterpret_cast<const __nv_bfloat16*>(a),
+                                                                     reinterpret_cast<const __nv_bfloat16*>(b),
+                                                                     reinterpret_cast<__nv_bfloat16*>(out), n);
     return static_cast<int>(cudaGetLastError());
 }
 
-extern "C" int anima_add_into_bf16(
-    const void* a,
-    const void* b,
-    void* out,
-    size_t n,
-    void* stream_ptr
-) {
+extern "C" int anima_add_into_bf16(const void* a, const void* b, void* out, size_t n, void* stream_ptr) {
     if (n == 0) return 0;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     size_t n_vec = (n + 7) >> 3;
     int threads = 256;
     int blocks = static_cast<int>(min(static_cast<size_t>(4096), (n_vec + threads - 1) / threads));
     if (blocks < 1) blocks = 1;
-    elemwise_into_bf16_kernel<true><<<blocks, threads, 0, stream>>>(
-        reinterpret_cast<const __nv_bfloat16*>(a),
-        reinterpret_cast<const __nv_bfloat16*>(b),
-        reinterpret_cast<__nv_bfloat16*>(out),
-        n
-    );
+    elemwise_into_bf16_kernel<true><<<blocks, threads, 0, stream>>>(reinterpret_cast<const __nv_bfloat16*>(a),
+                                                                    reinterpret_cast<const __nv_bfloat16*>(b),
+                                                                    reinterpret_cast<__nv_bfloat16*>(out), n);
     return static_cast<int>(cudaGetLastError());
 }
 
@@ -4027,40 +3114,14 @@ struct CudnnState {
     int (*fn_destroy_conv_desc)(cudnnConvolutionDescriptor_t) = nullptr;
     int (*fn_set_conv_2d_desc)(cudnnConvolutionDescriptor_t, int, int, int, int, int, int, int, int) = nullptr;
     int (*fn_set_conv_math_type)(cudnnConvolutionDescriptor_t, int) = nullptr;
-    int (*fn_get_fwd_algo_v7)(
-        cudnnHandle_t,
-        cudnnTensorDescriptor_t,
-        cudnnFilterDescriptor_t,
-        cudnnConvolutionDescriptor_t,
-        cudnnTensorDescriptor_t,
-        int,
-        int*,
-        AnimaCudnnFwdAlgoPerf*
-    ) = nullptr;
-    int (*fn_get_fwd_workspace_size)(
-        cudnnHandle_t,
-        cudnnTensorDescriptor_t,
-        cudnnFilterDescriptor_t,
-        cudnnConvolutionDescriptor_t,
-        cudnnTensorDescriptor_t,
-        int,
-        size_t*
-    ) = nullptr;
-    int (*fn_conv_forward)(
-        cudnnHandle_t,
-        const void*,
-        cudnnTensorDescriptor_t,
-        const void*,
-        cudnnFilterDescriptor_t,
-        const void*,
-        cudnnConvolutionDescriptor_t,
-        int,
-        void*,
-        size_t,
-        const void*,
-        cudnnTensorDescriptor_t,
-        void*
-    ) = nullptr;
+    int (*fn_get_fwd_algo_v7)(cudnnHandle_t, cudnnTensorDescriptor_t, cudnnFilterDescriptor_t,
+                              cudnnConvolutionDescriptor_t, cudnnTensorDescriptor_t, int, int*,
+                              AnimaCudnnFwdAlgoPerf*) = nullptr;
+    int (*fn_get_fwd_workspace_size)(cudnnHandle_t, cudnnTensorDescriptor_t, cudnnFilterDescriptor_t,
+                                     cudnnConvolutionDescriptor_t, cudnnTensorDescriptor_t, int, size_t*) = nullptr;
+    int (*fn_conv_forward)(cudnnHandle_t, const void*, cudnnTensorDescriptor_t, const void*, cudnnFilterDescriptor_t,
+                           const void*, cudnnConvolutionDescriptor_t, int, void*, size_t, const void*,
+                           cudnnTensorDescriptor_t, void*) = nullptr;
 
     struct AlgoEntry {
         int algo;
@@ -4099,8 +3160,7 @@ struct CudnnState {
         return true;
     }
 
-    template <typename T>
-    static bool load_sym(void* lib_a, void* lib_b, const char* name, T* out) {
+    template <typename T> static bool load_sym(void* lib_a, void* lib_b, const char* name, T* out) {
         void* sym = dlsym(lib_a, name);
         if (!sym && lib_b != lib_a) sym = dlsym(lib_b, name);
         if (!sym) sym = dlsym(RTLD_DEFAULT, name);
@@ -4137,22 +3197,21 @@ struct CudnnState {
         }
         if (!loaded) return false;
 
-        bool ok =
-            load_sym(lib_ops, lib_cnn, "cudnnCreate", &fn_create) &&
-            load_sym(lib_ops, lib_cnn, "cudnnSetStream", &fn_set_stream) &&
-            load_sym(lib_ops, lib_cnn, "cudnnCreateTensorDescriptor", &fn_create_tensor_desc) &&
-            load_sym(lib_ops, lib_cnn, "cudnnDestroyTensorDescriptor", &fn_destroy_tensor_desc) &&
-            load_sym(lib_ops, lib_cnn, "cudnnSetTensor4dDescriptor", &fn_set_tensor_4d_desc) &&
-            load_sym(lib_ops, lib_cnn, "cudnnCreateFilterDescriptor", &fn_create_filter_desc) &&
-            load_sym(lib_ops, lib_cnn, "cudnnDestroyFilterDescriptor", &fn_destroy_filter_desc) &&
-            load_sym(lib_ops, lib_cnn, "cudnnSetFilter4dDescriptor", &fn_set_filter_4d_desc) &&
-            load_sym(lib_cnn, lib_ops, "cudnnCreateConvolutionDescriptor", &fn_create_conv_desc) &&
-            load_sym(lib_cnn, lib_ops, "cudnnDestroyConvolutionDescriptor", &fn_destroy_conv_desc) &&
-            load_sym(lib_cnn, lib_ops, "cudnnSetConvolution2dDescriptor", &fn_set_conv_2d_desc) &&
-            load_sym(lib_cnn, lib_ops, "cudnnSetConvolutionMathType", &fn_set_conv_math_type) &&
-            load_sym(lib_cnn, lib_ops, "cudnnGetConvolutionForwardAlgorithm_v7", &fn_get_fwd_algo_v7) &&
-            load_sym(lib_cnn, lib_ops, "cudnnGetConvolutionForwardWorkspaceSize", &fn_get_fwd_workspace_size) &&
-            load_sym(lib_cnn, lib_ops, "cudnnConvolutionForward", &fn_conv_forward);
+        bool ok = load_sym(lib_ops, lib_cnn, "cudnnCreate", &fn_create) &&
+                  load_sym(lib_ops, lib_cnn, "cudnnSetStream", &fn_set_stream) &&
+                  load_sym(lib_ops, lib_cnn, "cudnnCreateTensorDescriptor", &fn_create_tensor_desc) &&
+                  load_sym(lib_ops, lib_cnn, "cudnnDestroyTensorDescriptor", &fn_destroy_tensor_desc) &&
+                  load_sym(lib_ops, lib_cnn, "cudnnSetTensor4dDescriptor", &fn_set_tensor_4d_desc) &&
+                  load_sym(lib_ops, lib_cnn, "cudnnCreateFilterDescriptor", &fn_create_filter_desc) &&
+                  load_sym(lib_ops, lib_cnn, "cudnnDestroyFilterDescriptor", &fn_destroy_filter_desc) &&
+                  load_sym(lib_ops, lib_cnn, "cudnnSetFilter4dDescriptor", &fn_set_filter_4d_desc) &&
+                  load_sym(lib_cnn, lib_ops, "cudnnCreateConvolutionDescriptor", &fn_create_conv_desc) &&
+                  load_sym(lib_cnn, lib_ops, "cudnnDestroyConvolutionDescriptor", &fn_destroy_conv_desc) &&
+                  load_sym(lib_cnn, lib_ops, "cudnnSetConvolution2dDescriptor", &fn_set_conv_2d_desc) &&
+                  load_sym(lib_cnn, lib_ops, "cudnnSetConvolutionMathType", &fn_set_conv_math_type) &&
+                  load_sym(lib_cnn, lib_ops, "cudnnGetConvolutionForwardAlgorithm_v7", &fn_get_fwd_algo_v7) &&
+                  load_sym(lib_cnn, lib_ops, "cudnnGetConvolutionForwardWorkspaceSize", &fn_get_fwd_workspace_size) &&
+                  load_sym(lib_cnn, lib_ops, "cudnnConvolutionForward", &fn_conv_forward);
         if (!ok) return false;
 
         if (fn_create(&handle) != 0 || !handle) return false;
@@ -4178,13 +3237,8 @@ extern "C" int anima_cudnn_available() {
     return cs.ensure_init() ? 1 : 0;
 }
 
-__global__ void add_bias_skip_nhwc_bf16_kernel(
-    __nv_bfloat16* __restrict__ out,
-    const __nv_bfloat16* __restrict__ bias,
-    const __nv_bfloat16* __restrict__ skip,
-    int B_HW,
-    int C
-) {
+__global__ void add_bias_skip_nhwc_bf16_kernel(__nv_bfloat16* __restrict__ out, const __nv_bfloat16* __restrict__ bias,
+                                               const __nv_bfloat16* __restrict__ skip, int B_HW, int C) {
     size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     size_t total = static_cast<size_t>(B_HW) * C;
     if (idx >= total) return;
@@ -4194,13 +3248,9 @@ __global__ void add_bias_skip_nhwc_bf16_kernel(
     out[idx] = __float2bfloat16(v);
 }
 
-__global__ void add_bias_skip_nhwc_bf16_vec_kernel(
-    __nv_bfloat16* __restrict__ out,
-    const __nv_bfloat16* __restrict__ bias,
-    const __nv_bfloat16* __restrict__ skip,
-    int B_HW,
-    int C8
-) {
+__global__ void add_bias_skip_nhwc_bf16_vec_kernel(__nv_bfloat16* __restrict__ out,
+                                                   const __nv_bfloat16* __restrict__ bias,
+                                                   const __nv_bfloat16* __restrict__ skip, int B_HW, int C8) {
     int idx8 = blockIdx.x * blockDim.x + threadIdx.x;
     int total8 = B_HW * C8;
     if (idx8 >= total8) return;
@@ -4214,12 +3264,12 @@ __global__ void add_bias_skip_nhwc_bf16_vec_kernel(
     if (skip) {
         uint4 vs = reinterpret_cast<const uint4*>(skip)[idx8];
         const __nv_bfloat16* sp = reinterpret_cast<const __nv_bfloat16*>(&vs);
-        #pragma unroll
+#pragma unroll
         for (int k = 0; k < 8; ++k) {
             rp[k] = __float2bfloat16(__bfloat162float(op[k]) + __bfloat162float(bp[k]) + __bfloat162float(sp[k]));
         }
     } else {
-        #pragma unroll
+#pragma unroll
         for (int k = 0; k < 8; ++k) {
             rp[k] = __float2bfloat16(__bfloat162float(op[k]) + __bfloat162float(bp[k]));
         }
@@ -4227,21 +3277,9 @@ __global__ void add_bias_skip_nhwc_bf16_vec_kernel(
     reinterpret_cast<uint4*>(out)[idx8] = vr;
 }
 
-extern "C" int anima_cudnn_conv2d_nhwc_bf16(
-    const void* x,
-    const void* w_nhwc,
-    const void* bias,
-    const void* skip_or_null,
-    void* out,
-    int B,
-    int H,
-    int W,
-    int C_in,
-    int C_out,
-    int kh,
-    int pad,
-    void* stream_ptr
-) {
+extern "C" int anima_cudnn_conv2d_nhwc_bf16(const void* x, const void* w_nhwc, const void* bias,
+                                            const void* skip_or_null, void* out, int B, int H, int W, int C_in,
+                                            int C_out, int kh, int pad, void* stream_ptr) {
     if (B <= 0 || H <= 0 || W <= 0 || C_in <= 0 || C_out <= 0 || kh <= 0) return -1;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     CudnnState& cs = get_cudnn_state();
@@ -4259,15 +3297,32 @@ extern "C" int anima_cudnn_conv2d_nhwc_bf16(
     int rc = 0;
     if ((rc = cs.fn_set_stream(cs.handle, stream)) != 0) return rc;
     if ((rc = cs.fn_create_tensor_desc(&x_desc)) != 0) return rc;
-    if ((rc = cs.fn_create_tensor_desc(&y_desc)) != 0) { cs.fn_destroy_tensor_desc(x_desc); return rc; }
-    if ((rc = cs.fn_create_filter_desc(&w_desc)) != 0) { cs.fn_destroy_tensor_desc(x_desc); cs.fn_destroy_tensor_desc(y_desc); return rc; }
-    if ((rc = cs.fn_create_conv_desc(&c_desc)) != 0) { cs.fn_destroy_tensor_desc(x_desc); cs.fn_destroy_tensor_desc(y_desc); cs.fn_destroy_filter_desc(w_desc); return rc; }
+    if ((rc = cs.fn_create_tensor_desc(&y_desc)) != 0) {
+        cs.fn_destroy_tensor_desc(x_desc);
+        return rc;
+    }
+    if ((rc = cs.fn_create_filter_desc(&w_desc)) != 0) {
+        cs.fn_destroy_tensor_desc(x_desc);
+        cs.fn_destroy_tensor_desc(y_desc);
+        return rc;
+    }
+    if ((rc = cs.fn_create_conv_desc(&c_desc)) != 0) {
+        cs.fn_destroy_tensor_desc(x_desc);
+        cs.fn_destroy_tensor_desc(y_desc);
+        cs.fn_destroy_filter_desc(w_desc);
+        return rc;
+    }
 
     // Note: cuDNN NHWC descriptor APIs still take (N, C, H, W) / (K, C, R, S) ordering.
     rc = cs.fn_set_tensor_4d_desc(x_desc, ANIMA_CUDNN_TENSOR_NHWC, ANIMA_CUDNN_DATA_BFLOAT16, B, C_in, H, W);
-    if (rc == 0) rc = cs.fn_set_tensor_4d_desc(y_desc, ANIMA_CUDNN_TENSOR_NHWC, ANIMA_CUDNN_DATA_BFLOAT16, B, C_out, H_out, W_out);
-    if (rc == 0) rc = cs.fn_set_filter_4d_desc(w_desc, ANIMA_CUDNN_DATA_BFLOAT16, ANIMA_CUDNN_TENSOR_NHWC, C_out, C_in, kh, kh);
-    if (rc == 0) rc = cs.fn_set_conv_2d_desc(c_desc, pad, pad, 1, 1, 1, 1, ANIMA_CUDNN_CROSS_CORRELATION, ANIMA_CUDNN_DATA_FLOAT);
+    if (rc == 0)
+        rc = cs.fn_set_tensor_4d_desc(y_desc, ANIMA_CUDNN_TENSOR_NHWC, ANIMA_CUDNN_DATA_BFLOAT16, B, C_out, H_out,
+                                      W_out);
+    if (rc == 0)
+        rc = cs.fn_set_filter_4d_desc(w_desc, ANIMA_CUDNN_DATA_BFLOAT16, ANIMA_CUDNN_TENSOR_NHWC, C_out, C_in, kh, kh);
+    if (rc == 0)
+        rc =
+            cs.fn_set_conv_2d_desc(c_desc, pad, pad, 1, 1, 1, 1, ANIMA_CUDNN_CROSS_CORRELATION, ANIMA_CUDNN_DATA_FLOAT);
     if (rc == 0) rc = cs.fn_set_conv_math_type(c_desc, ANIMA_CUDNN_TENSOR_OP_MATH_ALLOW_CONVERSION);
 
     if (rc == 0) {
@@ -4305,21 +3360,9 @@ extern "C" int anima_cudnn_conv2d_nhwc_bf16(
         if (rc == 0) {
             float alpha = 1.0f;
             float beta = 0.0f;
-            rc = cs.fn_conv_forward(
-                cs.handle,
-                &alpha,
-                x_desc,
-                x,
-                w_desc,
-                w_nhwc,
-                c_desc,
-                algo,
-                (ws_needed > 0) ? cs.workspace : nullptr,
-                (ws_needed > 0) ? ANIMA_CUDNN_WORKSPACE_BYTES : 0,
-                &beta,
-                y_desc,
-                out
-            );
+            rc = cs.fn_conv_forward(cs.handle, &alpha, x_desc, x, w_desc, w_nhwc, c_desc, algo,
+                                    (ws_needed > 0) ? cs.workspace : nullptr,
+                                    (ws_needed > 0) ? ANIMA_CUDNN_WORKSPACE_BYTES : 0, &beta, y_desc, out);
         }
     }
 
@@ -4330,44 +3373,33 @@ extern "C" int anima_cudnn_conv2d_nhwc_bf16(
     if (rc != 0) return rc;
 
     int b_hw = B * H_out * W_out;
-    bool aligned =
-        (C_out & 7) == 0 &&
-        ((reinterpret_cast<uintptr_t>(out) | reinterpret_cast<uintptr_t>(bias) | reinterpret_cast<uintptr_t>(skip_or_null)) & 15) == 0;
+    bool aligned = (C_out & 7) == 0 && ((reinterpret_cast<uintptr_t>(out) | reinterpret_cast<uintptr_t>(bias) |
+                                         reinterpret_cast<uintptr_t>(skip_or_null)) &
+                                        15) == 0;
     if (aligned) {
         int c8 = C_out >> 3;
         int total8 = b_hw * c8;
         int threads = 256;
         int blocks = (total8 + threads - 1) / threads;
         add_bias_skip_nhwc_bf16_vec_kernel<<<blocks, threads, 0, stream>>>(
-            reinterpret_cast<__nv_bfloat16*>(out),
-            reinterpret_cast<const __nv_bfloat16*>(bias),
-            reinterpret_cast<const __nv_bfloat16*>(skip_or_null),
-            b_hw, c8
-        );
+            reinterpret_cast<__nv_bfloat16*>(out), reinterpret_cast<const __nv_bfloat16*>(bias),
+            reinterpret_cast<const __nv_bfloat16*>(skip_or_null), b_hw, c8);
     } else {
         size_t total = static_cast<size_t>(b_hw) * C_out;
         int threads = 256;
         int blocks = static_cast<int>((total + threads - 1) / threads);
         add_bias_skip_nhwc_bf16_kernel<<<blocks, threads, 0, stream>>>(
-            reinterpret_cast<__nv_bfloat16*>(out),
-            reinterpret_cast<const __nv_bfloat16*>(bias),
-            reinterpret_cast<const __nv_bfloat16*>(skip_or_null),
-            b_hw, C_out
-        );
+            reinterpret_cast<__nv_bfloat16*>(out), reinterpret_cast<const __nv_bfloat16*>(bias),
+            reinterpret_cast<const __nv_bfloat16*>(skip_or_null), b_hw, C_out);
     }
     return static_cast<int>(cudaGetLastError());
 }
 
 // 1 warp (32 threads) per spatial pixel, 8 warps (256 threads) per block.
 // Coalesced reads/writes along C for NHWC [B*H*W, C].
-__global__ void fused_nhwc_rmsnorm_bf16_kernel(
-    const __nv_bfloat16* __restrict__ x,
-    const __nv_bfloat16* __restrict__ gamma,
-    __nv_bfloat16* __restrict__ out,
-    int B_HW,
-    int C,
-    int apply_silu
-) {
+__global__ void fused_nhwc_rmsnorm_bf16_kernel(const __nv_bfloat16* __restrict__ x,
+                                               const __nv_bfloat16* __restrict__ gamma, __nv_bfloat16* __restrict__ out,
+                                               int B_HW, int C, int apply_silu) {
     int warp = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
     int p = blockIdx.x * 8 + warp;
@@ -4381,7 +3413,7 @@ __global__ void fused_nhwc_rmsnorm_bf16_kernel(
         float v = __bfloat162float(xp[c]);
         sum_sq = fmaf(v, v, sum_sq);
     }
-    #pragma unroll
+#pragma unroll
     for (int offset = 16; offset > 0; offset >>= 1) {
         sum_sq += __shfl_xor_sync(0xffffffff, sum_sq, offset);
     }
@@ -4396,35 +3428,19 @@ __global__ void fused_nhwc_rmsnorm_bf16_kernel(
     }
 }
 
-extern "C" int anima_fused_nhwc_rmsnorm_bf16(
-    const void* x,
-    const void* gamma,
-    void* out,
-    int B_HW,
-    int C,
-    int apply_silu,
-    void* stream_ptr
-) {
+extern "C" int anima_fused_nhwc_rmsnorm_bf16(const void* x, const void* gamma, void* out, int B_HW, int C,
+                                             int apply_silu, void* stream_ptr) {
     if (B_HW <= 0 || C <= 0) return -1;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     int blocks = (B_HW + 7) / 8;
     fused_nhwc_rmsnorm_bf16_kernel<<<blocks, 256, 0, stream>>>(
-        reinterpret_cast<const __nv_bfloat16*>(x),
-        reinterpret_cast<const __nv_bfloat16*>(gamma),
-        reinterpret_cast<__nv_bfloat16*>(out),
-        B_HW, C, apply_silu
-    );
+        reinterpret_cast<const __nv_bfloat16*>(x), reinterpret_cast<const __nv_bfloat16*>(gamma),
+        reinterpret_cast<__nv_bfloat16*>(out), B_HW, C, apply_silu);
     return static_cast<int>(cudaGetLastError());
 }
 
-__global__ void upsample_nearest2d_nhwc_bf16_vec_kernel(
-    const uint4* __restrict__ x,
-    uint4* __restrict__ out,
-    int B,
-    int H,
-    int W,
-    int C8
-) {
+__global__ void upsample_nearest2d_nhwc_bf16_vec_kernel(const uint4* __restrict__ x, uint4* __restrict__ out, int B,
+                                                        int H, int W, int C8) {
     int out_h = H * 2;
     int out_w = W * 2;
     int total = B * out_h * out_w * C8;
@@ -4440,14 +3456,8 @@ __global__ void upsample_nearest2d_nhwc_bf16_vec_kernel(
     out[idx] = x[static_cast<size_t>(src_p) * C8 + c8];
 }
 
-__global__ void upsample_nearest2d_nhwc_bf16_kernel(
-    const __nv_bfloat16* __restrict__ x,
-    __nv_bfloat16* __restrict__ out,
-    int B,
-    int H,
-    int W,
-    int C
-) {
+__global__ void upsample_nearest2d_nhwc_bf16_kernel(const __nv_bfloat16* __restrict__ x,
+                                                    __nv_bfloat16* __restrict__ out, int B, int H, int W, int C) {
     int out_h = H * 2;
     int out_w = W * 2;
     size_t total = static_cast<size_t>(B) * out_h * out_w * C;
@@ -4463,15 +3473,8 @@ __global__ void upsample_nearest2d_nhwc_bf16_kernel(
     out[idx] = x[src_p * C + c];
 }
 
-extern "C" int anima_upsample_nearest2d_nhwc_bf16(
-    const void* x,
-    void* out,
-    int B,
-    int H,
-    int W,
-    int C,
-    void* stream_ptr
-) {
+extern "C" int anima_upsample_nearest2d_nhwc_bf16(const void* x, void* out, int B, int H, int W, int C,
+                                                  void* stream_ptr) {
     if (B <= 0 || H <= 0 || W <= 0 || C <= 0) return -1;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     if ((C & 7) == 0 && ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(out)) & 15) == 0) {
@@ -4480,28 +3483,19 @@ extern "C" int anima_upsample_nearest2d_nhwc_bf16(
         int threads = 256;
         int blocks = (total + threads - 1) / threads;
         upsample_nearest2d_nhwc_bf16_vec_kernel<<<blocks, threads, 0, stream>>>(
-            reinterpret_cast<const uint4*>(x),
-            reinterpret_cast<uint4*>(out),
-            B, H, W, c8
-        );
+            reinterpret_cast<const uint4*>(x), reinterpret_cast<uint4*>(out), B, H, W, c8);
     } else {
         size_t total = static_cast<size_t>(B) * (H * 2) * (W * 2) * C;
         int threads = 256;
         int blocks = static_cast<int>((total + threads - 1) / threads);
         upsample_nearest2d_nhwc_bf16_kernel<<<blocks, threads, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(x),
-            reinterpret_cast<__nv_bfloat16*>(out),
-            B, H, W, C
-        );
+            reinterpret_cast<const __nv_bfloat16*>(x), reinterpret_cast<__nv_bfloat16*>(out), B, H, W, C);
     }
     return static_cast<int>(cudaGetLastError());
 }
 
-__global__ void vae_nhwc_bf16_to_rgb_u8_kernel(
-    const __nv_bfloat16* __restrict__ in_nhwc,
-    uint8_t* __restrict__ out_u8,
-    size_t total_elems
-) {
+__global__ void vae_nhwc_bf16_to_rgb_u8_kernel(const __nv_bfloat16* __restrict__ in_nhwc, uint8_t* __restrict__ out_u8,
+                                               size_t total_elems) {
     size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= total_elems) return;
     float v = (__bfloat162float(in_nhwc[idx]) + 1.0f) * 0.5f;
@@ -4509,24 +3503,15 @@ __global__ void vae_nhwc_bf16_to_rgb_u8_kernel(
     out_u8[idx] = static_cast<uint8_t>(__float2int_rn(v * 255.0f));
 }
 
-extern "C" int anima_vae_nhwc_to_rgb_u8(
-    const void* in_nhwc_bf16,
-    void* out_nhwc_u8,
-    int B,
-    int H,
-    int W,
-    void* stream_ptr
-) {
+extern "C" int anima_vae_nhwc_to_rgb_u8(const void* in_nhwc_bf16, void* out_nhwc_u8, int B, int H, int W,
+                                        void* stream_ptr) {
     if (B <= 0 || H <= 0 || W <= 0) return -1;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     size_t total = static_cast<size_t>(B) * H * W * 3;
     int threads = 256;
     int blocks = static_cast<int>((total + threads - 1) / threads);
-    vae_nhwc_bf16_to_rgb_u8_kernel<<<blocks, threads, 0, stream>>>(
-        reinterpret_cast<const __nv_bfloat16*>(in_nhwc_bf16),
-        reinterpret_cast<uint8_t*>(out_nhwc_u8),
-        total
-    );
+    vae_nhwc_bf16_to_rgb_u8_kernel<<<blocks, threads, 0, stream>>>(reinterpret_cast<const __nv_bfloat16*>(in_nhwc_bf16),
+                                                                   reinterpret_cast<uint8_t*>(out_nhwc_u8), total);
     return static_cast<int>(cudaGetLastError());
 }
 
@@ -4535,17 +3520,9 @@ extern "C" int anima_vae_nhwc_to_rgb_u8(
 // ============================================================================
 
 // 1 thread handles 1 group of 32 BF16 elements (one MXFP8 scale block).
-__global__ void gelu_to_mxfp8_blocked_kernel(
-    const __nv_bfloat16* __restrict__ x,
-    uint8_t* __restrict__ out_q,
-    uint8_t* __restrict__ out_scale,
-    int M,
-    int M_pad,
-    int K,
-    int scale_cols,
-    int scale_cols_pad,
-    int n_cb
-) {
+__global__ void gelu_to_mxfp8_blocked_kernel(const __nv_bfloat16* __restrict__ x, uint8_t* __restrict__ out_q,
+                                             uint8_t* __restrict__ out_scale, int M, int M_pad, int K, int scale_cols,
+                                             int scale_cols_pad, int n_cb) {
     int total_groups = M_pad * scale_cols_pad;
     int gid = blockIdx.x * blockDim.x + threadIdx.x;
     if (gid >= total_groups) return;
@@ -4569,11 +3546,11 @@ __global__ void gelu_to_mxfp8_blocked_kernel(
     float vals[32];
     float amax = 0.0f;
     const uint4* sv = reinterpret_cast<const uint4*>(src);
-    #pragma unroll
+#pragma unroll
     for (int v = 0; v < 4; ++v) {
         uint4 pack = sv[v];
         const __nv_bfloat162* p = reinterpret_cast<const __nv_bfloat162*>(&pack);
-        #pragma unroll
+#pragma unroll
         for (int i = 0; i < 4; ++i) {
             float2 f = __bfloat1622float2(p[i]);
             float g0 = gelu_erf_f32(f.x);
@@ -4590,7 +3567,7 @@ __global__ void gelu_to_mxfp8_blocked_kernel(
 
     uint8_t* dst = out_q + static_cast<size_t>(r) * K + sc * 32;
     uint8_t packed[32];
-    #pragma unroll
+#pragma unroll
     for (int i = 0; i < 32; ++i) {
         packed[i] = f32_to_e4m3_byte(vals[i] * inv_s);
     }
@@ -4600,17 +3577,10 @@ __global__ void gelu_to_mxfp8_blocked_kernel(
 
 // Single-pass AdaLN(D=2048) -> MXFP8 blocked quantization (256 threads/row, 8 elems/thread).
 // 4 consecutive threads inside the same warp form 1 MXFP8 group of 32 elements.
-__global__ void adaln_to_mxfp8_d2048_blocked_kernel(
-    const __nv_bfloat16* __restrict__ x,
-    const __nv_bfloat16* __restrict__ mod_sum,
-    uint8_t* __restrict__ out_q,
-    uint8_t* __restrict__ out_scale,
-    int M,
-    int S,
-    int mod_stride,
-    int n_cb,
-    float eps
-) {
+__global__ void adaln_to_mxfp8_d2048_blocked_kernel(const __nv_bfloat16* __restrict__ x,
+                                                    const __nv_bfloat16* __restrict__ mod_sum,
+                                                    uint8_t* __restrict__ out_q, uint8_t* __restrict__ out_scale, int M,
+                                                    int S, int mod_stride, int n_cb, float eps) {
     __shared__ float smem[8];
     int row = blockIdx.x;
     int v = threadIdx.x;
@@ -4630,7 +3600,7 @@ __global__ void adaln_to_mxfp8_d2048_blocked_kernel(
     const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xv);
     float vals[8];
     float sum = 0.0f;
-    #pragma unroll
+#pragma unroll
     for (int i = 0; i < 4; ++i) {
         float2 f = __bfloat1622float2(xp[i]);
         vals[2 * i] = f.x;
@@ -4639,7 +3609,7 @@ __global__ void adaln_to_mxfp8_d2048_blocked_kernel(
     }
     float mean = block_reduce_sum_256(sum, smem) * (1.0f / 2048.0f);
     float sum_sq = 0.0f;
-    #pragma unroll
+#pragma unroll
     for (int i = 0; i < 8; ++i) {
         float c = vals[i] - mean;
         vals[i] = c;
@@ -4655,7 +3625,7 @@ __global__ void adaln_to_mxfp8_d2048_blocked_kernel(
     const __nv_bfloat162* scp = reinterpret_cast<const __nv_bfloat162*>(&scv);
     const __nv_bfloat162* shp = reinterpret_cast<const __nv_bfloat162*>(&shv);
     float local_max = 0.0f;
-    #pragma unroll
+#pragma unroll
     for (int i = 0; i < 4; ++i) {
         float2 scf = __bfloat1622float2(scp[i]);
         float2 shf = __bfloat1622float2(shp[i]);
@@ -4677,7 +3647,7 @@ __global__ void adaln_to_mxfp8_d2048_blocked_kernel(
     }
 
     uint8_t packed[8];
-    #pragma unroll
+#pragma unroll
     for (int i = 0; i < 8; ++i) {
         packed[i] = f32_to_e4m3_byte(vals[i] * inv_s);
     }
@@ -4686,20 +3656,10 @@ __global__ void adaln_to_mxfp8_d2048_blocked_kernel(
 
 // Single-pass ResidualGate + AdaLN(D=2048) -> MXFP8 blocked quantization.
 __global__ void residual_gate_adaln_to_mxfp8_d2048_blocked_kernel(
-    const __nv_bfloat16* __restrict__ x,
-    const __nv_bfloat16* __restrict__ y,
-    const __nv_bfloat16* __restrict__ mod_prev,
-    const __nv_bfloat16* __restrict__ mod_next,
-    __nv_bfloat16* __restrict__ out_x,
-    uint8_t* __restrict__ out_q,
-    uint8_t* __restrict__ out_scale,
-    int M,
-    int S,
-    int mod_prev_stride,
-    int mod_next_stride,
-    int n_cb,
-    float eps
-) {
+    const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ y,
+    const __nv_bfloat16* __restrict__ mod_prev, const __nv_bfloat16* __restrict__ mod_next,
+    __nv_bfloat16* __restrict__ out_x, uint8_t* __restrict__ out_q, uint8_t* __restrict__ out_scale, int M, int S,
+    int mod_prev_stride, int mod_next_stride, int n_cb, float eps) {
     __shared__ float smem[8];
     int row = blockIdx.x;
     int v = threadIdx.x;
@@ -4727,7 +3687,7 @@ __global__ void residual_gate_adaln_to_mxfp8_d2048_blocked_kernel(
     __nv_bfloat162* oxp = reinterpret_cast<__nv_bfloat162*>(&oxv);
     float vals[8];
     float sum = 0.0f;
-    #pragma unroll
+#pragma unroll
     for (int i = 0; i < 4; ++i) {
         float2 xf = __bfloat1622float2(xp[i]);
         float2 yf = __bfloat1622float2(yp[i]);
@@ -4745,7 +3705,7 @@ __global__ void residual_gate_adaln_to_mxfp8_d2048_blocked_kernel(
 
     float mean = block_reduce_sum_256(sum, smem) * (1.0f / 2048.0f);
     float sum_sq = 0.0f;
-    #pragma unroll
+#pragma unroll
     for (int i = 0; i < 8; ++i) {
         float c = vals[i] - mean;
         vals[i] = c;
@@ -4761,7 +3721,7 @@ __global__ void residual_gate_adaln_to_mxfp8_d2048_blocked_kernel(
     const __nv_bfloat162* scp = reinterpret_cast<const __nv_bfloat162*>(&scv);
     const __nv_bfloat162* shp = reinterpret_cast<const __nv_bfloat162*>(&shv);
     float local_max = 0.0f;
-    #pragma unroll
+#pragma unroll
     for (int i = 0; i < 4; ++i) {
         float2 scf = __bfloat1622float2(scp[i]);
         float2 shf = __bfloat1622float2(shp[i]);
@@ -4782,23 +3742,15 @@ __global__ void residual_gate_adaln_to_mxfp8_d2048_blocked_kernel(
     }
 
     uint8_t packed[8];
-    #pragma unroll
+#pragma unroll
     for (int i = 0; i < 8; ++i) {
         packed[i] = f32_to_e4m3_byte(vals[i] * inv_s);
     }
     reinterpret_cast<uint2*>(out_q + q_row_off)[v] = *reinterpret_cast<const uint2*>(packed);
 }
 
-extern "C" int anima_gelu_mxfp8_linear_bf16(
-    const void* x_bf16,
-    const void* w_fp8,
-    const void* w_scale_blocked,
-    void* y_bf16,
-    int M,
-    int N,
-    int K,
-    void* stream_ptr
-) {
+extern "C" int anima_gelu_mxfp8_linear_bf16(const void* x_bf16, const void* w_fp8, const void* w_scale_blocked,
+                                            void* y_bf16, int M, int N, int K, void* stream_ptr) {
     if ((K % 32) != 0 || (N % 16) != 0) return -1;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     DeviceState& st = get_state();
@@ -4816,28 +3768,14 @@ extern "C" int anima_gelu_mxfp8_linear_bf16(
     int total_groups = M_pad * scale_cols_pad;
     int threads = 256;
     int blocks = (total_groups + threads - 1) / threads;
-    gelu_to_mxfp8_blocked_kernel<<<blocks, threads, 0, stream>>>(
-        reinterpret_cast<const __nv_bfloat16*>(x_bf16),
-        st.x_q,
-        st.x_scale,
-        M, M_pad, K, scale_cols, scale_cols_pad, n_cb
-    );
+    gelu_to_mxfp8_blocked_kernel<<<blocks, threads, 0, stream>>>(reinterpret_cast<const __nv_bfloat16*>(x_bf16), st.x_q,
+                                                                 st.x_scale, M, M_pad, K, scale_cols, scale_cols_pad,
+                                                                 n_cb);
 
     float alpha = 1.0f;
-    return run_block_scaled_matmul(
-        st,
-        CUDA_R_8F_E4M3,
-        CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0,
-        w_fp8,
-        w_scale_blocked,
-        st.x_q,
-        st.x_scale,
-        y_bf16,
-        M, M_pad, N, K,
-        &alpha,
-        CUBLASLT_POINTER_MODE_HOST,
-        stream
-    );
+    return run_block_scaled_matmul(st, CUDA_R_8F_E4M3, CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0, w_fp8, w_scale_blocked,
+                                   st.x_q, st.x_scale, y_bf16, M, M_pad, N, K, &alpha, CUBLASLT_POINTER_MODE_HOST,
+                                   stream);
 }
 
 #if defined(__CUDA_ARCH_FEAT_SM120_ALL) || defined(__CUDA_ARCH_FEAT_SM90_ALL) || defined(__CUDA_ARCH_FEAT_SM100_ALL)
@@ -4849,71 +3787,64 @@ extern "C" int anima_gelu_mxfp8_linear_bf16(
 __device__ __forceinline__ void anima_mbarrier_init(uint64_t* mbar, uint32_t count) {
 #if ANIMA_HAS_TMA
     uint32_t addr = __cvta_generic_to_shared(mbar);
-    asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" :: "r"(addr), "r"(count));
+    asm volatile("mbarrier.init.shared::cta.b64 [%0], %1;" ::"r"(addr), "r"(count));
 #else
-    (void)mbar; (void)count;
+    (void)mbar;
+    (void)count;
 #endif
 }
 
 __device__ __forceinline__ void anima_mbarrier_expect_tx(uint64_t* mbar, uint32_t bytes) {
 #if ANIMA_HAS_TMA
     uint32_t addr = __cvta_generic_to_shared(mbar);
-    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" :: "r"(addr), "r"(bytes));
+    asm volatile("mbarrier.arrive.expect_tx.shared::cta.b64 _, [%0], %1;" ::"r"(addr), "r"(bytes));
 #else
-    (void)mbar; (void)bytes;
+    (void)mbar;
+    (void)bytes;
 #endif
 }
 
 __device__ __forceinline__ void anima_mbarrier_wait_parity(uint64_t* mbar, uint32_t phase) {
 #if ANIMA_HAS_TMA
     uint32_t addr = __cvta_generic_to_shared(mbar);
-    asm volatile(
-        "{\n"
-        ".reg .pred P1;\n"
-        "WAIT_LOOP_%=:\n"
-        "mbarrier.try_wait.parity.shared::cta.b64 P1, [%0], %1;\n"
-        "@!P1 bra WAIT_LOOP_%=;\n"
-        "}\n" :: "r"(addr), "r"(phase)
-    );
+    asm volatile("{\n"
+                 ".reg .pred P1;\n"
+                 "WAIT_LOOP_%=:\n"
+                 "mbarrier.try_wait.parity.shared::cta.b64 P1, [%0], %1;\n"
+                 "@!P1 bra WAIT_LOOP_%=;\n"
+                 "}\n" ::"r"(addr),
+                 "r"(phase));
 #else
-    (void)mbar; (void)phase;
+    (void)mbar;
+    (void)phase;
 #endif
 }
 
-__device__ __forceinline__ void anima_tma_load_2d(
-    void* smem_ptr,
-    const CUtensorMap* tmap,
-    uint64_t* mbar,
-    int col,
-    int row
-) {
+__device__ __forceinline__ void anima_tma_load_2d(void* smem_ptr, const CUtensorMap* tmap, uint64_t* mbar, int col,
+                                                  int row) {
 #if ANIMA_HAS_TMA
     uint32_t smem_addr = __cvta_generic_to_shared(smem_ptr);
     uint32_t mbar_addr = __cvta_generic_to_shared(mbar);
-    asm volatile(
-        "cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes "
-        "[%0], [%1, {%2, %3}], [%4];"
-        :: "r"(smem_addr), "l"(tmap), "r"(col), "r"(row), "r"(mbar_addr) : "memory"
-    );
+    asm volatile("cp.async.bulk.tensor.2d.shared::cta.global.mbarrier::complete_tx::bytes "
+                 "[%0], [%1, {%2, %3}], [%4];" ::"r"(smem_addr),
+                 "l"(tmap), "r"(col), "r"(row), "r"(mbar_addr)
+                 : "memory");
 #else
-    (void)smem_ptr; (void)tmap; (void)mbar; (void)col; (void)row;
+    (void)smem_ptr;
+    (void)tmap;
+    (void)mbar;
+    (void)col;
+    (void)row;
 #endif
 }
 
 // SM120 TMA + Warp-Specialized Producer/Consumer AdaLN->MXFP8 (D=2048).
 // 1 Producer warp (warp 0) double-buffers 2D TMA loads of [ROWS=8, TILE_K=256] BF16 tiles.
 // 8 Consumer warps (warps 1..8), each owning 1 full row (256 elems/tile * 8 tiles = 2048).
-__global__ void adaln_mxfp8_tma_ws_kernel(
-    const __grid_constant__ CUtensorMap tmap,
-    const __nv_bfloat16* __restrict__ mod_sum,
-    uint8_t* __restrict__ out_q,
-    uint8_t* __restrict__ out_scale,
-    int M,
-    int S,
-    int mod_stride,
-    int n_cb,
-    float eps
-) {
+__global__ void adaln_mxfp8_tma_ws_kernel(const __grid_constant__ CUtensorMap tmap,
+                                          const __nv_bfloat16* __restrict__ mod_sum, uint8_t* __restrict__ out_q,
+                                          uint8_t* __restrict__ out_scale, int M, int S, int mod_stride, int n_cb,
+                                          float eps) {
 #if ANIMA_HAS_TMA
     constexpr int ROWS = 8;
     constexpr int TILE_K = 256;
@@ -4969,7 +3900,7 @@ __global__ void adaln_mxfp8_tma_ws_kernel(
 
             const uint4 xv = reinterpret_cast<const uint4*>(smem_x[st] + r_local * TILE_K)[lane];
             const __nv_bfloat162* xp = reinterpret_cast<const __nv_bfloat162*>(&xv);
-            #pragma unroll
+#pragma unroll
             for (int i = 0; i < 4; ++i) {
                 float2 f = __bfloat1622float2(xp[i]);
                 vals[t][2 * i] = f.x;
@@ -4978,15 +3909,15 @@ __global__ void adaln_mxfp8_tma_ws_kernel(
             }
             if (lane == 0) {
                 uint32_t addr = __cvta_generic_to_shared(&empty_bar[st]);
-                asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" :: "r"(addr));
+                asm volatile("mbarrier.arrive.shared::cta.b64 _, [%0];" ::"r"(addr));
             }
         }
 
         float mean = warp_reduce_sum(sum) * (1.0f / 2048.0f);
         float sum_sq = 0.0f;
-        #pragma unroll
+#pragma unroll
         for (int t = 0; t < TILES; ++t) {
-            #pragma unroll
+#pragma unroll
             for (int i = 0; i < 8; ++i) {
                 float c = vals[t][i] - mean;
                 vals[t][i] = c;
@@ -4996,7 +3927,7 @@ __global__ void adaln_mxfp8_tma_ws_kernel(
         float inv_std = rsqrtf(warp_reduce_sum(sum_sq) * (1.0f / 2048.0f) + eps);
 
         const size_t row_off = static_cast<size_t>(row) * 2048;
-        #pragma unroll
+#pragma unroll
         for (int t = 0; t < TILES; ++t) {
             int col_vec = t * 32 + lane;
             const uint4 scv = reinterpret_cast<const uint4*>(sc_ptr)[col_vec];
@@ -5004,7 +3935,7 @@ __global__ void adaln_mxfp8_tma_ws_kernel(
             const __nv_bfloat162* scp = reinterpret_cast<const __nv_bfloat162*>(&scv);
             const __nv_bfloat162* shp = reinterpret_cast<const __nv_bfloat162*>(&shv);
             float local_max = 0.0f;
-            #pragma unroll
+#pragma unroll
             for (int i = 0; i < 4; ++i) {
                 float2 scf = __bfloat1622float2(scp[i]);
                 float2 shf = __bfloat1622float2(shp[i]);
@@ -5022,7 +3953,7 @@ __global__ void adaln_mxfp8_tma_ws_kernel(
                 out_scale[blocked_index(row, col_vec >> 2, n_cb)] = sb;
             }
             uint8_t packed[8];
-            #pragma unroll
+#pragma unroll
             for (int i = 0; i < 8; ++i) {
                 packed[i] = f32_to_e4m3_byte(vals[t][i] * inv_s);
             }
@@ -5030,18 +3961,20 @@ __global__ void adaln_mxfp8_tma_ws_kernel(
         }
     }
 #else
-    (void)tmap; (void)mod_sum; (void)out_q; (void)out_scale;
-    (void)M; (void)S; (void)mod_stride; (void)n_cb; (void)eps;
+    (void)tmap;
+    (void)mod_sum;
+    (void)out_q;
+    (void)out_scale;
+    (void)M;
+    (void)S;
+    (void)mod_stride;
+    (void)n_cb;
+    (void)eps;
 #endif
 }
 
-__global__ void zero_mxfp8_tail_rows_kernel(
-    uint8_t* __restrict__ out_q,
-    uint8_t* __restrict__ out_scale,
-    int M,
-    int M_pad,
-    int n_cb
-) {
+__global__ void zero_mxfp8_tail_rows_kernel(uint8_t* __restrict__ out_q, uint8_t* __restrict__ out_scale, int M,
+                                            int M_pad, int n_cb) {
     int row = M + blockIdx.x;
     int v = threadIdx.x;
     if (row >= M_pad) return;
@@ -5051,20 +3984,9 @@ __global__ void zero_mxfp8_tail_rows_kernel(
     reinterpret_cast<uint2*>(out_q + static_cast<size_t>(row) * 2048)[v] = make_uint2(0, 0);
 }
 
-extern "C" int anima_adaln_mxfp8_linear_packed_bf16(
-    const void* x,
-    const void* mod_sum,
-    const void* w_fp8,
-    const void* w_scale_blocked,
-    void* y_bf16,
-    int G,
-    int S,
-    int N,
-    int K,
-    int mod_stride,
-    float eps,
-    void* stream_ptr
-) {
+extern "C" int anima_adaln_mxfp8_linear_packed_bf16(const void* x, const void* mod_sum, const void* w_fp8,
+                                                    const void* w_scale_blocked, void* y_bf16, int G, int S, int N,
+                                                    int K, int mod_stride, float eps, void* stream_ptr) {
     if (G <= 0 || S <= 0 || K != 2048 || (N % 16) != 0 || mod_stride < 2 * K || (mod_stride & 7) != 0) {
         return -1;
     }
@@ -5100,24 +4022,14 @@ extern "C" int anima_adaln_mxfp8_linear_packed_bf16(
         }
         if (!hit_map) {
             int slot = st.tmap_next & 7;
-            uint64_t gdim[2] = { static_cast<uint64_t>(K), static_cast<uint64_t>(M) };
-            uint64_t gstr[1] = { static_cast<uint64_t>(K) * sizeof(__nv_bfloat16) };
-            uint32_t bdim[2] = { 256, 8 };
-            uint32_t estr[2] = { 1, 1 };
-            if (cuTensorMapEncodeTiled(
-                    &st.tmap_cache[slot].map,
-                    CU_TENSOR_MAP_DATA_TYPE_BFLOAT16,
-                    2,
-                    const_cast<void*>(x),
-                    gdim,
-                    gstr,
-                    bdim,
-                    estr,
-                    CU_TENSOR_MAP_INTERLEAVE_NONE,
-                    CU_TENSOR_MAP_SWIZZLE_NONE,
-                    CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
-                    CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE
-                ) == CUDA_SUCCESS) {
+            uint64_t gdim[2] = {static_cast<uint64_t>(K), static_cast<uint64_t>(M)};
+            uint64_t gstr[1] = {static_cast<uint64_t>(K) * sizeof(__nv_bfloat16)};
+            uint32_t bdim[2] = {256, 8};
+            uint32_t estr[2] = {1, 1};
+            if (cuTensorMapEncodeTiled(&st.tmap_cache[slot].map, CU_TENSOR_MAP_DATA_TYPE_BFLOAT16, 2,
+                                       const_cast<void*>(x), gdim, gstr, bdim, estr, CU_TENSOR_MAP_INTERLEAVE_NONE,
+                                       CU_TENSOR_MAP_SWIZZLE_NONE, CU_TENSOR_MAP_L2_PROMOTION_L2_128B,
+                                       CU_TENSOR_MAP_FLOAT_OOB_FILL_NONE) == CUDA_SUCCESS) {
                 st.tmap_cache[slot].ptr = x;
                 st.tmap_cache[slot].m = M;
                 hit_map = &st.tmap_cache[slot].map;
@@ -5125,67 +4037,35 @@ extern "C" int anima_adaln_mxfp8_linear_packed_bf16(
             }
         }
         if (hit_map) {
-            adaln_mxfp8_tma_ws_kernel<<<M / 8, 288, 0, stream>>>(
-                *hit_map,
-                reinterpret_cast<const __nv_bfloat16*>(mod_sum),
-                st.x_q,
-                st.x_scale,
-                M, S, mod_stride, n_cb, eps
-            );
+            adaln_mxfp8_tma_ws_kernel<<<M / 8, 288, 0, stream>>>(*hit_map,
+                                                                 reinterpret_cast<const __nv_bfloat16*>(mod_sum),
+                                                                 st.x_q, st.x_scale, M, S, mod_stride, n_cb, eps);
             if (M_pad > M) {
-                zero_mxfp8_tail_rows_kernel<<<M_pad - M, 256, 0, stream>>>(
-                    st.x_q, st.x_scale, M, M_pad, n_cb
-                );
+                zero_mxfp8_tail_rows_kernel<<<M_pad - M, 256, 0, stream>>>(st.x_q, st.x_scale, M, M_pad, n_cb);
             }
             launched_tma = true;
         }
     }
     if (!launched_tma) {
-        adaln_to_mxfp8_d2048_blocked_kernel<<<M_pad, 256, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(x),
-            reinterpret_cast<const __nv_bfloat16*>(mod_sum),
-            st.x_q,
-            st.x_scale,
-            M, S, mod_stride, n_cb, eps
-        );
+        adaln_to_mxfp8_d2048_blocked_kernel<<<M_pad, 256, 0, stream>>>(reinterpret_cast<const __nv_bfloat16*>(x),
+                                                                       reinterpret_cast<const __nv_bfloat16*>(mod_sum),
+                                                                       st.x_q, st.x_scale, M, S, mod_stride, n_cb, eps);
     }
 
     float alpha = 1.0f;
-    return run_block_scaled_matmul(
-        st,
-        CUDA_R_8F_E4M3,
-        CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0,
-        w_fp8,
-        w_scale_blocked,
-        st.x_q,
-        st.x_scale,
-        y_bf16,
-        M, M_pad, N, K,
-        &alpha,
-        CUBLASLT_POINTER_MODE_HOST,
-        stream
-    );
+    return run_block_scaled_matmul(st, CUDA_R_8F_E4M3, CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0, w_fp8, w_scale_blocked,
+                                   st.x_q, st.x_scale, y_bf16, M, M_pad, N, K, &alpha, CUBLASLT_POINTER_MODE_HOST,
+                                   stream);
 }
 
-extern "C" int anima_residual_gate_adaln_mxfp8_linear_packed_bf16(
-    const void* x,
-    const void* y,
-    const void* mod_prev,
-    const void* mod_next,
-    const void* w_fp8,
-    const void* w_scale_blocked,
-    void* out_x,
-    void* out_lin,
-    int G,
-    int S,
-    int N,
-    int K,
-    int mod_prev_stride,
-    int mod_next_stride,
-    float eps,
-    void* stream_ptr
-) {
-    if (G <= 0 || S <= 0 || K != 2048 || (N % 16) != 0 || mod_prev_stride < 3 * K || mod_next_stride < 2 * K || ((mod_prev_stride | mod_next_stride) & 7) != 0) {
+extern "C" int anima_residual_gate_adaln_mxfp8_linear_packed_bf16(const void* x, const void* y, const void* mod_prev,
+                                                                  const void* mod_next, const void* w_fp8,
+                                                                  const void* w_scale_blocked, void* out_x,
+                                                                  void* out_lin, int G, int S, int N, int K,
+                                                                  int mod_prev_stride, int mod_next_stride, float eps,
+                                                                  void* stream_ptr) {
+    if (G <= 0 || S <= 0 || K != 2048 || (N % 16) != 0 || mod_prev_stride < 3 * K || mod_next_stride < 2 * K ||
+        ((mod_prev_stride | mod_next_stride) & 7) != 0) {
         return -1;
     }
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
@@ -5203,43 +4083,18 @@ extern "C" int anima_residual_gate_adaln_mxfp8_linear_packed_bf16(
     if (!st.ensure_x_scale(static_cast<size_t>(M_pad) * scale_cols_pad)) return -4;
 
     residual_gate_adaln_to_mxfp8_d2048_blocked_kernel<<<M_pad, 256, 0, stream>>>(
-        reinterpret_cast<const __nv_bfloat16*>(x),
-        reinterpret_cast<const __nv_bfloat16*>(y),
-        reinterpret_cast<const __nv_bfloat16*>(mod_prev),
-        reinterpret_cast<const __nv_bfloat16*>(mod_next),
-        reinterpret_cast<__nv_bfloat16*>(out_x),
-        st.x_q,
-        st.x_scale,
-        M, S, mod_prev_stride, mod_next_stride, n_cb, eps
-    );
+        reinterpret_cast<const __nv_bfloat16*>(x), reinterpret_cast<const __nv_bfloat16*>(y),
+        reinterpret_cast<const __nv_bfloat16*>(mod_prev), reinterpret_cast<const __nv_bfloat16*>(mod_next),
+        reinterpret_cast<__nv_bfloat16*>(out_x), st.x_q, st.x_scale, M, S, mod_prev_stride, mod_next_stride, n_cb, eps);
 
     float alpha = 1.0f;
-    return run_block_scaled_matmul(
-        st,
-        CUDA_R_8F_E4M3,
-        CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0,
-        w_fp8,
-        w_scale_blocked,
-        st.x_q,
-        st.x_scale,
-        out_lin,
-        M, M_pad, N, K,
-        &alpha,
-        CUBLASLT_POINTER_MODE_HOST,
-        stream
-    );
+    return run_block_scaled_matmul(st, CUDA_R_8F_E4M3, CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0, w_fp8, w_scale_blocked,
+                                   st.x_q, st.x_scale, out_lin, M, M_pad, N, K, &alpha, CUBLASLT_POINTER_MODE_HOST,
+                                   stream);
 }
 
-extern "C" int anima_mxfp8_linear_add_bf16(
-    const void* x_bf16,
-    const void* w_fp8,
-    const void* w_scale_blocked,
-    void* y_inout_bf16,
-    int M,
-    int N,
-    int K,
-    void* stream_ptr
-) {
+extern "C" int anima_mxfp8_linear_add_bf16(const void* x_bf16, const void* w_fp8, const void* w_scale_blocked,
+                                           void* y_inout_bf16, int M, int N, int K, void* stream_ptr) {
     if ((K % 32) != 0 || (N % 16) != 0) return -1;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     DeviceState& st = get_state();
@@ -5258,49 +4113,17 @@ extern "C" int anima_mxfp8_linear_add_bf16(
     int threads = 256;
     int blocks = (total_groups + threads - 1) / threads;
     quantize_bf16_to_mxfp8_blocked_kernel<<<blocks, threads, 0, stream>>>(
-        reinterpret_cast<const __nv_bfloat16*>(x_bf16),
-        st.x_q,
-        st.x_scale,
-        M,
-        M_pad,
-        K,
-        scale_cols,
-        scale_cols_pad,
-        n_cb
-    );
+        reinterpret_cast<const __nv_bfloat16*>(x_bf16), st.x_q, st.x_scale, M, M_pad, K, scale_cols, scale_cols_pad,
+        n_cb);
 
     float alpha = 1.0f;
-    return run_block_scaled_matmul(
-        st,
-        CUDA_R_8F_E4M3,
-        CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0,
-        w_fp8,
-        w_scale_blocked,
-        st.x_q,
-        st.x_scale,
-        y_inout_bf16,
-        M,
-        M_pad,
-        N,
-        K,
-        &alpha,
-        CUBLASLT_POINTER_MODE_HOST,
-        stream,
-        1.0f
-    );
+    return run_block_scaled_matmul(st, CUDA_R_8F_E4M3, CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0, w_fp8, w_scale_blocked,
+                                   st.x_q, st.x_scale, y_inout_bf16, M, M_pad, N, K, &alpha, CUBLASLT_POINTER_MODE_HOST,
+                                   stream, 1.0f);
 }
 
-extern "C" int anima_nvfp4_linear_add_bf16(
-    const void* x_bf16,
-    const void* w_fp4,
-    const void* w_scale_blocked,
-    float w_scale_2,
-    void* y_inout_bf16,
-    int M,
-    int N,
-    int K,
-    void* stream_ptr
-) {
+extern "C" int anima_nvfp4_linear_add_bf16(const void* x_bf16, const void* w_fp4, const void* w_scale_blocked,
+                                           float w_scale_2, void* y_inout_bf16, int M, int N, int K, void* stream_ptr) {
     if ((K % 16) != 0 || (N % 16) != 0) return -1;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     DeviceState& st = get_state();
@@ -5328,70 +4151,26 @@ extern "C" int anima_nvfp4_linear_add_bf16(
     if (d_pair && !is_first) {
         cudaMemsetAsync(d_pair + 1, 0, sizeof(float), stream);
         quantize_bf16_to_nvfp4_blocked_kernel<<<blocks, threads, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(x_bf16),
-            d_pair,
-            st.x_q,
-            st.x_scale,
-            w_scale_2,
-            st.alpha_buf,
-            DELAYED_HEADROOM,
-            d_pair + 1,
-            M,
-            M_pad,
-            K,
-            scale_cols,
-            scale_cols_pad,
-            n_cb
-        );
+            reinterpret_cast<const __nv_bfloat16*>(x_bf16), d_pair, st.x_q, st.x_scale, w_scale_2, st.alpha_buf,
+            DELAYED_HEADROOM, d_pair + 1, M, M_pad, K, scale_cols, scale_cols_pad, n_cb);
         cudaMemcpyAsync(d_pair, d_pair + 1, sizeof(float), cudaMemcpyDeviceToDevice, stream);
     } else {
         cudaMemsetAsync(st.amax_buf, 0, sizeof(float), stream);
         size_t n_elems = static_cast<size_t>(M) * K;
         int amax_blocks = static_cast<int>(min(static_cast<size_t>(256), (n_elems + 255) / 256));
-        compute_amax_bf16_kernel<<<amax_blocks, 256, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(x_bf16),
-            n_elems,
-            st.amax_buf
-        );
+        compute_amax_bf16_kernel<<<amax_blocks, 256, 0, stream>>>(reinterpret_cast<const __nv_bfloat16*>(x_bf16),
+                                                                  n_elems, st.amax_buf);
         quantize_bf16_to_nvfp4_blocked_kernel<<<blocks, threads, 0, stream>>>(
-            reinterpret_cast<const __nv_bfloat16*>(x_bf16),
-            st.amax_buf,
-            st.x_q,
-            st.x_scale,
-            w_scale_2,
-            st.alpha_buf,
-            1.0f,
-            nullptr,
-            M,
-            M_pad,
-            K,
-            scale_cols,
-            scale_cols_pad,
-            n_cb
-        );
+            reinterpret_cast<const __nv_bfloat16*>(x_bf16), st.amax_buf, st.x_q, st.x_scale, w_scale_2, st.alpha_buf,
+            1.0f, nullptr, M, M_pad, K, scale_cols, scale_cols_pad, n_cb);
         if (d_pair) {
             cudaMemcpyAsync(d_pair, st.amax_buf, sizeof(float), cudaMemcpyDeviceToDevice, stream);
         }
     }
 
-    return run_block_scaled_matmul(
-        st,
-        CUDA_R_4F_E2M1,
-        CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3,
-        w_fp4,
-        w_scale_blocked,
-        st.x_q,
-        st.x_scale,
-        y_inout_bf16,
-        M,
-        M_pad,
-        N,
-        K,
-        st.alpha_buf,
-        CUBLASLT_POINTER_MODE_DEVICE,
-        stream,
-        1.0f
-    );
+    return run_block_scaled_matmul(st, CUDA_R_4F_E2M1, CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3, w_fp4, w_scale_blocked,
+                                   st.x_q, st.x_scale, y_inout_bf16, M, M_pad, N, K, st.alpha_buf,
+                                   CUBLASLT_POINTER_MODE_DEVICE, stream, 1.0f);
 }
 
 extern "C" int anima_cuda_host_register(void* ptr, size_t bytes) {
@@ -5404,12 +4183,7 @@ extern "C" int anima_cuda_host_unregister(void* ptr) {
     return static_cast<int>(cudaHostUnregister(ptr));
 }
 
-extern "C" int anima_cuda_copy_h2d_async(
-    void* dst_dev,
-    const void* src_host,
-    size_t bytes,
-    void* compute_stream_ptr
-) {
+extern "C" int anima_cuda_copy_h2d_async(void* dst_dev, const void* src_host, size_t bytes, void* compute_stream_ptr) {
     if (!dst_dev || !src_host || bytes == 0) return 0;
     cudaStream_t compute_stream = reinterpret_cast<cudaStream_t>(compute_stream_ptr);
     DeviceState& st = get_state();
@@ -5447,13 +4221,8 @@ extern "C" int anima_cuda_slot_mark_done(int slot, void* compute_stream_ptr) {
     return static_cast<int>(cudaEventRecord(st.ev_slot_free[slot], compute_stream));
 }
 
-extern "C" int anima_cuda_copy_h2d_slot_async(
-    int slot,
-    int wait_slot_event,
-    void* dst_dev,
-    const void* src_host,
-    size_t bytes
-) {
+extern "C" int anima_cuda_copy_h2d_slot_async(int slot, int wait_slot_event, void* dst_dev, const void* src_host,
+                                              size_t bytes) {
     if (!dst_dev || !src_host || bytes == 0) return 0;
     if (slot < 0 || slot > 1) return -1;
     DeviceState& st = get_state();
@@ -5541,13 +4310,8 @@ extern "C" int anima_upload_pool_mark_allocs(void* pool_ptr, void* compute_strea
     return 0;
 }
 
-extern "C" int anima_upload_pool_copy_h2d(
-    void* pool_ptr,
-    int worker_id,
-    void* dst_dev,
-    const void* src_host,
-    size_t bytes
-) {
+extern "C" int anima_upload_pool_copy_h2d(void* pool_ptr, int worker_id, void* dst_dev, const void* src_host,
+                                          size_t bytes) {
     if (!pool_ptr || worker_id < 0 || !dst_dev || !src_host) return -1;
     auto* p = reinterpret_cast<AnimaUploadPool*>(pool_ptr);
     if (worker_id >= p->n_workers) return -2;
@@ -5594,11 +4358,8 @@ extern "C" void anima_upload_pool_destroy(void* pool_ptr) {
 // Phase 2.1: Zero-Alloc Sampler Helpers & Fused CFG + Euler / DPM++ 2M Kernels
 // ============================================================================
 
-__global__ void copy_broadcast_b2_bf16_kernel(
-    __nv_bfloat16* __restrict__ dst_b2,
-    const __nv_bfloat16* __restrict__ src_b1,
-    size_t n_elems
-) {
+__global__ void copy_broadcast_b2_bf16_kernel(__nv_bfloat16* __restrict__ dst_b2,
+                                              const __nv_bfloat16* __restrict__ src_b1, size_t n_elems) {
     size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (((reinterpret_cast<uintptr_t>(dst_b2) | reinterpret_cast<uintptr_t>(src_b1)) & 15) == 0 && (n_elems & 7) == 0) {
         size_t n_vec = n_elems >> 3;
@@ -5614,23 +4375,16 @@ __global__ void copy_broadcast_b2_bf16_kernel(
     }
 }
 
-extern "C" int anima_copy_broadcast_b2_bf16(
-    void* dst_b2,
-    const void* src_b1,
-    size_t n_elems,
-    void* stream_ptr
-) {
+extern "C" int anima_copy_broadcast_b2_bf16(void* dst_b2, const void* src_b1, size_t n_elems, void* stream_ptr) {
     if (n_elems == 0) return 0;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
-    bool vec = (((reinterpret_cast<uintptr_t>(dst_b2) | reinterpret_cast<uintptr_t>(src_b1)) & 15) == 0 && (n_elems & 7) == 0);
+    bool vec =
+        (((reinterpret_cast<uintptr_t>(dst_b2) | reinterpret_cast<uintptr_t>(src_b1)) & 15) == 0 && (n_elems & 7) == 0);
     size_t work = vec ? (n_elems >> 3) : n_elems;
     int threads = 256;
     int blocks = static_cast<int>((work + threads - 1) / threads);
     copy_broadcast_b2_bf16_kernel<<<blocks, threads, 0, stream>>>(
-        reinterpret_cast<__nv_bfloat16*>(dst_b2),
-        reinterpret_cast<const __nv_bfloat16*>(src_b1),
-        n_elems
-    );
+        reinterpret_cast<__nv_bfloat16*>(dst_b2), reinterpret_cast<const __nv_bfloat16*>(src_b1), n_elems);
     return static_cast<int>(cudaGetLastError());
 }
 
@@ -5644,20 +4398,12 @@ __global__ void fill_scalar_bf16_kernel(__nv_bfloat16* __restrict__ dst, float v
 extern "C" int anima_fill_scalar_bf16(void* dst, float val, int count, void* stream_ptr) {
     if (count <= 0) return 0;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
-    fill_scalar_bf16_kernel<<<(count + 31) / 32, 32, 0, stream>>>(
-        reinterpret_cast<__nv_bfloat16*>(dst), val, count
-    );
+    fill_scalar_bf16_kernel<<<(count + 31) / 32, 32, 0, stream>>>(reinterpret_cast<__nv_bfloat16*>(dst), val, count);
     return static_cast<int>(cudaGetLastError());
 }
 
-__global__ void cfg_euler_step_bf16_kernel(
-    __nv_bfloat16* __restrict__ x_inout,
-    const __nv_bfloat16* __restrict__ v_b,
-    int batch,
-    float cfg,
-    float dt,
-    size_t n_elems
-) {
+__global__ void cfg_euler_step_bf16_kernel(__nv_bfloat16* __restrict__ x_inout, const __nv_bfloat16* __restrict__ v_b,
+                                           int batch, float cfg, float dt, size_t n_elems) {
     size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= n_elems) return;
     float v = __bfloat162float(v_b[i]);
@@ -5669,39 +4415,21 @@ __global__ void cfg_euler_step_bf16_kernel(
     x_inout[i] = __float2bfloat16_rn(x + v * dt);
 }
 
-extern "C" int anima_cfg_euler_step_bf16(
-    void* x_inout,
-    const void* v_b,
-    int batch,
-    float cfg,
-    float dt,
-    size_t n_elems,
-    void* stream_ptr
-) {
+extern "C" int anima_cfg_euler_step_bf16(void* x_inout, const void* v_b, int batch, float cfg, float dt, size_t n_elems,
+                                         void* stream_ptr) {
     if (n_elems == 0) return 0;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     int threads = 256;
     int blocks = static_cast<int>((n_elems + threads - 1) / threads);
-    cfg_euler_step_bf16_kernel<<<blocks, threads, 0, stream>>>(
-        reinterpret_cast<__nv_bfloat16*>(x_inout),
-        reinterpret_cast<const __nv_bfloat16*>(v_b),
-        batch, cfg, dt, n_elems
-    );
+    cfg_euler_step_bf16_kernel<<<blocks, threads, 0, stream>>>(reinterpret_cast<__nv_bfloat16*>(x_inout),
+                                                               reinterpret_cast<const __nv_bfloat16*>(v_b), batch, cfg,
+                                                               dt, n_elems);
     return static_cast<int>(cudaGetLastError());
 }
 
-__global__ void cfg_dpmpp2m_step_bf16_kernel(
-    __nv_bfloat16* __restrict__ x_inout,
-    const __nv_bfloat16* __restrict__ v_b,
-    __nv_bfloat16* __restrict__ prev_x0_inout,
-    int has_prev,
-    int batch,
-    float cfg,
-    float sigma,
-    float ratio,
-    float corr_coeff,
-    size_t n_elems
-) {
+__global__ void cfg_dpmpp2m_step_bf16_kernel(__nv_bfloat16* __restrict__ x_inout, const __nv_bfloat16* __restrict__ v_b,
+                                             __nv_bfloat16* __restrict__ prev_x0_inout, int has_prev, int batch,
+                                             float cfg, float sigma, float ratio, float corr_coeff, size_t n_elems) {
     size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (i >= n_elems) return;
     float v = __bfloat162float(v_b[i]);
@@ -5721,29 +4449,16 @@ __global__ void cfg_dpmpp2m_step_bf16_kernel(
     x_inout[i] = __float2bfloat16_rn(x * ratio + d_eff * (1.0f - ratio));
 }
 
-extern "C" int anima_cfg_dpmpp2m_step_bf16(
-    void* x_inout,
-    const void* v_b,
-    void* prev_x0_inout,
-    int has_prev,
-    int batch,
-    float cfg,
-    float sigma,
-    float ratio,
-    float corr_coeff,
-    size_t n_elems,
-    void* stream_ptr
-) {
+extern "C" int anima_cfg_dpmpp2m_step_bf16(void* x_inout, const void* v_b, void* prev_x0_inout, int has_prev, int batch,
+                                           float cfg, float sigma, float ratio, float corr_coeff, size_t n_elems,
+                                           void* stream_ptr) {
     if (n_elems == 0) return 0;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     int threads = 256;
     int blocks = static_cast<int>((n_elems + threads - 1) / threads);
     cfg_dpmpp2m_step_bf16_kernel<<<blocks, threads, 0, stream>>>(
-        reinterpret_cast<__nv_bfloat16*>(x_inout),
-        reinterpret_cast<const __nv_bfloat16*>(v_b),
-        reinterpret_cast<__nv_bfloat16*>(prev_x0_inout),
-        has_prev, batch, cfg, sigma, ratio, corr_coeff, n_elems
-    );
+        reinterpret_cast<__nv_bfloat16*>(x_inout), reinterpret_cast<const __nv_bfloat16*>(v_b),
+        reinterpret_cast<__nv_bfloat16*>(prev_x0_inout), has_prev, batch, cfg, sigma, ratio, corr_coeff, n_elems);
     return static_cast<int>(cudaGetLastError());
 }
 
@@ -5761,11 +4476,8 @@ struct FbCacheDevState {
     float threshold;
 };
 
-__global__ void fbcache_decide_kernel(
-    const float* __restrict__ pair_sum,
-    FbCacheDevState* __restrict__ st,
-    cudaGraphConditionalHandle handle
-) {
+__global__ void fbcache_decide_kernel(const float* __restrict__ pair_sum, FbCacheDevState* __restrict__ st,
+                                      cudaGraphConditionalHandle handle) {
     st->total_evals += 1;
     bool is_hit = false;
     if (st->eligible && st->has_cache && st->consecutive_skips < st->max_skips) {
@@ -5794,14 +4506,8 @@ __global__ void fbcache_zero_pair_kernel(float* __restrict__ pair_sum) {
     pair_sum[1] = 0.0f;
 }
 
-__global__ void fbcache_set_step_params_kernel(
-    FbCacheDevState* __restrict__ st,
-    int eligible,
-    int max_skips,
-    float threshold,
-    int reset_state,
-    int seed_has_cache
-) {
+__global__ void fbcache_set_step_params_kernel(FbCacheDevState* __restrict__ st, int eligible, int max_skips,
+                                               float threshold, int reset_state, int seed_has_cache) {
     if (reset_state) {
         st->has_cache = seed_has_cache;
         st->consecutive_skips = 0;
@@ -5824,7 +4530,8 @@ struct FbCacheCondGraph {
 extern "C" int anima_fbcache_cond_graph_begin_child(void* stream_ptr, void* child_graph_ptr) {
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     cudaGraph_t child = reinterpret_cast<cudaGraph_t>(child_graph_ptr);
-    return static_cast<int>(cudaStreamBeginCaptureToGraph(stream, child, nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal));
+    return static_cast<int>(
+        cudaStreamBeginCaptureToGraph(stream, child, nullptr, nullptr, 0, cudaStreamCaptureModeThreadLocal));
 }
 
 extern "C" int anima_fbcache_cond_graph_end_child(void* stream_ptr) {
@@ -5833,11 +4540,7 @@ extern "C" int anima_fbcache_cond_graph_end_child(void* stream_ptr) {
     return static_cast<int>(cudaStreamEndCapture(stream, &unused));
 }
 
-extern "C" int anima_fbcache_cond_graph_create_root(
-    void** out_ctx,
-    void** out_head_graph,
-    void** out_tail_graph
-) {
+extern "C" int anima_fbcache_cond_graph_create_root(void** out_ctx, void** out_head_graph, void** out_tail_graph) {
     auto* ctx = new FbCacheCondGraph();
     cudaError_t err = cudaMalloc(&ctx->d_state, sizeof(FbCacheDevState));
     if (err == cudaSuccess) err = cudaMalloc(&ctx->d_pair, 2 * sizeof(float));
@@ -5868,22 +4571,16 @@ extern "C" int anima_fbcache_cond_graph_create_root(
     return 0;
 }
 
-extern "C" int anima_fbcache_cond_graph_add_topology(
-    void* ctx_ptr,
-    void* head_graph_ptr,
-    void* tail_graph_ptr,
-    void** out_body_graph,
-    void** out_skip_graph,
-    const void* s_r0,
-    const void* prev_r0,
-    size_t r0_elems
-) {
+extern "C" int anima_fbcache_cond_graph_add_topology(void* ctx_ptr, void* head_graph_ptr, void* tail_graph_ptr,
+                                                     void** out_body_graph, void** out_skip_graph, const void* s_r0,
+                                                     const void* prev_r0, size_t r0_elems) {
     auto* ctx = reinterpret_cast<FbCacheCondGraph*>(ctx_ptr);
     if (!ctx) return -1;
     cudaGraph_t head_g = reinterpret_cast<cudaGraph_t>(head_graph_ptr);
     cudaGraph_t tail_g = reinterpret_cast<cudaGraph_t>(tail_graph_ptr);
 
-    cudaGraphNode_t n_head = nullptr, n_zero = nullptr, n_rel = nullptr, n_dec = nullptr, n_if = nullptr, n_tail = nullptr;
+    cudaGraphNode_t n_head = nullptr, n_zero = nullptr, n_rel = nullptr, n_dec = nullptr, n_if = nullptr,
+                    n_tail = nullptr;
     cudaGraph_t if_graphs[2] = {nullptr, nullptr};
 
     cudaError_t err = cudaGraphAddChildGraphNode(&n_head, ctx->root, nullptr, 0, head_g);
@@ -5894,7 +4591,7 @@ extern "C" int anima_fbcache_cond_graph_add_topology(
         kp.func = reinterpret_cast<void*>(fbcache_zero_pair_kernel);
         kp.gridDim = dim3(1);
         kp.blockDim = dim3(1);
-        void* args[1] = { &ctx->d_pair };
+        void* args[1] = {&ctx->d_pair};
         kp.kernelParams = args;
         err = cudaGraphAddKernelNode(&n_zero, ctx->root, &n_head, 1, &kp);
     }
@@ -5909,7 +4606,7 @@ extern "C" int anima_fbcache_cond_graph_add_topology(
         kp.func = reinterpret_cast<void*>(rel_l1_diff_bf16_kernel);
         kp.gridDim = dim3(blocks);
         kp.blockDim = dim3(256);
-        void* args[4] = { &a_p, &b_p, &ctx->d_pair, &n_val };
+        void* args[4] = {&a_p, &b_p, &ctx->d_pair, &n_val};
         kp.kernelParams = args;
         err = cudaGraphAddKernelNode(&n_rel, ctx->root, &n_zero, 1, &kp);
     }
@@ -5918,7 +4615,7 @@ extern "C" int anima_fbcache_cond_graph_add_topology(
         kp.func = reinterpret_cast<void*>(fbcache_decide_kernel);
         kp.gridDim = dim3(1);
         kp.blockDim = dim3(1);
-        void* args[3] = { &ctx->d_pair, &ctx->d_state, &ctx->handle };
+        void* args[3] = {&ctx->d_pair, &ctx->d_state, &ctx->handle};
         kp.kernelParams = args;
         err = cudaGraphAddKernelNode(&n_dec, ctx->root, &n_rel, 1, &kp);
     }
@@ -5958,21 +4655,13 @@ extern "C" int anima_fbcache_cond_graph_instantiate(void* ctx_ptr) {
     return 0;
 }
 
-extern "C" int anima_fbcache_cond_graph_set_params(
-    void* ctx_ptr,
-    int eligible,
-    int max_skips,
-    float threshold,
-    int reset_state,
-    int seed_has_cache,
-    void* stream_ptr
-) {
+extern "C" int anima_fbcache_cond_graph_set_params(void* ctx_ptr, int eligible, int max_skips, float threshold,
+                                                   int reset_state, int seed_has_cache, void* stream_ptr) {
     auto* ctx = reinterpret_cast<FbCacheCondGraph*>(ctx_ptr);
     if (!ctx) return -1;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
-    fbcache_set_step_params_kernel<<<1, 1, 0, stream>>>(
-        ctx->d_state, eligible, max_skips, threshold, reset_state, seed_has_cache
-    );
+    fbcache_set_step_params_kernel<<<1, 1, 0, stream>>>(ctx->d_state, eligible, max_skips, threshold, reset_state,
+                                                        seed_has_cache);
     return static_cast<int>(cudaGetLastError());
 }
 
@@ -5983,12 +4672,7 @@ extern "C" int anima_fbcache_cond_graph_launch(void* ctx_ptr, void* stream_ptr) 
     return static_cast<int>(cudaGraphLaunch(ctx->exec, stream));
 }
 
-extern "C" int anima_fbcache_cond_graph_read_stats(
-    void* ctx_ptr,
-    int* out_hits,
-    int* out_evals,
-    void* stream_ptr
-) {
+extern "C" int anima_fbcache_cond_graph_read_stats(void* ctx_ptr, int* out_hits, int* out_evals, void* stream_ptr) {
     auto* ctx = reinterpret_cast<FbCacheCondGraph*>(ctx_ptr);
     if (!ctx) return -1;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
@@ -6016,23 +4700,11 @@ extern "C" void anima_fbcache_cond_graph_destroy(void* ctx_ptr) {
 // High-Resolution Tiled VAE: In-Place NHWC Scatter-Add & Finalize Kernels
 // ============================================================================
 
-__global__ void vae_tile_scatter_add_nhwc_bf16_kernel(
-    const __nv_bfloat16* __restrict__ tile_nhwc,
-    float* __restrict__ accum_nhwc,
-    float* __restrict__ weight_sum,
-    int B,
-    int oh,
-    int ow,
-    int out_h,
-    int out_w,
-    int gy,
-    int gx,
-    int feather,
-    int has_top,
-    int has_bottom,
-    int has_left,
-    int has_right
-) {
+__global__ void vae_tile_scatter_add_nhwc_bf16_kernel(const __nv_bfloat16* __restrict__ tile_nhwc,
+                                                      float* __restrict__ accum_nhwc, float* __restrict__ weight_sum,
+                                                      int B, int oh, int ow, int out_h, int out_w, int gy, int gx,
+                                                      int feather, int has_top, int has_bottom, int has_left,
+                                                      int has_right) {
     size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     size_t hw = static_cast<size_t>(oh) * ow;
     size_t total = static_cast<size_t>(B) * hw;
@@ -6068,50 +4740,30 @@ __global__ void vae_tile_scatter_add_nhwc_bf16_kernel(
     }
 }
 
-extern "C" int anima_vae_tile_scatter_add_nhwc_bf16(
-    const void* tile_nhwc,
-    void* accum_nhwc,
-    void* weight_sum,
-    int B,
-    int oh,
-    int ow,
-    int out_h,
-    int out_w,
-    int gy,
-    int gx,
-    int feather,
-    int has_top,
-    int has_bottom,
-    int has_left,
-    int has_right,
-    void* stream_ptr
-) {
+extern "C" int anima_vae_tile_scatter_add_nhwc_bf16(const void* tile_nhwc, void* accum_nhwc, void* weight_sum, int B,
+                                                    int oh, int ow, int out_h, int out_w, int gy, int gx, int feather,
+                                                    int has_top, int has_bottom, int has_left, int has_right,
+                                                    void* stream_ptr) {
     if (B <= 0 || oh <= 0 || ow <= 0 || out_h <= 0 || out_w <= 0) return -1;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     size_t total = static_cast<size_t>(B) * oh * ow;
     int threads = 256;
     int blocks = static_cast<int>((total + threads - 1) / threads);
     vae_tile_scatter_add_nhwc_bf16_kernel<<<blocks, threads, 0, stream>>>(
-        reinterpret_cast<const __nv_bfloat16*>(tile_nhwc),
-        reinterpret_cast<float*>(accum_nhwc),
-        reinterpret_cast<float*>(weight_sum),
-        B, oh, ow, out_h, out_w, gy, gx, feather,
-        has_top, has_bottom, has_left, has_right
-    );
+        reinterpret_cast<const __nv_bfloat16*>(tile_nhwc), reinterpret_cast<float*>(accum_nhwc),
+        reinterpret_cast<float*>(weight_sum), B, oh, ow, out_h, out_w, gy, gx, feather, has_top, has_bottom, has_left,
+        has_right);
     return static_cast<int>(cudaGetLastError());
 }
 
-__global__ void vae_accum_nhwc_f32_to_rgb_u8_kernel(
-    const float* __restrict__ accum_nhwc,
-    const float* __restrict__ weight_sum,
-    uint8_t* __restrict__ out_u8,
-    size_t hw
-) {
+__global__ void vae_accum_nhwc_f32_to_rgb_u8_kernel(const float* __restrict__ accum_nhwc,
+                                                    const float* __restrict__ weight_sum, uint8_t* __restrict__ out_u8,
+                                                    size_t hw) {
     size_t px = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (px >= hw) return;
     float inv_w = 1.0f / fmaxf(weight_sum[px], 1e-6f);
     size_t base = px * 3;
-    #pragma unroll
+#pragma unroll
     for (int c = 0; c < 3; ++c) {
         float v = (accum_nhwc[base + c] * inv_w + 1.0f) * 0.5f;
         v = fminf(fmaxf(v, 0.0f), 1.0f);
@@ -6119,55 +4771,36 @@ __global__ void vae_accum_nhwc_f32_to_rgb_u8_kernel(
     }
 }
 
-extern "C" int anima_vae_accum_nhwc_f32_to_rgb_u8(
-    const void* accum_nhwc,
-    const void* weight_sum,
-    void* out_u8,
-    int H,
-    int W,
-    void* stream_ptr
-) {
+extern "C" int anima_vae_accum_nhwc_f32_to_rgb_u8(const void* accum_nhwc, const void* weight_sum, void* out_u8, int H,
+                                                  int W, void* stream_ptr) {
     if (H <= 0 || W <= 0) return -1;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     size_t hw = static_cast<size_t>(H) * W;
     int threads = 256;
     int blocks = static_cast<int>((hw + threads - 1) / threads);
-    vae_accum_nhwc_f32_to_rgb_u8_kernel<<<blocks, threads, 0, stream>>>(
-        reinterpret_cast<const float*>(accum_nhwc),
-        reinterpret_cast<const float*>(weight_sum),
-        reinterpret_cast<uint8_t*>(out_u8),
-        hw
-    );
+    vae_accum_nhwc_f32_to_rgb_u8_kernel<<<blocks, threads, 0, stream>>>(reinterpret_cast<const float*>(accum_nhwc),
+                                                                        reinterpret_cast<const float*>(weight_sum),
+                                                                        reinterpret_cast<uint8_t*>(out_u8), hw);
     return static_cast<int>(cudaGetLastError());
 }
 
-__global__ void vae_accum_nhwc_f32_to_image_f32_kernel(
-    float* __restrict__ accum_nhwc,
-    const float* __restrict__ weight_sum,
-    int B,
-    size_t hw
-) {
+__global__ void vae_accum_nhwc_f32_to_image_f32_kernel(float* __restrict__ accum_nhwc,
+                                                       const float* __restrict__ weight_sum, int B, size_t hw) {
     size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     size_t total = static_cast<size_t>(B) * hw;
     if (idx >= total) return;
     size_t px = idx % hw;
     float inv_w = 1.0f / fmaxf(weight_sum[px], 1e-6f);
     size_t base = idx * 3;
-    #pragma unroll
+#pragma unroll
     for (int c = 0; c < 3; ++c) {
         float v = (accum_nhwc[base + c] * inv_w + 1.0f) * 0.5f;
         accum_nhwc[base + c] = fminf(fmaxf(v, 0.0f), 1.0f);
     }
 }
 
-extern "C" int anima_vae_accum_nhwc_f32_to_image_f32(
-    void* accum_nhwc,
-    const void* weight_sum,
-    int B,
-    int H,
-    int W,
-    void* stream_ptr
-) {
+extern "C" int anima_vae_accum_nhwc_f32_to_image_f32(void* accum_nhwc, const void* weight_sum, int B, int H, int W,
+                                                     void* stream_ptr) {
     if (B <= 0 || H <= 0 || W <= 0) return -1;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     size_t hw = static_cast<size_t>(H) * W;
@@ -6175,10 +4808,7 @@ extern "C" int anima_vae_accum_nhwc_f32_to_image_f32(
     int threads = 256;
     int blocks = static_cast<int>((total + threads - 1) / threads);
     vae_accum_nhwc_f32_to_image_f32_kernel<<<blocks, threads, 0, stream>>>(
-        reinterpret_cast<float*>(accum_nhwc),
-        reinterpret_cast<const float*>(weight_sum),
-        B, hw
-    );
+        reinterpret_cast<float*>(accum_nhwc), reinterpret_cast<const float*>(weight_sum), B, hw);
     return static_cast<int>(cudaGetLastError());
 }
 
@@ -6189,10 +4819,7 @@ extern "C" int anima_vae_accum_nhwc_f32_to_image_f32(
 // into GEMM 1, runs in-place exp2f softmax (SMEM-cached vectorized fast path),
 // and writes directly to out [B, HW, 384] with zero Tensor::cat or extra copies.
 // ============================================================================
-__global__ void vae_row_softmax_smem_inplace_bf16_kernel(
-    __nv_bfloat16* __restrict__ data,
-    int N
-) {
+__global__ void vae_row_softmax_smem_inplace_bf16_kernel(__nv_bfloat16* __restrict__ data, int N) {
     constexpr float LOG2E = 1.4426950408889634f;
     extern __shared__ __nv_bfloat16 s_row[];
     int row = blockIdx.x;
@@ -6207,7 +4834,7 @@ __global__ void vae_row_softmax_smem_inplace_bf16_kernel(
         uint4 v = g_vec[i];
         s_vec[i] = v;
         __nv_bfloat162* p = reinterpret_cast<__nv_bfloat162*>(&v);
-        #pragma unroll
+#pragma unroll
         for (int j = 0; j < 4; ++j) {
             float2 f = __bfloat1622float2(p[j]);
             local_max = fmaxf(local_max, fmaxf(f.x, f.y));
@@ -6218,7 +4845,7 @@ __global__ void vae_row_softmax_smem_inplace_bf16_kernel(
     int lane = tid & 31;
     int wid = tid >> 5;
     int nwarps = blockDim.x >> 5;
-    #pragma unroll
+#pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
         local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffff, local_max, off));
     }
@@ -6226,7 +4853,7 @@ __global__ void vae_row_softmax_smem_inplace_bf16_kernel(
     __syncthreads();
     if (wid == 0) {
         float v = (lane < nwarps) ? s_buf[lane] : -1e30f;
-        #pragma unroll
+#pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
             v = fmaxf(v, __shfl_xor_sync(0xffffffff, v, off));
         }
@@ -6239,7 +4866,7 @@ __global__ void vae_row_softmax_smem_inplace_bf16_kernel(
     for (int i = tid; i < nvec; i += blockDim.x) {
         uint4 v = s_vec[i];
         __nv_bfloat162* p = reinterpret_cast<__nv_bfloat162*>(&v);
-        #pragma unroll
+#pragma unroll
         for (int j = 0; j < 4; ++j) {
             float2 f = __bfloat1622float2(p[j]);
             float ex = exp2f(f.x * LOG2E - gmax);
@@ -6250,7 +4877,7 @@ __global__ void vae_row_softmax_smem_inplace_bf16_kernel(
         s_vec[i] = v;
     }
 
-    #pragma unroll
+#pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
         local_sum += __shfl_xor_sync(0xffffffff, local_sum, off);
     }
@@ -6258,7 +4885,7 @@ __global__ void vae_row_softmax_smem_inplace_bf16_kernel(
     __syncthreads();
     if (wid == 0) {
         float v = (lane < nwarps) ? s_buf[lane] : 0.0f;
-        #pragma unroll
+#pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
             v += __shfl_xor_sync(0xffffffff, v, off);
         }
@@ -6270,7 +4897,7 @@ __global__ void vae_row_softmax_smem_inplace_bf16_kernel(
     for (int i = tid; i < nvec; i += blockDim.x) {
         uint4 v = s_vec[i];
         __nv_bfloat162* p = reinterpret_cast<__nv_bfloat162*>(&v);
-        #pragma unroll
+#pragma unroll
         for (int j = 0; j < 4; ++j) {
             float2 f = __bfloat1622float2(p[j]);
             p[j] = __floats2bfloat162_rn(f.x * inv, f.y * inv);
@@ -6279,10 +4906,7 @@ __global__ void vae_row_softmax_smem_inplace_bf16_kernel(
     }
 }
 
-__global__ void vae_row_softmax_generic_inplace_bf16_kernel(
-    __nv_bfloat16* __restrict__ data,
-    int N
-) {
+__global__ void vae_row_softmax_generic_inplace_bf16_kernel(__nv_bfloat16* __restrict__ data, int N) {
     constexpr float LOG2E = 1.4426950408889634f;
     int row = blockIdx.x;
     __nv_bfloat16* row_ptr = data + static_cast<size_t>(row) * N;
@@ -6297,7 +4921,7 @@ __global__ void vae_row_softmax_generic_inplace_bf16_kernel(
     int lane = tid & 31;
     int wid = tid >> 5;
     int nwarps = blockDim.x >> 5;
-    #pragma unroll
+#pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
         local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffff, local_max, off));
     }
@@ -6305,7 +4929,7 @@ __global__ void vae_row_softmax_generic_inplace_bf16_kernel(
     __syncthreads();
     if (wid == 0) {
         float v = (lane < nwarps) ? s_buf[lane] : -1e30f;
-        #pragma unroll
+#pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
             v = fmaxf(v, __shfl_xor_sync(0xffffffff, v, off));
         }
@@ -6321,7 +4945,7 @@ __global__ void vae_row_softmax_generic_inplace_bf16_kernel(
         row_ptr[i] = __float2bfloat16_rn(ev);
     }
 
-    #pragma unroll
+#pragma unroll
     for (int off = 16; off > 0; off >>= 1) {
         local_sum += __shfl_xor_sync(0xffffffff, local_sum, off);
     }
@@ -6329,7 +4953,7 @@ __global__ void vae_row_softmax_generic_inplace_bf16_kernel(
     __syncthreads();
     if (wid == 0) {
         float v = (lane < nwarps) ? s_buf[lane] : 0.0f;
-        #pragma unroll
+#pragma unroll
         for (int off = 16; off > 0; off >>= 1) {
             v += __shfl_xor_sync(0xffffffff, v, off);
         }
@@ -6343,14 +4967,8 @@ __global__ void vae_row_softmax_generic_inplace_bf16_kernel(
     }
 }
 
-extern "C" int anima_vae_attn_d384_qkv_bf16(
-    const void* qkv_ptr,
-    void* out_ptr,
-    int B,
-    int HW,
-    float scale,
-    void* stream_ptr
-) {
+extern "C" int anima_vae_attn_d384_qkv_bf16(const void* qkv_ptr, void* out_ptr, int B, int HW, float scale,
+                                            void* stream_ptr) {
     if (B <= 0 || HW <= 0) return -1;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     constexpr int D = 384;
@@ -6392,11 +5010,9 @@ extern "C" int anima_vae_attn_d384_qkv_bf16(
     if (use_smem_softmax && smem_bytes > 48ULL * 1024) {
         static size_t max_configured_smem = 48ULL * 1024;
         if (smem_bytes > max_configured_smem) {
-            cudaError_t aerr = cudaFuncSetAttribute(
-                vae_row_softmax_smem_inplace_bf16_kernel,
-                cudaFuncAttributeMaxDynamicSharedMemorySize,
-                static_cast<int>(smem_bytes)
-            );
+            cudaError_t aerr =
+                cudaFuncSetAttribute(vae_row_softmax_smem_inplace_bf16_kernel,
+                                     cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(smem_bytes));
             if (aerr != cudaSuccess) {
                 (void)cudaGetLastError();
                 free_scratch();
@@ -6415,14 +5031,38 @@ extern "C" int anima_vae_attn_d384_qkv_bf16(
         bool has_algo1 = false, has_algo2 = false;
 
         void destroy() {
-            if (c2) { cublasLtMatrixLayoutDestroy(c2); c2 = nullptr; }
-            if (b2) { cublasLtMatrixLayoutDestroy(b2); b2 = nullptr; }
-            if (a2) { cublasLtMatrixLayoutDestroy(a2); a2 = nullptr; }
-            if (c1) { cublasLtMatrixLayoutDestroy(c1); c1 = nullptr; }
-            if (b1) { cublasLtMatrixLayoutDestroy(b1); b1 = nullptr; }
-            if (a1) { cublasLtMatrixLayoutDestroy(a1); a1 = nullptr; }
-            if (op2) { cublasLtMatmulDescDestroy(op2); op2 = nullptr; }
-            if (op1) { cublasLtMatmulDescDestroy(op1); op1 = nullptr; }
+            if (c2) {
+                cublasLtMatrixLayoutDestroy(c2);
+                c2 = nullptr;
+            }
+            if (b2) {
+                cublasLtMatrixLayoutDestroy(b2);
+                b2 = nullptr;
+            }
+            if (a2) {
+                cublasLtMatrixLayoutDestroy(a2);
+                a2 = nullptr;
+            }
+            if (c1) {
+                cublasLtMatrixLayoutDestroy(c1);
+                c1 = nullptr;
+            }
+            if (b1) {
+                cublasLtMatrixLayoutDestroy(b1);
+                b1 = nullptr;
+            }
+            if (a1) {
+                cublasLtMatrixLayoutDestroy(a1);
+                a1 = nullptr;
+            }
+            if (op2) {
+                cublasLtMatmulDescDestroy(op2);
+                op2 = nullptr;
+            }
+            if (op1) {
+                cublasLtMatmulDescDestroy(op1);
+                op1 = nullptr;
+            }
             has_algo1 = false;
             has_algo2 = false;
             len = 0;
@@ -6467,12 +5107,16 @@ extern "C" int anima_vae_attn_d384_qkv_bf16(
                 cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof(ws));
                 cublasLtMatmulHeuristicResult_t heur{};
                 int returned = 0;
-                if (cublasLtMatmulAlgoGetHeuristic(st.handle, op1, a1, b1, c1, c1, pref, 1, &heur, &returned) == CUBLAS_STATUS_SUCCESS && returned > 0) {
+                if (cublasLtMatmulAlgoGetHeuristic(st.handle, op1, a1, b1, c1, c1, pref, 1, &heur, &returned) ==
+                        CUBLAS_STATUS_SUCCESS &&
+                    returned > 0) {
                     algo1 = heur.algo;
                     has_algo1 = true;
                 }
                 returned = 0;
-                if (cublasLtMatmulAlgoGetHeuristic(st.handle, op2, a2, b2, c2, c2, pref, 1, &heur, &returned) == CUBLAS_STATUS_SUCCESS && returned > 0) {
+                if (cublasLtMatmulAlgoGetHeuristic(st.handle, op2, a2, b2, c2, c2, pref, 1, &heur, &returned) ==
+                        CUBLAS_STATUS_SUCCESS &&
+                    returned > 0) {
                     algo2 = heur.algo;
                     has_algo2 = true;
                 }
@@ -6510,18 +5154,9 @@ extern "C" int anima_vae_attn_d384_qkv_bf16(
             const __nv_bfloat16* q_chunk = qkv_b + static_cast<size_t>(s) * ROW_STRIDE;
             __nv_bfloat16* o_chunk = out_b + static_cast<size_t>(s) * D;
 
-            cublasStatus_t st1 = cublasLtMatmul(
-                st.handle, plan.op1,
-                &alpha1,
-                k_b, plan.a1,
-                q_chunk, plan.b1,
-                &beta,
-                d_s, plan.c1,
-                d_s, plan.c1,
-                plan.has_algo1 ? &plan.algo1 : nullptr,
-                st.workspace, WORKSPACE_BYTES,
-                stream
-            );
+            cublasStatus_t st1 =
+                cublasLtMatmul(st.handle, plan.op1, &alpha1, k_b, plan.a1, q_chunk, plan.b1, &beta, d_s, plan.c1, d_s,
+                               plan.c1, plan.has_algo1 ? &plan.algo1 : nullptr, st.workspace, WORKSPACE_BYTES, stream);
             if (st1 != CUBLAS_STATUS_SUCCESS) {
                 rc = 1000 + static_cast<int>(st1);
                 break;
@@ -6529,12 +5164,10 @@ extern "C" int anima_vae_attn_d384_qkv_bf16(
 
             if (use_smem_softmax) {
                 vae_row_softmax_smem_inplace_bf16_kernel<<<len, 512, smem_bytes, stream>>>(
-                    reinterpret_cast<__nv_bfloat16*>(d_s), HW
-                );
+                    reinterpret_cast<__nv_bfloat16*>(d_s), HW);
             } else {
                 vae_row_softmax_generic_inplace_bf16_kernel<<<len, 256, 0, stream>>>(
-                    reinterpret_cast<__nv_bfloat16*>(d_s), HW
-                );
+                    reinterpret_cast<__nv_bfloat16*>(d_s), HW);
             }
             cudaError_t serr = cudaGetLastError();
             if (serr != cudaSuccess) {
@@ -6543,17 +5176,8 @@ extern "C" int anima_vae_attn_d384_qkv_bf16(
             }
 
             cublasStatus_t st2 = cublasLtMatmul(
-                st.handle, plan.op2,
-                &alpha2,
-                v_b, plan.a2,
-                d_s, plan.b2,
-                &beta,
-                o_chunk, plan.c2,
-                o_chunk, plan.c2,
-                plan.has_algo2 ? &plan.algo2 : nullptr,
-                st.workspace, WORKSPACE_BYTES,
-                stream
-            );
+                st.handle, plan.op2, &alpha2, v_b, plan.a2, d_s, plan.b2, &beta, o_chunk, plan.c2, o_chunk, plan.c2,
+                plan.has_algo2 ? &plan.algo2 : nullptr, st.workspace, WORKSPACE_BYTES, stream);
             if (st2 != CUBLAS_STATUS_SUCCESS) {
                 rc = 2000 + static_cast<int>(st2);
                 break;

@@ -1,0 +1,1275 @@
+{
+  "version": 1,
+  "entries": {
+    "complexity:crates/cuda-ops/build.rs:main": {
+      "rule_id": "warden/complexity",
+      "check": "complexity",
+      "file": "crates/cuda-ops/build.rs",
+      "message": "crates/cuda-ops/build.rs:67 - `main()` score: 61 (> 25)",
+      "max_value": 61
+    },
+    "complexity:crates/cuda-ops/src/lib.rs:vae_tile_scatter_add_accuracy": {
+      "rule_id": "warden/complexity",
+      "check": "complexity",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:7732 - `vae_tile_scatter_add_accuracy()` score: 28 (> 25)",
+      "max_value": 28
+    },
+    "complexity:crates/models/src/anima/dit.rs:forward_cuda_pipelined": {
+      "rule_id": "warden/complexity",
+      "check": "complexity",
+      "file": "crates/models/src/anima/dit.rs",
+      "message": "crates/models/src/anima/dit.rs:1076 - `forward_cuda_pipelined()` score: 29 (> 25)",
+      "max_value": 29
+    },
+    "complexity:crates/models/src/anima/dit.rs:forward_video_body_cached": {
+      "rule_id": "warden/complexity",
+      "check": "complexity",
+      "file": "crates/models/src/anima/dit.rs",
+      "message": "crates/models/src/anima/dit.rs:2366 - `forward_video_body_cached()` score: 59 (> 25)",
+      "max_value": 59
+    },
+    "complexity:crates/models/src/anima/dit.rs:forward_with_prequant": {
+      "rule_id": "warden/complexity",
+      "check": "complexity",
+      "file": "crates/models/src/anima/dit.rs",
+      "message": "crates/models/src/anima/dit.rs:607 - `forward_with_prequant()` score: 31 (> 25)",
+      "max_value": 31
+    },
+    "complexity:crates/models/src/anima/dit.rs:from_safetensors_with_options": {
+      "rule_id": "warden/complexity",
+      "check": "complexity",
+      "file": "crates/models/src/anima/dit.rs",
+      "message": "crates/models/src/anima/dit.rs:2096 - `from_safetensors_with_options()` score: 31 (> 25)",
+      "max_value": 31
+    },
+    "complexity:crates/models/src/anima/text_encoder.rs:parse_prompt_emphasis": {
+      "rule_id": "warden/complexity",
+      "check": "complexity",
+      "file": "crates/models/src/anima/text_encoder.rs",
+      "message": "crates/models/src/anima/text_encoder.rs:49 - `parse_prompt_emphasis()` score: 60 (> 25)",
+      "max_value": 60
+    },
+    "complexity:crates/models/src/anima/vae.rs:decode_tiled": {
+      "rule_id": "warden/complexity",
+      "check": "complexity",
+      "file": "crates/models/src/anima/vae.rs",
+      "message": "crates/models/src/anima/vae.rs:662 - `decode_tiled()` score: 75 (> 25)",
+      "max_value": 75
+    },
+    "complexity:crates/models/src/common/quant.rs:apply_lora_patches": {
+      "rule_id": "warden/complexity",
+      "check": "complexity",
+      "file": "crates/models/src/common/quant.rs",
+      "message": "crates/models/src/common/quant.rs:1745 - `apply_lora_patches()` score: 28 (> 25)",
+      "max_value": 28
+    },
+    "complexity:crates/models/src/common/quant.rs:fuse_three": {
+      "rule_id": "warden/complexity",
+      "check": "complexity",
+      "file": "crates/models/src/common/quant.rs",
+      "message": "crates/models/src/common/quant.rs:823 - `fuse_three()` score: 35 (> 25)",
+      "max_value": 35
+    },
+    "complexity:crates/models/src/common/quant.rs:load_native_blackwell_weights_ex": {
+      "rule_id": "warden/complexity",
+      "check": "complexity",
+      "file": "crates/models/src/common/quant.rs",
+      "message": "crates/models/src/common/quant.rs:998 - `load_native_blackwell_weights_ex()` score: 119 (> 25)",
+      "max_value": 119
+    },
+    "complexity:crates/models/src/common/quant.rs:load_native_blackwell_weights_with_lora_ex": {
+      "rule_id": "warden/complexity",
+      "check": "complexity",
+      "file": "crates/models/src/common/quant.rs",
+      "message": "crates/models/src/common/quant.rs:1382 - `load_native_blackwell_weights_with_lora_ex()` score: 55 (> 25)",
+      "max_value": 55
+    },
+    "complexity:crates/models/src/common/sampler.rs:sample_flow_matching": {
+      "rule_id": "warden/complexity",
+      "check": "complexity",
+      "file": "crates/models/src/common/sampler.rs",
+      "message": "crates/models/src/common/sampler.rs:375 - `sample_flow_matching()` score: 552 (> 25)",
+      "max_value": 552
+    },
+    "dag:cycle:crates/core/src:traits,types": {
+      "rule_id": "warden/dag/cycle",
+      "check": "dag",
+      "file": "crates/core/src",
+      "message": "Module dependency cycle detected in crates/core/src: traits <-> types"
+    },
+    "dag:cycle:crates/models/src:anima,common": {
+      "rule_id": "warden/dag/cycle",
+      "check": "dag",
+      "file": "crates/models/src",
+      "message": "Module dependency cycle detected in crates/models/src: anima <-> common"
+    },
+    "file-length:crates/cuda-ops/csrc/blackwell_ops.cu": {
+      "rule_id": "warden/file-length",
+      "check": "file-length",
+      "file": "crates/cuda-ops/csrc/blackwell_ops.cu",
+      "message": "crates/cuda-ops/csrc/blackwell_ops.cu has 4612 effective lines (> 800)",
+      "max_value": 4612
+    },
+    "file-length:crates/cuda-ops/csrc/fa2/flash_fwd_kernel.h": {
+      "rule_id": "warden/file-length",
+      "check": "file-length",
+      "file": "crates/cuda-ops/csrc/fa2/flash_fwd_kernel.h",
+      "message": "crates/cuda-ops/csrc/fa2/flash_fwd_kernel.h has 941 effective lines (> 800)",
+      "max_value": 941
+    },
+    "file-length:crates/cuda-ops/csrc/sage/attn_utils.cuh": {
+      "rule_id": "warden/file-length",
+      "check": "file-length",
+      "file": "crates/cuda-ops/csrc/sage/attn_utils.cuh",
+      "message": "crates/cuda-ops/csrc/sage/attn_utils.cuh has 817 effective lines (> 800)",
+      "max_value": 817
+    },
+    "file-length:crates/cuda-ops/src/lib.rs": {
+      "rule_id": "warden/file-length",
+      "check": "file-length",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs has 7245 effective lines (> 800)",
+      "max_value": 7245
+    },
+    "file-length:crates/graph/src/builtin_nodes.rs": {
+      "rule_id": "warden/file-length",
+      "check": "file-length",
+      "file": "crates/graph/src/builtin_nodes.rs",
+      "message": "crates/graph/src/builtin_nodes.rs has 1154 effective lines (> 800)",
+      "max_value": 1154
+    },
+    "file-length:crates/models/src/anima/dit.rs": {
+      "rule_id": "warden/file-length",
+      "check": "file-length",
+      "file": "crates/models/src/anima/dit.rs",
+      "message": "crates/models/src/anima/dit.rs has 2635 effective lines (> 800)",
+      "max_value": 2635
+    },
+    "file-length:crates/models/src/anima/vae.rs": {
+      "rule_id": "warden/file-length",
+      "check": "file-length",
+      "file": "crates/models/src/anima/vae.rs",
+      "message": "crates/models/src/anima/vae.rs has 849 effective lines (> 800)",
+      "max_value": 849
+    },
+    "file-length:crates/models/src/common/quant.rs": {
+      "rule_id": "warden/file-length",
+      "check": "file-length",
+      "file": "crates/models/src/common/quant.rs",
+      "message": "crates/models/src/common/quant.rs has 1845 effective lines (> 800)",
+      "max_value": 1845
+    },
+    "file-length:crates/models/src/common/sampler.rs": {
+      "rule_id": "warden/file-length",
+      "check": "file-length",
+      "file": "crates/models/src/common/sampler.rs",
+      "message": "crates/models/src/common/sampler.rs has 1374 effective lines (> 800)",
+      "max_value": 1374
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:1005:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:1005 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:1013:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:1013 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:1021:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:1021 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:1046:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:1046 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:1056:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:1056 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:1072:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:1072 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:1087:unsafe impl": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:1087 - unsafe impl is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:1092:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:1092 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:1134:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:1134 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:1154:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:1154 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:1157:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:1157 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:1172:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:1172 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:1175:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:1175 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:1190:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:1190 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:1193:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:1193 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:1208:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:1208 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:1211:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:1211 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:1240:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:1240 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:1250:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:1250 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:1260:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:1260 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:1291:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:1291 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:1320:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:1320 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:1345:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:1345 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:1375:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:1375 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:1415:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:1415 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:1473:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:1473 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:1481:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:1481 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:1545:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:1545 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:1595:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:1595 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:1694:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:1694 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:1743:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:1743 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:1750:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:1750 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:1812:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:1812 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:1819:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:1819 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:1880:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:1880 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:1887:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:1887 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:1967:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:1967 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:1990:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:1990 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:2149:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:2149 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:2157:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:2157 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:2243:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:2243 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:2248:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:2248 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:2312:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:2312 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:2318:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:2318 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:2403:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:2403 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:2408:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:2408 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:2501:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:2501 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:2507:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:2507 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:2574:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:2574 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:2580:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:2580 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:2657:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:2657 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:2663:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:2663 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:2779:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:2779 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:2845:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:2845 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:2861:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:2861 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:2966:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:2966 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:2975:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:2975 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:3080:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:3080 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:3091:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:3091 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:3188:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:3188 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:3196:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:3196 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:3293:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:3293 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:3303:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:3303 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:3410:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:3410 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:3419:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:3419 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:3554:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:3554 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:3569:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:3569 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:3716:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:3716 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:3730:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:3730 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:3869:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:3869 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:3875:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:3875 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:3960:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:3960 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:3965:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:3965 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:4051:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:4051 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:4059:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:4059 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:4191:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:4191 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:4202:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:4202 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:4314:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:4314 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:4318:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:4318 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:4355:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:4355 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:4359:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:4359 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:4411:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:4411 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:4459:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:4459 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:4493:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:4493 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:4540:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:4540 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:4546:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:4546 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:4618:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:4618 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:4625:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:4625 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:4691:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:4691 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:4696:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:4696 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:4740:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:4740 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:4744:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:4744 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:4785:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:4785 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:4789:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:4789 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:4838:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:4838 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:4879:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:4879 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:4884:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:4884 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:4920:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:4920 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:4956:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:4956 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:4960:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:4960 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:5022:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:5022 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:5028:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:5028 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:5109:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:5109 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:5116:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:5116 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:5234:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:5234 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:5245:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:5245 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:708:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:708 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:735:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:735 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:743:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:743 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:752:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:752 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:757:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:757 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:778:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:778 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:797:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:797 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:815:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:815 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:835:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:835 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:849:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:849 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:874:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:874 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:891:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:891 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:895:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:895 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:901:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:901 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:908:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:908 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:918:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:918 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:928:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:928 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:936:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:936 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:944:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:944 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:953:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:953 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:966:unsafe impl": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:966 - unsafe impl is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:971:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:971 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:980:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:980 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/cuda-ops/src/lib.rs:997:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/cuda-ops/src/lib.rs",
+      "message": "crates/cuda-ops/src/lib.rs:997 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:safety:crates/models/src/anima/dit.rs:2131:unsafe block": {
+      "rule_id": "warden/hygiene/unsafe-without-safety",
+      "check": "hygiene",
+      "file": "crates/models/src/anima/dit.rs",
+      "message": "crates/models/src/anima/dit.rs:2131 - unsafe block is missing a `// SAFETY:` comment"
+    },
+    "hygiene:unwrap:crates/graph/src/builtin_nodes.rs:133:.unwrap()": {
+      "rule_id": "warden/hygiene/unwrap",
+      "check": "hygiene",
+      "file": "crates/graph/src/builtin_nodes.rs",
+      "message": "crates/graph/src/builtin_nodes.rs:133 - `.unwrap()` used in production code"
+    },
+    "hygiene:unwrap:crates/graph/src/builtin_nodes.rs:155:.unwrap()": {
+      "rule_id": "warden/hygiene/unwrap",
+      "check": "hygiene",
+      "file": "crates/graph/src/builtin_nodes.rs",
+      "message": "crates/graph/src/builtin_nodes.rs:155 - `.unwrap()` used in production code"
+    },
+    "hygiene:unwrap:crates/graph/src/builtin_nodes.rs:161:.unwrap()": {
+      "rule_id": "warden/hygiene/unwrap",
+      "check": "hygiene",
+      "file": "crates/graph/src/builtin_nodes.rs",
+      "message": "crates/graph/src/builtin_nodes.rs:161 - `.unwrap()` used in production code"
+    },
+    "hygiene:unwrap:crates/graph/src/builtin_nodes.rs:171:.unwrap()": {
+      "rule_id": "warden/hygiene/unwrap",
+      "check": "hygiene",
+      "file": "crates/graph/src/builtin_nodes.rs",
+      "message": "crates/graph/src/builtin_nodes.rs:171 - `.unwrap()` used in production code"
+    },
+    "hygiene:unwrap:crates/graph/src/builtin_nodes.rs:185:.unwrap()": {
+      "rule_id": "warden/hygiene/unwrap",
+      "check": "hygiene",
+      "file": "crates/graph/src/builtin_nodes.rs",
+      "message": "crates/graph/src/builtin_nodes.rs:185 - `.unwrap()` used in production code"
+    },
+    "hygiene:unwrap:crates/graph/src/builtin_nodes.rs:186:.unwrap()": {
+      "rule_id": "warden/hygiene/unwrap",
+      "check": "hygiene",
+      "file": "crates/graph/src/builtin_nodes.rs",
+      "message": "crates/graph/src/builtin_nodes.rs:186 - `.unwrap()` used in production code"
+    },
+    "hygiene:unwrap:crates/graph/src/builtin_nodes.rs:195:.unwrap()": {
+      "rule_id": "warden/hygiene/unwrap",
+      "check": "hygiene",
+      "file": "crates/graph/src/builtin_nodes.rs",
+      "message": "crates/graph/src/builtin_nodes.rs:195 - `.unwrap()` used in production code"
+    },
+    "hygiene:unwrap:crates/graph/src/builtin_nodes.rs:196:.unwrap()": {
+      "rule_id": "warden/hygiene/unwrap",
+      "check": "hygiene",
+      "file": "crates/graph/src/builtin_nodes.rs",
+      "message": "crates/graph/src/builtin_nodes.rs:196 - `.unwrap()` used in production code"
+    },
+    "hygiene:unwrap:crates/graph/src/builtin_nodes.rs:205:.unwrap()": {
+      "rule_id": "warden/hygiene/unwrap",
+      "check": "hygiene",
+      "file": "crates/graph/src/builtin_nodes.rs",
+      "message": "crates/graph/src/builtin_nodes.rs:205 - `.unwrap()` used in production code"
+    },
+    "hygiene:unwrap:crates/graph/src/builtin_nodes.rs:206:.unwrap()": {
+      "rule_id": "warden/hygiene/unwrap",
+      "check": "hygiene",
+      "file": "crates/graph/src/builtin_nodes.rs",
+      "message": "crates/graph/src/builtin_nodes.rs:206 - `.unwrap()` used in production code"
+    },
+    "hygiene:unwrap:crates/graph/src/builtin_nodes.rs:222:.unwrap()": {
+      "rule_id": "warden/hygiene/unwrap",
+      "check": "hygiene",
+      "file": "crates/graph/src/builtin_nodes.rs",
+      "message": "crates/graph/src/builtin_nodes.rs:222 - `.unwrap()` used in production code"
+    },
+    "hygiene:unwrap:crates/graph/src/builtin_nodes.rs:230:.unwrap()": {
+      "rule_id": "warden/hygiene/unwrap",
+      "check": "hygiene",
+      "file": "crates/graph/src/builtin_nodes.rs",
+      "message": "crates/graph/src/builtin_nodes.rs:230 - `.unwrap()` used in production code"
+    },
+    "hygiene:unwrap:crates/graph/src/builtin_nodes.rs:245:.unwrap()": {
+      "rule_id": "warden/hygiene/unwrap",
+      "check": "hygiene",
+      "file": "crates/graph/src/builtin_nodes.rs",
+      "message": "crates/graph/src/builtin_nodes.rs:245 - `.unwrap()` used in production code"
+    },
+    "hygiene:unwrap:crates/graph/src/builtin_nodes.rs:253:.unwrap()": {
+      "rule_id": "warden/hygiene/unwrap",
+      "check": "hygiene",
+      "file": "crates/graph/src/builtin_nodes.rs",
+      "message": "crates/graph/src/builtin_nodes.rs:253 - `.unwrap()` used in production code"
+    },
+    "hygiene:unwrap:crates/graph/src/builtin_nodes.rs:264:.unwrap()": {
+      "rule_id": "warden/hygiene/unwrap",
+      "check": "hygiene",
+      "file": "crates/graph/src/builtin_nodes.rs",
+      "message": "crates/graph/src/builtin_nodes.rs:264 - `.unwrap()` used in production code"
+    },
+    "hygiene:unwrap:crates/graph/src/builtin_nodes.rs:273:.unwrap()": {
+      "rule_id": "warden/hygiene/unwrap",
+      "check": "hygiene",
+      "file": "crates/graph/src/builtin_nodes.rs",
+      "message": "crates/graph/src/builtin_nodes.rs:273 - `.unwrap()` used in production code"
+    },
+    "hygiene:unwrap:crates/graph/src/builtin_nodes.rs:299:.unwrap()": {
+      "rule_id": "warden/hygiene/unwrap",
+      "check": "hygiene",
+      "file": "crates/graph/src/builtin_nodes.rs",
+      "message": "crates/graph/src/builtin_nodes.rs:299 - `.unwrap()` used in production code"
+    },
+    "hygiene:unwrap:crates/graph/src/builtin_nodes.rs:323:.unwrap()": {
+      "rule_id": "warden/hygiene/unwrap",
+      "check": "hygiene",
+      "file": "crates/graph/src/builtin_nodes.rs",
+      "message": "crates/graph/src/builtin_nodes.rs:323 - `.unwrap()` used in production code"
+    },
+    "hygiene:unwrap:crates/graph/src/builtin_nodes.rs:355:.unwrap()": {
+      "rule_id": "warden/hygiene/unwrap",
+      "check": "hygiene",
+      "file": "crates/graph/src/builtin_nodes.rs",
+      "message": "crates/graph/src/builtin_nodes.rs:355 - `.unwrap()` used in production code"
+    },
+    "hygiene:unwrap:crates/graph/src/builtin_nodes.rs:676:.unwrap()": {
+      "rule_id": "warden/hygiene/unwrap",
+      "check": "hygiene",
+      "file": "crates/graph/src/builtin_nodes.rs",
+      "message": "crates/graph/src/builtin_nodes.rs:676 - `.unwrap()` used in production code"
+    },
+    "hygiene:unwrap:crates/models/examples/generate_anima.rs:24:.unwrap()": {
+      "rule_id": "warden/hygiene/unwrap",
+      "check": "hygiene",
+      "file": "crates/models/examples/generate_anima.rs",
+      "message": "crates/models/examples/generate_anima.rs:24 - `.unwrap()` used in production code"
+    },
+    "hygiene:unwrap:crates/models/src/anima/dit.rs:1938:.unwrap()": {
+      "rule_id": "warden/hygiene/unwrap",
+      "check": "hygiene",
+      "file": "crates/models/src/anima/dit.rs",
+      "message": "crates/models/src/anima/dit.rs:1938 - `.unwrap()` used in production code"
+    },
+    "hygiene:unwrap:crates/models/src/common/quant.rs:838:.unwrap()": {
+      "rule_id": "warden/hygiene/unwrap",
+      "check": "hygiene",
+      "file": "crates/models/src/common/quant.rs",
+      "message": "crates/models/src/common/quant.rs:838 - `.unwrap()` used in production code"
+    },
+    "hygiene:unwrap:crates/models/src/common/sampler.rs:1061:.unwrap()": {
+      "rule_id": "warden/hygiene/unwrap",
+      "check": "hygiene",
+      "file": "crates/models/src/common/sampler.rs",
+      "message": "crates/models/src/common/sampler.rs:1061 - `.unwrap()` used in production code"
+    },
+    "hygiene:unwrap:crates/models/src/common/sampler.rs:1094:.unwrap()": {
+      "rule_id": "warden/hygiene/unwrap",
+      "check": "hygiene",
+      "file": "crates/models/src/common/sampler.rs",
+      "message": "crates/models/src/common/sampler.rs:1094 - `.unwrap()` used in production code"
+    },
+    "hygiene:unwrap:crates/models/src/common/sampler.rs:1096:.unwrap()": {
+      "rule_id": "warden/hygiene/unwrap",
+      "check": "hygiene",
+      "file": "crates/models/src/common/sampler.rs",
+      "message": "crates/models/src/common/sampler.rs:1096 - `.unwrap()` used in production code"
+    },
+    "hygiene:unwrap:crates/models/src/common/sampler.rs:1117:.unwrap()": {
+      "rule_id": "warden/hygiene/unwrap",
+      "check": "hygiene",
+      "file": "crates/models/src/common/sampler.rs",
+      "message": "crates/models/src/common/sampler.rs:1117 - `.unwrap()` used in production code"
+    },
+    "hygiene:unwrap:crates/models/src/common/sampler.rs:1118:.unwrap()": {
+      "rule_id": "warden/hygiene/unwrap",
+      "check": "hygiene",
+      "file": "crates/models/src/common/sampler.rs",
+      "message": "crates/models/src/common/sampler.rs:1118 - `.unwrap()` used in production code"
+    },
+    "hygiene:unwrap:crates/models/src/common/sampler.rs:1119:.unwrap()": {
+      "rule_id": "warden/hygiene/unwrap",
+      "check": "hygiene",
+      "file": "crates/models/src/common/sampler.rs",
+      "message": "crates/models/src/common/sampler.rs:1119 - `.unwrap()` used in production code"
+    },
+    "hygiene:unwrap:crates/models/src/common/sampler.rs:1120:.unwrap()": {
+      "rule_id": "warden/hygiene/unwrap",
+      "check": "hygiene",
+      "file": "crates/models/src/common/sampler.rs",
+      "message": "crates/models/src/common/sampler.rs:1120 - `.unwrap()` used in production code"
+    },
+    "hygiene:unwrap:crates/models/src/common/sampler.rs:1121:.unwrap()": {
+      "rule_id": "warden/hygiene/unwrap",
+      "check": "hygiene",
+      "file": "crates/models/src/common/sampler.rs",
+      "message": "crates/models/src/common/sampler.rs:1121 - `.unwrap()` used in production code"
+    },
+    "hygiene:unwrap:crates/models/src/common/sampler.rs:1122:.unwrap()": {
+      "rule_id": "warden/hygiene/unwrap",
+      "check": "hygiene",
+      "file": "crates/models/src/common/sampler.rs",
+      "message": "crates/models/src/common/sampler.rs:1122 - `.unwrap()` used in production code"
+    },
+    "hygiene:unwrap:crates/models/src/common/sampler.rs:1123:.unwrap()": {
+      "rule_id": "warden/hygiene/unwrap",
+      "check": "hygiene",
+      "file": "crates/models/src/common/sampler.rs",
+      "message": "crates/models/src/common/sampler.rs:1123 - `.unwrap()` used in production code"
+    },
+    "hygiene:unwrap:crates/models/src/common/sampler.rs:1352:.unwrap()": {
+      "rule_id": "warden/hygiene/unwrap",
+      "check": "hygiene",
+      "file": "crates/models/src/common/sampler.rs",
+      "message": "crates/models/src/common/sampler.rs:1352 - `.unwrap()` used in production code"
+    },
+    "hygiene:unwrap:crates/models/src/common/sampler.rs:1375:.unwrap()": {
+      "rule_id": "warden/hygiene/unwrap",
+      "check": "hygiene",
+      "file": "crates/models/src/common/sampler.rs",
+      "message": "crates/models/src/common/sampler.rs:1375 - `.unwrap()` used in production code"
+    },
+    "hygiene:unwrap:crates/models/src/common/sampler.rs:1380:.unwrap()": {
+      "rule_id": "warden/hygiene/unwrap",
+      "check": "hygiene",
+      "file": "crates/models/src/common/sampler.rs",
+      "message": "crates/models/src/common/sampler.rs:1380 - `.unwrap()` used in production code"
+    },
+    "hygiene:unwrap:crates/models/src/common/sampler.rs:1382:.unwrap()": {
+      "rule_id": "warden/hygiene/unwrap",
+      "check": "hygiene",
+      "file": "crates/models/src/common/sampler.rs",
+      "message": "crates/models/src/common/sampler.rs:1382 - `.unwrap()` used in production code"
+    },
+    "hygiene:unwrap:crates/models/src/common/sampler.rs:1403:.unwrap()": {
+      "rule_id": "warden/hygiene/unwrap",
+      "check": "hygiene",
+      "file": "crates/models/src/common/sampler.rs",
+      "message": "crates/models/src/common/sampler.rs:1403 - `.unwrap()` used in production code"
+    },
+    "hygiene:unwrap:crates/models/src/common/sampler.rs:412:.unwrap()": {
+      "rule_id": "warden/hygiene/unwrap",
+      "check": "hygiene",
+      "file": "crates/models/src/common/sampler.rs",
+      "message": "crates/models/src/common/sampler.rs:412 - `.unwrap()` used in production code"
+    },
+    "hygiene:unwrap:crates/models/src/common/sampler.rs:467:.unwrap()": {
+      "rule_id": "warden/hygiene/unwrap",
+      "check": "hygiene",
+      "file": "crates/models/src/common/sampler.rs",
+      "message": "crates/models/src/common/sampler.rs:467 - `.unwrap()` used in production code"
+    },
+    "hygiene:unwrap:crates/models/src/common/sampler.rs:468:.unwrap()": {
+      "rule_id": "warden/hygiene/unwrap",
+      "check": "hygiene",
+      "file": "crates/models/src/common/sampler.rs",
+      "message": "crates/models/src/common/sampler.rs:468 - `.unwrap()` used in production code"
+    },
+    "hygiene:unwrap:crates/models/src/common/sampler.rs:546:.unwrap()": {
+      "rule_id": "warden/hygiene/unwrap",
+      "check": "hygiene",
+      "file": "crates/models/src/common/sampler.rs",
+      "message": "crates/models/src/common/sampler.rs:546 - `.unwrap()` used in production code"
+    },
+    "hygiene:unwrap:crates/models/src/common/sampler.rs:579:.unwrap()": {
+      "rule_id": "warden/hygiene/unwrap",
+      "check": "hygiene",
+      "file": "crates/models/src/common/sampler.rs",
+      "message": "crates/models/src/common/sampler.rs:579 - `.unwrap()` used in production code"
+    },
+    "hygiene:unwrap:crates/models/src/common/sampler.rs:581:.unwrap()": {
+      "rule_id": "warden/hygiene/unwrap",
+      "check": "hygiene",
+      "file": "crates/models/src/common/sampler.rs",
+      "message": "crates/models/src/common/sampler.rs:581 - `.unwrap()` used in production code"
+    },
+    "hygiene:unwrap:crates/models/src/common/sampler.rs:596:.unwrap()": {
+      "rule_id": "warden/hygiene/unwrap",
+      "check": "hygiene",
+      "file": "crates/models/src/common/sampler.rs",
+      "message": "crates/models/src/common/sampler.rs:596 - `.unwrap()` used in production code"
+    },
+    "hygiene:unwrap:crates/models/src/common/sampler.rs:597:.unwrap()": {
+      "rule_id": "warden/hygiene/unwrap",
+      "check": "hygiene",
+      "file": "crates/models/src/common/sampler.rs",
+      "message": "crates/models/src/common/sampler.rs:597 - `.unwrap()` used in production code"
+    },
+    "hygiene:unwrap:crates/models/src/common/sampler.rs:598:.unwrap()": {
+      "rule_id": "warden/hygiene/unwrap",
+      "check": "hygiene",
+      "file": "crates/models/src/common/sampler.rs",
+      "message": "crates/models/src/common/sampler.rs:598 - `.unwrap()` used in production code"
+    },
+    "hygiene:unwrap:crates/models/src/common/sampler.rs:599:.unwrap()": {
+      "rule_id": "warden/hygiene/unwrap",
+      "check": "hygiene",
+      "file": "crates/models/src/common/sampler.rs",
+      "message": "crates/models/src/common/sampler.rs:599 - `.unwrap()` used in production code"
+    },
+    "hygiene:unwrap:crates/models/src/common/sampler.rs:600:.unwrap()": {
+      "rule_id": "warden/hygiene/unwrap",
+      "check": "hygiene",
+      "file": "crates/models/src/common/sampler.rs",
+      "message": "crates/models/src/common/sampler.rs:600 - `.unwrap()` used in production code"
+    },
+    "hygiene:unwrap:crates/models/src/common/sampler.rs:601:.unwrap()": {
+      "rule_id": "warden/hygiene/unwrap",
+      "check": "hygiene",
+      "file": "crates/models/src/common/sampler.rs",
+      "message": "crates/models/src/common/sampler.rs:601 - `.unwrap()` used in production code"
+    },
+    "hygiene:unwrap:crates/models/src/common/sampler.rs:602:.unwrap()": {
+      "rule_id": "warden/hygiene/unwrap",
+      "check": "hygiene",
+      "file": "crates/models/src/common/sampler.rs",
+      "message": "crates/models/src/common/sampler.rs:602 - `.unwrap()` used in production code"
+    },
+    "hygiene:unwrap:crates/models/src/common/sampler.rs:928:.unwrap()": {
+      "rule_id": "warden/hygiene/unwrap",
+      "check": "hygiene",
+      "file": "crates/models/src/common/sampler.rs",
+      "message": "crates/models/src/common/sampler.rs:928 - `.unwrap()` used in production code"
+    },
+    "hygiene:unwrap:crates/models/src/common/sampler.rs:980:.unwrap()": {
+      "rule_id": "warden/hygiene/unwrap",
+      "check": "hygiene",
+      "file": "crates/models/src/common/sampler.rs",
+      "message": "crates/models/src/common/sampler.rs:980 - `.unwrap()` used in production code"
+    }
+  }
+}

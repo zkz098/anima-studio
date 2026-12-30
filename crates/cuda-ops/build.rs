@@ -82,6 +82,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=ANIMA_BW_ARCH");
     println!("cargo:rerun-if-env-changed=ANIMA_FA2_ARCH");
     println!("cargo:rerun-if-env-changed=ANIMA_CUTLASS_DIR");
+    println!("cargo:rerun-if-env-changed=ANIMA_NVCC_WERROR");
 
     if env::var_os("CARGO_FEATURE_CUDA").is_none() {
         return;
@@ -122,9 +123,14 @@ fn main() {
         );
     }
 
+    let werror = matches!(
+        env::var("ANIMA_NVCC_WERROR").as_deref(),
+        Ok("1" | "true" | "yes")
+    );
+
     // Track build configuration changes in a stamp file to force rebuild only when flags change.
     let stamp_path = out_dir.join("build_stamp.txt");
-    let stamp_val = format!("{arch}|{bw_arch}|{fa2_arch}|{ccbin:?}|{cutlass_include}");
+    let stamp_val = format!("v2|{arch}|{bw_arch}|{fa2_arch}|{ccbin:?}|{cutlass_include}|{werror}");
     let prev_stamp = fs::read_to_string(&stamp_path).ok();
     let force_all = prev_stamp.as_deref() != Some(stamp_val.as_str());
     if force_all {
@@ -142,17 +148,30 @@ fn main() {
         force_all,
     ) {
         any_rebuilt = true;
+        let bw_host_flags = if werror {
+            "-fPIC,-Wall,-Wextra,-Wno-unused-parameter,-Wreorder,-Wformat=2,-Werror"
+        } else {
+            "-fPIC,-Wall,-Wextra,-Wno-unused-parameter,-Wreorder,-Wformat=2"
+        };
         let mut cmd = Command::new(&nvcc);
         cmd.arg(format!("-arch={bw_arch}"))
             .arg("-O3")
             .arg("--use_fast_math")
             .arg("-std=c++17")
-            .arg("--compiler-options")
-            .arg("-fPIC")
+            .arg("-Xcompiler")
+            .arg(bw_host_flags)
+            .arg("-Xcudafe")
+            .arg("--display_error_number")
+            .arg("-Wext-lambda-captures-this")
+            .arg("-Wdefault-stream-launch")
             .arg("-c")
             .arg("csrc/blackwell_ops.cu")
             .arg("-o")
             .arg(&bw_obj);
+        if werror {
+            cmd.arg("-Werror")
+                .arg("default-stream-launch,ext-lambda-captures-this");
+        }
         if let Some(ref cc) = ccbin {
             cmd.arg("-ccbin").arg(cc);
         }
@@ -214,7 +233,9 @@ fn main() {
                                 .arg("--expt-relaxed-constexpr")
                                 .arg("--expt-extended-lambda")
                                 .arg("-Xcompiler")
-                                .arg("-fPIC")
+                                .arg("-fPIC,-Wall,-Wno-unused-parameter,-Wno-sign-compare")
+                                .arg("-Xcudafe")
+                                .arg("--display_error_number")
                                 .arg("-Icsrc/fa2")
                                 .arg(format!("-I{cutlass_include}"))
                                 .arg("-c")
@@ -266,7 +287,10 @@ fn main() {
                 .arg("--expt-relaxed-constexpr")
                 .arg("--expt-extended-lambda")
                 .arg("-Xcompiler")
-                .arg("-fPIC")
+                .arg("-fPIC,-Wall,-Wno-unused-parameter,-Wno-sign-compare")
+                .arg("-Xcudafe")
+                .arg("--display_error_number")
+                .arg("-diag-suppress=174")
                 .arg("-Icsrc/sage")
                 .arg("-c")
                 .arg(SAGE_SOURCE)
