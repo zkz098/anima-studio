@@ -544,6 +544,321 @@ mod cuda_impl {
         ) -> i32;
         fn anima_upload_pool_sync(pool: *mut c_void) -> i32;
         fn anima_upload_pool_destroy(pool: *mut c_void);
+
+        fn anima_cuda_slot_mark_done(slot: i32, compute_stream: *mut c_void) -> i32;
+        fn anima_cuda_copy_h2d_slot_async(
+            slot: i32,
+            wait_slot_event: i32,
+            dst_dev: *mut c_void,
+            src_host: *const c_void,
+            bytes: usize,
+        ) -> i32;
+
+        fn anima_sage2pp_qkv_rope_bshd_bf16(
+            qkv_ptr: *const c_void,
+            q_norm_w: *const c_void,
+            k_norm_w: *const c_void,
+            cos_ptr: *const c_void,
+            sin_ptr: *const c_void,
+            o_ptr: *mut c_void,
+            b: i32,
+            s: i32,
+            h: i32,
+            d: i32,
+            eps: f32,
+            sm_scale: f32,
+            stream: *mut c_void,
+        ) -> i32;
+
+        fn anima_copy_broadcast_b2_bf16(
+            dst_b2: *mut c_void,
+            src_b1: *const c_void,
+            n_elems: usize,
+            stream: *mut c_void,
+        ) -> i32;
+        fn anima_fill_scalar_bf16(
+            dst: *mut c_void,
+            val: f32,
+            count: i32,
+            stream: *mut c_void,
+        ) -> i32;
+        fn anima_cfg_euler_step_bf16(
+            x_inout: *mut c_void,
+            v_b: *const c_void,
+            batch: i32,
+            cfg: f32,
+            dt: f32,
+            n_elems: usize,
+            stream: *mut c_void,
+        ) -> i32;
+        fn anima_cfg_dpmpp2m_step_bf16(
+            x_inout: *mut c_void,
+            v_b: *const c_void,
+            prev_x0_inout: *mut c_void,
+            has_prev: i32,
+            batch: i32,
+            cfg: f32,
+            sigma: f32,
+            ratio: f32,
+            corr_coeff: f32,
+            n_elems: usize,
+            stream: *mut c_void,
+        ) -> i32;
+
+        fn anima_fbcache_cond_graph_create_root(
+            out_ctx: *mut *mut c_void,
+            out_head_graph: *mut *mut c_void,
+            out_tail_graph: *mut *mut c_void,
+        ) -> i32;
+        fn anima_fbcache_cond_graph_add_topology(
+            ctx: *mut c_void,
+            head_graph: *mut c_void,
+            tail_graph: *mut c_void,
+            out_body_graph: *mut *mut c_void,
+            out_skip_graph: *mut *mut c_void,
+            s_r0: *const c_void,
+            prev_r0: *const c_void,
+            r0_elems: usize,
+        ) -> i32;
+        fn anima_fbcache_cond_graph_begin_child(
+            stream: *mut c_void,
+            child_graph: *mut c_void,
+        ) -> i32;
+        fn anima_fbcache_cond_graph_end_child(stream: *mut c_void) -> i32;
+        fn anima_fbcache_cond_graph_instantiate(ctx: *mut c_void) -> i32;
+        fn anima_fbcache_cond_graph_set_params(
+            ctx: *mut c_void,
+            eligible: i32,
+            max_skips: i32,
+            threshold: f32,
+            reset_state: i32,
+            seed_has_cache: i32,
+            stream: *mut c_void,
+        ) -> i32;
+        fn anima_fbcache_cond_graph_launch(ctx: *mut c_void, stream: *mut c_void) -> i32;
+        fn anima_fbcache_cond_graph_read_stats(
+            ctx: *mut c_void,
+            out_hits: *mut i32,
+            out_evals: *mut i32,
+            stream: *mut c_void,
+        ) -> i32;
+        fn anima_fbcache_cond_graph_destroy(ctx: *mut c_void);
+        #[cfg(test)]
+        fn anima_nvfp4_clear_delayed_amax_cache();
+
+        fn anima_vae_tile_scatter_add_nhwc_bf16(
+            tile_nhwc: *const c_void,
+            accum_nhwc: *mut c_void,
+            weight_sum: *mut c_void,
+            b: i32,
+            oh: i32,
+            ow: i32,
+            out_h: i32,
+            out_w: i32,
+            gy: i32,
+            gx: i32,
+            feather: i32,
+            has_top: i32,
+            has_bottom: i32,
+            has_left: i32,
+            has_right: i32,
+            stream: *mut c_void,
+        ) -> i32;
+        fn anima_vae_accum_nhwc_f32_to_rgb_u8(
+            accum_nhwc: *const c_void,
+            weight_sum: *const c_void,
+            out_u8: *mut c_void,
+            h: i32,
+            w: i32,
+            stream: *mut c_void,
+        ) -> i32;
+        fn anima_vae_accum_nhwc_f32_to_image_f32(
+            accum_nhwc: *mut c_void,
+            weight_sum: *const c_void,
+            b: i32,
+            h: i32,
+            w: i32,
+            stream: *mut c_void,
+        ) -> i32;
+        fn anima_vae_attn_d384_qkv_bf16(
+            qkv_ptr: *const c_void,
+            out_ptr: *mut c_void,
+            b: i32,
+            hw: i32,
+            scale: f32,
+            stream: *mut c_void,
+        ) -> i32;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_nvfp4_delayed_amax_cache() {
+        unsafe { anima_nvfp4_clear_delayed_amax_cache() };
+    }
+
+    pub struct FbCacheCondGraph {
+        raw: *mut c_void,
+    }
+
+    // SAFETY: owns CUDA graph handles + device pointers, only used from owning thread.
+    unsafe impl Send for FbCacheCondGraph {}
+
+    impl Drop for FbCacheCondGraph {
+        fn drop(&mut self) {
+            if !self.raw.is_null() {
+                unsafe { anima_fbcache_cond_graph_destroy(self.raw) };
+                self.raw = std::ptr::null_mut();
+            }
+        }
+    }
+
+    impl FbCacheCondGraph {
+        pub fn build<FHead, FBody, FSkip, FTail>(
+            device: &Device,
+            s_r0: &Tensor,
+            prev_r0: &Tensor,
+            f_head: FHead,
+            f_body: FBody,
+            f_skip: FSkip,
+            f_tail: FTail,
+        ) -> Result<Self>
+        where
+            FHead: FnOnce() -> Result<()>,
+            FBody: FnOnce() -> Result<()>,
+            FSkip: FnOnce() -> Result<()>,
+            FTail: FnOnce() -> Result<()>,
+        {
+            let cuda_dev = device.as_cuda_device()?;
+            let _htod_guard = cuda_dev.enable_cuda_graph_htod_cache();
+            let stream = cuda_dev.cuda_stream();
+            let raw_stream = stream.cu_stream() as *mut c_void;
+
+            let rc = unsafe { anima_cuda_stream_sync(raw_stream) };
+            if rc != 0 {
+                bail!("anima_cuda_stream_sync failed before cond graph capture: {rc}");
+            }
+
+            let mut raw_ctx: *mut c_void = std::ptr::null_mut();
+            let mut head_g: *mut c_void = std::ptr::null_mut();
+            let mut tail_g: *mut c_void = std::ptr::null_mut();
+            let rc = unsafe {
+                anima_fbcache_cond_graph_create_root(&mut raw_ctx, &mut head_g, &mut tail_g)
+            };
+            if rc != 0 || raw_ctx.is_null() {
+                bail!("anima_fbcache_cond_graph_create_root failed: {rc}");
+            }
+            let guard = Self { raw: raw_ctx };
+
+            let capture_into = |child: *mut c_void, f: Box<dyn FnOnce() -> Result<()>>| -> Result<()> {
+                let rc = unsafe { anima_fbcache_cond_graph_begin_child(raw_stream, child) };
+                if rc != 0 {
+                    bail!("anima_fbcache_cond_graph_begin_child failed: {rc}");
+                }
+                let res = f();
+                let end_rc = unsafe { anima_fbcache_cond_graph_end_child(raw_stream) };
+                res?;
+                if end_rc != 0 {
+                    bail!("anima_fbcache_cond_graph_end_child failed: {end_rc}");
+                }
+                Ok(())
+            };
+
+            capture_into(head_g, Box::new(f_head))?;
+            capture_into(tail_g, Box::new(f_tail))?;
+
+            let (r0_s, r0_l) = s_r0.storage_and_layout();
+            let Storage::Cuda(r0_cs) = &*r0_s else { bail!("s_r0 must be CUDA") };
+            let (r0_ptr, _g0) = bf16_ptr(r0_cs, r0_l, &stream)?;
+            let (pr0_s, pr0_l) = prev_r0.storage_and_layout();
+            let Storage::Cuda(pr0_cs) = &*pr0_s else { bail!("prev_r0 must be CUDA") };
+            let (pr0_ptr, _g1) = bf16_ptr(pr0_cs, pr0_l, &stream)?;
+            let r0_elems = s_r0.elem_count();
+
+            let mut body_g: *mut c_void = std::ptr::null_mut();
+            let mut skip_g: *mut c_void = std::ptr::null_mut();
+            let rc = unsafe {
+                anima_fbcache_cond_graph_add_topology(
+                    guard.raw,
+                    head_g,
+                    tail_g,
+                    &mut body_g,
+                    &mut skip_g,
+                    r0_ptr as *const c_void,
+                    pr0_ptr as *const c_void,
+                    r0_elems,
+                )
+            };
+            if rc != 0 {
+                bail!("anima_fbcache_cond_graph_add_topology failed: {rc}");
+            }
+
+            capture_into(body_g, Box::new(f_body))?;
+            capture_into(skip_g, Box::new(f_skip))?;
+
+            let rc = unsafe { anima_fbcache_cond_graph_instantiate(guard.raw) };
+            if rc != 0 {
+                bail!("anima_fbcache_cond_graph_instantiate failed: {rc}");
+            }
+            Ok(guard)
+        }
+
+        pub fn set_params(
+            &self,
+            device: &Device,
+            eligible: bool,
+            max_skips: usize,
+            threshold: f32,
+            reset_state: bool,
+            seed_has_cache: bool,
+        ) -> Result<()> {
+            let cuda_dev = device.as_cuda_device()?;
+            let stream = cuda_dev.cuda_stream();
+            let rc = unsafe {
+                anima_fbcache_cond_graph_set_params(
+                    self.raw,
+                    i32::from(eligible),
+                    max_skips as i32,
+                    threshold,
+                    i32::from(reset_state),
+                    i32::from(seed_has_cache),
+                    stream.cu_stream() as *mut c_void,
+                )
+            };
+            if rc != 0 {
+                bail!("anima_fbcache_cond_graph_set_params failed: {rc}");
+            }
+            Ok(())
+        }
+
+        pub fn launch(&self, device: &Device) -> Result<()> {
+            let cuda_dev = device.as_cuda_device()?;
+            let stream = cuda_dev.cuda_stream();
+            let rc = unsafe {
+                anima_fbcache_cond_graph_launch(self.raw, stream.cu_stream() as *mut c_void)
+            };
+            if rc != 0 {
+                bail!("anima_fbcache_cond_graph_launch failed: {rc}");
+            }
+            Ok(())
+        }
+
+        pub fn read_stats(&self, device: &Device) -> Result<(usize, usize)> {
+            let cuda_dev = device.as_cuda_device()?;
+            let stream = cuda_dev.cuda_stream();
+            let mut hits: i32 = 0;
+            let mut evals: i32 = 0;
+            let rc = unsafe {
+                anima_fbcache_cond_graph_read_stats(
+                    self.raw,
+                    &mut hits,
+                    &mut evals,
+                    stream.cu_stream() as *mut c_void,
+                )
+            };
+            if rc != 0 {
+                bail!("anima_fbcache_cond_graph_read_stats failed: {rc}");
+            }
+            Ok((hits.max(0) as usize, evals.max(0) as usize))
+        }
     }
 
     pub struct CudaGraphExec {
@@ -937,6 +1252,263 @@ mod cuda_impl {
             bail!("anima_cuda_copy_stream_wait failed with error code {rc}");
         }
         Ok(())
+    }
+
+    pub fn slot_mark_done(slot: usize, gpu: &Device) -> Result<()> {
+        let cuda_dev = gpu.as_cuda_device()?;
+        let stream = cuda_dev.cuda_stream();
+        let rc = unsafe {
+            anima_cuda_slot_mark_done(slot as i32, stream.cu_stream() as *mut c_void)
+        };
+        if rc != 0 {
+            bail!("anima_cuda_slot_mark_done failed with error code {rc}");
+        }
+        Ok(())
+    }
+
+    pub fn copy_h2d_slot_async_into(
+        slot: usize,
+        wait_slot_event: bool,
+        dst_gpu: &Tensor,
+        src_cpu: &Tensor,
+    ) -> Result<()> {
+        if src_cpu.elem_count() == 0 {
+            return Ok(());
+        }
+        let Some((src_ptr, bytes)) = cpu_tensor_host_range(src_cpu) else {
+            bail!("copy_h2d_slot_async_into: src_cpu must be contiguous CPU tensor");
+        };
+        let (dst_s, dst_l) = dst_gpu.storage_and_layout();
+        let Storage::Cuda(dst_cs) = &*dst_s else {
+            bail!("copy_h2d_slot_async_into: dst_gpu must be CUDA tensor");
+        };
+        let stream = dst_cs.device.cuda_stream();
+        let (dst_ptr, _gd) = match dst_gpu.dtype() {
+            DType::U8 => u8_ptr(dst_cs, dst_l, &stream)?,
+            DType::BF16 => bf16_ptr(dst_cs, dst_l, &stream)?,
+            other => bail!("copy_h2d_slot_async_into: unsupported dtype {other:?}"),
+        };
+        let rc = unsafe {
+            anima_cuda_copy_h2d_slot_async(
+                slot as i32,
+                i32::from(wait_slot_event),
+                dst_ptr as *mut c_void,
+                src_ptr as *const c_void,
+                bytes,
+            )
+        };
+        if rc != 0 {
+            bail!("anima_cuda_copy_h2d_slot_async failed with error code {rc}");
+        }
+        Ok(())
+    }
+
+    pub fn copy_broadcast_b2_bf16(dst_b2: &Tensor, src_b1: &Tensor) -> Result<()> {
+        let n_elems = src_b1.elem_count();
+        if dst_b2.elem_count() != 2 * n_elems || dst_b2.dtype() != DType::BF16 || src_b1.dtype() != DType::BF16 {
+            bail!("copy_broadcast_b2_bf16 shape/dtype mismatch");
+        }
+        let src = src_b1.contiguous()?;
+        let (sd, ld) = dst_b2.storage_and_layout();
+        let (ss, ls) = src.storage_and_layout();
+        let (Storage::Cuda(sd), Storage::Cuda(ss)) = (&*sd, &*ss) else {
+            bail!("copy_broadcast_b2_bf16 requires CUDA tensors");
+        };
+        let stream = sd.device.cuda_stream();
+        let (dp, _gd) = bf16_ptr(sd, ld, &stream)?;
+        let (sp, _gs) = bf16_ptr(ss, ls, &stream)?;
+        let rc = unsafe {
+            anima_copy_broadcast_b2_bf16(
+                dp as *mut c_void,
+                sp as *const c_void,
+                n_elems,
+                stream.cu_stream() as *mut c_void,
+            )
+        };
+        if rc != 0 {
+            bail!("anima_copy_broadcast_b2_bf16 failed: {rc}");
+        }
+        Ok(())
+    }
+
+    pub fn fill_scalar_bf16(dst: &Tensor, val: f32) -> Result<()> {
+        let count = dst.elem_count();
+        if dst.dtype() != DType::BF16 || !dst.is_contiguous() {
+            bail!("fill_scalar_bf16 requires contiguous BF16 tensor");
+        }
+        let (sd, ld) = dst.storage_and_layout();
+        let Storage::Cuda(sd) = &*sd else {
+            bail!("fill_scalar_bf16 requires CUDA tensor");
+        };
+        let stream = sd.device.cuda_stream();
+        let (dp, _gd) = bf16_ptr(sd, ld, &stream)?;
+        let rc = unsafe {
+            anima_fill_scalar_bf16(
+                dp as *mut c_void,
+                val,
+                count as i32,
+                stream.cu_stream() as *mut c_void,
+            )
+        };
+        if rc != 0 {
+            bail!("anima_fill_scalar_bf16 failed: {rc}");
+        }
+        Ok(())
+    }
+
+    pub fn cfg_euler_step_bf16(
+        x_inout: &Tensor,
+        v_b: &Tensor,
+        batch: usize,
+        cfg: f32,
+        dt: f32,
+    ) -> Result<()> {
+        let n_elems = x_inout.elem_count();
+        let (sx, lx) = x_inout.storage_and_layout();
+        let (sv, lv) = v_b.storage_and_layout();
+        let (Storage::Cuda(sx), Storage::Cuda(sv)) = (&*sx, &*sv) else {
+            bail!("cfg_euler_step_bf16 requires CUDA tensors");
+        };
+        let stream = sx.device.cuda_stream();
+        let (xp, _gx) = bf16_ptr(sx, lx, &stream)?;
+        let (vp, _gv) = bf16_ptr(sv, lv, &stream)?;
+        let rc = unsafe {
+            anima_cfg_euler_step_bf16(
+                xp as *mut c_void,
+                vp as *const c_void,
+                batch as i32,
+                cfg,
+                dt,
+                n_elems,
+                stream.cu_stream() as *mut c_void,
+            )
+        };
+        if rc != 0 {
+            bail!("anima_cfg_euler_step_bf16 failed: {rc}");
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn cfg_dpmpp2m_step_bf16(
+        x_inout: &Tensor,
+        v_b: &Tensor,
+        prev_x0_inout: &Tensor,
+        has_prev: bool,
+        batch: usize,
+        cfg: f32,
+        sigma: f32,
+        ratio: f32,
+        corr_coeff: f32,
+    ) -> Result<()> {
+        let n_elems = x_inout.elem_count();
+        let (sx, lx) = x_inout.storage_and_layout();
+        let (sv, lv) = v_b.storage_and_layout();
+        let (sp, lp) = prev_x0_inout.storage_and_layout();
+        let (Storage::Cuda(sx), Storage::Cuda(sv), Storage::Cuda(sp)) = (&*sx, &*sv, &*sp) else {
+            bail!("cfg_dpmpp2m_step_bf16 requires CUDA tensors");
+        };
+        let stream = sx.device.cuda_stream();
+        let (xp, _gx) = bf16_ptr(sx, lx, &stream)?;
+        let (vp, _gv) = bf16_ptr(sv, lv, &stream)?;
+        let (pp, _gp) = bf16_ptr(sp, lp, &stream)?;
+        let rc = unsafe {
+            anima_cfg_dpmpp2m_step_bf16(
+                xp as *mut c_void,
+                vp as *const c_void,
+                pp as *mut c_void,
+                i32::from(has_prev),
+                batch as i32,
+                cfg,
+                sigma,
+                ratio,
+                corr_coeff,
+                n_elems,
+                stream.cu_stream() as *mut c_void,
+            )
+        };
+        if rc != 0 {
+            bail!("anima_cfg_dpmpp2m_step_bf16 failed: {rc}");
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn sage2pp_qkv_rope_bshd_bf16(
+        qkv: &Tensor,
+        q_norm_w: &Tensor,
+        k_norm_w: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+        b: usize,
+        s: usize,
+        h: usize,
+        d: usize,
+        eps: f32,
+        sm_scale: f32,
+    ) -> Result<Tensor> {
+        let qkv = qkv.contiguous()?;
+        let q_norm_w = q_norm_w.contiguous()?;
+        let k_norm_w = k_norm_w.contiguous()?;
+        let cos = cos.contiguous()?;
+        let sin = sin.contiguous()?;
+        let out_shape = Shape::from_dims(&[b, s, h, d]);
+        let (sq, lq) = qkv.storage_and_layout();
+        let (sqn, lqn) = q_norm_w.storage_and_layout();
+        let (skn, lkn) = k_norm_w.storage_and_layout();
+        let (sc, lc) = cos.storage_and_layout();
+        let (ss, ls) = sin.storage_and_layout();
+        let (
+            Storage::Cuda(sq),
+            Storage::Cuda(sqn),
+            Storage::Cuda(skn),
+            Storage::Cuda(sc),
+            Storage::Cuda(ss),
+        ) = (&*sq, &*sqn, &*skn, &*sc, &*ss)
+        else {
+            bail!("sage2pp_qkv_rope_bshd_bf16 requires CUDA tensors");
+        };
+        let cuda_dev = &sq.device;
+        let stream = cuda_dev.cuda_stream();
+        let out_slice = unsafe { cuda_dev.alloc::<bf16>(b * s * h * d) }?;
+        let rc = {
+            let (qkvp, _g0) = bf16_ptr(sq, lq, &stream)?;
+            let (qnwp, _g1) = bf16_ptr(sqn, lqn, &stream)?;
+            let (knwp, _g2) = bf16_ptr(skn, lkn, &stream)?;
+            let (cp, _g3) = bf16_ptr(sc, lc, &stream)?;
+            let (sp, _g4) = bf16_ptr(ss, ls, &stream)?;
+            let (op, _g5) = out_slice.device_ptr(&stream);
+            unsafe {
+                anima_sage2pp_qkv_rope_bshd_bf16(
+                    qkvp as *const c_void,
+                    qnwp as *const c_void,
+                    knwp as *const c_void,
+                    cp as *const c_void,
+                    sp as *const c_void,
+                    op as *mut c_void,
+                    b as i32,
+                    s as i32,
+                    h as i32,
+                    d as i32,
+                    eps,
+                    sm_scale,
+                    stream.cu_stream() as *mut c_void,
+                )
+            }
+        };
+        if rc != 0 {
+            bail!("anima_sage2pp_qkv_rope_bshd_bf16 failed with error code {rc}");
+        }
+        let storage = CudaStorage {
+            slice: CudaStorageSlice::BF16(out_slice),
+            device: cuda_dev.clone(),
+        };
+        Ok(Tensor::from_storage(
+            Storage::Cuda(storage),
+            out_shape,
+            candle_core::op::BackpropOp::none(),
+            false,
+        ))
     }
 
     pub fn mxfp8_linear_add_inplace(
@@ -4234,6 +4806,184 @@ mod cuda_impl {
         Ok((w, h, bytes))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn vae_tile_scatter_add_nhwc_bf16(
+        tile_nhwc: &Tensor,
+        accum_nhwc: &Tensor,
+        weight_sum: &Tensor,
+        gy: usize,
+        gx: usize,
+        feather: usize,
+        has_top: bool,
+        has_bottom: bool,
+        has_left: bool,
+        has_right: bool,
+    ) -> Result<()> {
+        let (b, oh, ow, c) = tile_nhwc.dims4()?;
+        let (ab, out_h, out_w, ac) = accum_nhwc.dims4()?;
+        if c != 3 || ac != 3 || ab != b {
+            bail!("vae_tile_scatter_add_nhwc_bf16 shape mismatch");
+        }
+        let tile = tile_nhwc.to_dtype(DType::BF16)?.contiguous()?;
+        let (ts, tl) = tile.storage_and_layout();
+        let (acs, acl) = accum_nhwc.storage_and_layout();
+        let (ws, wl) = weight_sum.storage_and_layout();
+        let (Storage::Cuda(tc), Storage::Cuda(acc), Storage::Cuda(wc)) = (&*ts, &*acs, &*ws) else {
+            bail!("vae_tile_scatter_add_nhwc_bf16 requires CUDA tensors");
+        };
+        let stream = tc.device.cuda_stream();
+        let (tp, _gt) = bf16_ptr(tc, tl, &stream)?;
+        let (ap, _ga) = f32_ptr(acc, acl, &stream)?;
+        let (wp, _gw) = f32_ptr(wc, wl, &stream)?;
+        let rc = unsafe {
+            anima_vae_tile_scatter_add_nhwc_bf16(
+                tp as *const c_void,
+                ap as *mut c_void,
+                wp as *mut c_void,
+                b as i32,
+                oh as i32,
+                ow as i32,
+                out_h as i32,
+                out_w as i32,
+                gy as i32,
+                gx as i32,
+                feather as i32,
+                i32::from(has_top),
+                i32::from(has_bottom),
+                i32::from(has_left),
+                i32::from(has_right),
+                stream.cu_stream() as *mut c_void,
+            )
+        };
+        if rc != 0 {
+            bail!("anima_vae_tile_scatter_add_nhwc_bf16 failed with error code {rc}");
+        }
+        Ok(())
+    }
+
+    pub fn vae_accum_nhwc_f32_to_rgb_u8(
+        accum_nhwc: &Tensor,
+        weight_sum: &Tensor,
+    ) -> Result<(usize, usize, Vec<u8>)> {
+        let (b, h, w, c) = accum_nhwc.dims4()?;
+        if b != 1 || c != 3 {
+            bail!("vae_accum_nhwc_f32_to_rgb_u8 expected [1, H, W, 3], got {:?}", accum_nhwc.shape());
+        }
+        let (acs, acl) = accum_nhwc.storage_and_layout();
+        let (ws, wl) = weight_sum.storage_and_layout();
+        let (Storage::Cuda(acc), Storage::Cuda(wc)) = (&*acs, &*ws) else {
+            bail!("vae_accum_nhwc_f32_to_rgb_u8 requires CUDA tensors");
+        };
+        let dev = acc.device.clone();
+        let stream = dev.cuda_stream();
+        let out_slice = unsafe { dev.alloc::<u8>(h * w * 3) }?;
+        let (ap, _ga) = f32_ptr(acc, acl, &stream)?;
+        let (wp, _gw) = f32_ptr(wc, wl, &stream)?;
+        let rc = {
+            let (op, _go) = out_slice.device_ptr(&stream);
+            unsafe {
+                anima_vae_accum_nhwc_f32_to_rgb_u8(
+                    ap as *const c_void,
+                    wp as *const c_void,
+                    op as *mut c_void,
+                    h as i32,
+                    w as i32,
+                    stream.cu_stream() as *mut c_void,
+                )
+            }
+        };
+        if rc != 0 {
+            bail!("anima_vae_accum_nhwc_f32_to_rgb_u8 failed with error code {rc}");
+        }
+        let bytes = stream
+            .clone_dtoh(&out_slice)
+            .map_err(|e| candle_core::Error::Msg(format!("clone_dtoh failed: {e}")))?;
+        Ok((w, h, bytes))
+    }
+
+    pub fn vae_accum_nhwc_f32_to_image_f32_inplace(
+        accum_nhwc: &Tensor,
+        weight_sum: &Tensor,
+    ) -> Result<()> {
+        let (b, h, w, c) = accum_nhwc.dims4()?;
+        if c != 3 {
+            bail!("vae_accum_nhwc_f32_to_image_f32_inplace expected 3 channels, got {c}");
+        }
+        let (acs, acl) = accum_nhwc.storage_and_layout();
+        let (ws, wl) = weight_sum.storage_and_layout();
+        let (Storage::Cuda(acc), Storage::Cuda(wc)) = (&*acs, &*ws) else {
+            bail!("vae_accum_nhwc_f32_to_image_f32_inplace requires CUDA tensors");
+        };
+        let stream = acc.device.cuda_stream();
+        let (ap, _ga) = f32_ptr(acc, acl, &stream)?;
+        let (wp, _gw) = f32_ptr(wc, wl, &stream)?;
+        let rc = unsafe {
+            anima_vae_accum_nhwc_f32_to_image_f32(
+                ap as *mut c_void,
+                wp as *const c_void,
+                b as i32,
+                h as i32,
+                w as i32,
+                stream.cu_stream() as *mut c_void,
+            )
+        };
+        if rc != 0 {
+            bail!("anima_vae_accum_nhwc_f32_to_image_f32 failed with error code {rc}");
+        }
+        Ok(())
+    }
+
+    struct VaeAttnD384QkvOp {
+        scale: f32,
+    }
+
+    impl CustomOp1 for VaeAttnD384QkvOp {
+        fn name(&self) -> &'static str {
+            "anima_vae_attn_d384_qkv_bf16"
+        }
+
+        fn cpu_fwd(&self, _s: &CpuStorage, _l: &Layout) -> Result<(CpuStorage, Shape)> {
+            bail!("anima_vae_attn_d384_qkv_bf16 is CUDA-only")
+        }
+
+        fn cuda_fwd(&self, s: &CudaStorage, l: &Layout) -> Result<(CudaStorage, Shape)> {
+            let (b, hw, c3) = l.shape().dims3()?;
+            if c3 != 3 * 384 {
+                bail!("vae_attn_d384_qkv_bf16 expected last dim 1152, got {c3}");
+            }
+            let dev = s.device.clone();
+            let stream = dev.cuda_stream();
+            let out_slice = unsafe { dev.alloc::<bf16>(b * hw * 384) }?;
+            let (qp, _gq) = bf16_ptr(s, l, &stream)?;
+            let rc = {
+                let (op, _go) = out_slice.device_ptr(&stream);
+                unsafe {
+                    anima_vae_attn_d384_qkv_bf16(
+                        qp as *const c_void,
+                        op as *mut c_void,
+                        b as i32,
+                        hw as i32,
+                        self.scale,
+                        stream.cu_stream() as *mut c_void,
+                    )
+                }
+            };
+            if rc != 0 {
+                bail!("anima_vae_attn_d384_qkv_bf16 failed with error code {rc}");
+            }
+            let out_storage = CudaStorage {
+                slice: CudaStorageSlice::BF16(out_slice),
+                device: dev,
+            };
+            Ok((out_storage, Shape::from_dims(&[b, hw, 384])))
+        }
+    }
+
+    pub fn vae_attn_d384_qkv_bf16(qkv: &Tensor, scale: f32) -> Result<Tensor> {
+        let qkv = qkv.contiguous()?;
+        qkv.apply_op1_no_bwd(&VaeAttnD384QkvOp { scale })
+    }
+
     struct GeluMxfp8LinearOp;
 
     impl CustomOp3 for GeluMxfp8LinearOp {
@@ -4615,8 +5365,8 @@ mod cuda_impl {
 
 #[cfg(feature = "cuda")]
 pub use cuda_impl::{
-    CudaGraphExec, ParallelUploadPool, PinnedHostGuard, capture_cuda_graph, copy_tensor_inplace,
-    launch_cuda_graph,
+    CudaGraphExec, FbCacheCondGraph, ParallelUploadPool, PinnedHostGuard, capture_cuda_graph,
+    copy_tensor_inplace, launch_cuda_graph,
 };
 
 pub fn cuda_mempool_set_threshold(threshold: u64) -> Result<()> {
@@ -4701,6 +5451,129 @@ pub fn copy_stream_wait(gpu: &candle_core::Device) -> Result<()> {
     {
         let _ = gpu;
         Ok(())
+    }
+}
+
+pub fn slot_mark_done(slot: usize, gpu: &candle_core::Device) -> Result<()> {
+    #[cfg(feature = "cuda")]
+    {
+        return cuda_impl::slot_mark_done(slot, gpu);
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (slot, gpu);
+        Ok(())
+    }
+}
+
+pub fn copy_h2d_slot_async_into(
+    slot: usize,
+    wait_slot_event: bool,
+    dst_gpu: &Tensor,
+    src_cpu: &Tensor,
+) -> Result<()> {
+    #[cfg(feature = "cuda")]
+    {
+        return cuda_impl::copy_h2d_slot_async_into(slot, wait_slot_event, dst_gpu, src_cpu);
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (slot, wait_slot_event, dst_gpu, src_cpu);
+        candle_core::bail!("anima-cuda-ops compiled without `cuda` feature")
+    }
+}
+
+pub fn copy_broadcast_b2_bf16(dst_b2: &Tensor, src_b1: &Tensor) -> Result<()> {
+    #[cfg(feature = "cuda")]
+    {
+        return cuda_impl::copy_broadcast_b2_bf16(dst_b2, src_b1);
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (dst_b2, src_b1);
+        candle_core::bail!("anima-cuda-ops compiled without `cuda` feature")
+    }
+}
+
+pub fn fill_scalar_bf16(dst: &Tensor, val: f32) -> Result<()> {
+    #[cfg(feature = "cuda")]
+    {
+        return cuda_impl::fill_scalar_bf16(dst, val);
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (dst, val);
+        candle_core::bail!("anima-cuda-ops compiled without `cuda` feature")
+    }
+}
+
+pub fn cfg_euler_step_bf16(
+    x_inout: &Tensor,
+    v_b: &Tensor,
+    batch: usize,
+    cfg: f32,
+    dt: f32,
+) -> Result<()> {
+    #[cfg(feature = "cuda")]
+    {
+        return cuda_impl::cfg_euler_step_bf16(x_inout, v_b, batch, cfg, dt);
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (x_inout, v_b, batch, cfg, dt);
+        candle_core::bail!("anima-cuda-ops compiled without `cuda` feature")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cfg_dpmpp2m_step_bf16(
+    x_inout: &Tensor,
+    v_b: &Tensor,
+    prev_x0_inout: &Tensor,
+    has_prev: bool,
+    batch: usize,
+    cfg: f32,
+    sigma: f32,
+    ratio: f32,
+    corr_coeff: f32,
+) -> Result<()> {
+    #[cfg(feature = "cuda")]
+    {
+        return cuda_impl::cfg_dpmpp2m_step_bf16(
+            x_inout, v_b, prev_x0_inout, has_prev, batch, cfg, sigma, ratio, corr_coeff,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (x_inout, v_b, prev_x0_inout, has_prev, batch, cfg, sigma, ratio, corr_coeff);
+        candle_core::bail!("anima-cuda-ops compiled without `cuda` feature")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn sage2pp_qkv_rope_bshd_bf16(
+    qkv: &Tensor,
+    q_norm_w: &Tensor,
+    k_norm_w: &Tensor,
+    cos: &Tensor,
+    sin: &Tensor,
+    b: usize,
+    s: usize,
+    h: usize,
+    d: usize,
+    eps: f32,
+    sm_scale: f32,
+) -> Result<Tensor> {
+    #[cfg(feature = "cuda")]
+    {
+        return cuda_impl::sage2pp_qkv_rope_bshd_bf16(
+            qkv, q_norm_w, k_norm_w, cos, sin, b, s, h, d, eps, sm_scale,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (qkv, q_norm_w, k_norm_w, cos, sin, b, s, h, d, eps, sm_scale);
+        candle_core::bail!("anima-cuda-ops compiled without `cuda` feature")
     }
 }
 
@@ -5213,6 +6086,78 @@ pub fn vae_nhwc_to_rgb_u8(x_nhwc_bf16: &Tensor) -> Result<(usize, usize, Vec<u8>
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn vae_tile_scatter_add_nhwc_bf16(
+    tile_nhwc: &Tensor,
+    accum_nhwc: &Tensor,
+    weight_sum: &Tensor,
+    gy: usize,
+    gx: usize,
+    feather: usize,
+    has_top: bool,
+    has_bottom: bool,
+    has_left: bool,
+    has_right: bool,
+) -> Result<()> {
+    #[cfg(feature = "cuda")]
+    {
+        return cuda_impl::vae_tile_scatter_add_nhwc_bf16(
+            tile_nhwc, accum_nhwc, weight_sum, gy, gx, feather, has_top, has_bottom, has_left,
+            has_right,
+        );
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (
+            tile_nhwc, accum_nhwc, weight_sum, gy, gx, feather, has_top, has_bottom, has_left,
+            has_right,
+        );
+        candle_core::bail!("anima-cuda-ops compiled without `cuda` feature")
+    }
+}
+
+pub fn vae_accum_nhwc_f32_to_rgb_u8(
+    accum_nhwc: &Tensor,
+    weight_sum: &Tensor,
+) -> Result<(usize, usize, Vec<u8>)> {
+    #[cfg(feature = "cuda")]
+    {
+        return cuda_impl::vae_accum_nhwc_f32_to_rgb_u8(accum_nhwc, weight_sum);
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (accum_nhwc, weight_sum);
+        candle_core::bail!("anima-cuda-ops compiled without `cuda` feature")
+    }
+}
+
+pub fn vae_accum_nhwc_f32_to_image_f32_inplace(
+    accum_nhwc: &Tensor,
+    weight_sum: &Tensor,
+) -> Result<()> {
+    #[cfg(feature = "cuda")]
+    {
+        return cuda_impl::vae_accum_nhwc_f32_to_image_f32_inplace(accum_nhwc, weight_sum);
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (accum_nhwc, weight_sum);
+        candle_core::bail!("anima-cuda-ops compiled without `cuda` feature")
+    }
+}
+
+pub fn vae_attn_d384_qkv_bf16(qkv: &Tensor, scale: f32) -> Result<Tensor> {
+    #[cfg(feature = "cuda")]
+    {
+        return cuda_impl::vae_attn_d384_qkv_bf16(qkv, scale);
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (qkv, scale);
+        candle_core::bail!("anima-cuda-ops compiled without `cuda` feature")
+    }
+}
+
 pub fn gelu_mxfp8_linear(
     x: &Tensor,
     w_fp8: &Tensor,
@@ -5610,7 +6555,16 @@ mod tests {
     use safetensors::SafeTensors;
     use std::fs::File;
     use std::path::Path;
+    use std::sync::{Mutex, MutexGuard};
     use std::time::Instant;
+
+    static NVFP4_TEST_MU: Mutex<()> = Mutex::new(());
+
+    fn lock_nvfp4_test() -> MutexGuard<'static, ()> {
+        let g = NVFP4_TEST_MU.lock().unwrap_or_else(|e| e.into_inner());
+        cuda_impl::clear_nvfp4_delayed_amax_cache();
+        g
+    }
 
     fn cosine_sim(a: &[f32], b: &[f32]) -> f64 {
         let mut dot = 0.0f64;
@@ -5803,6 +6757,7 @@ mod tests {
 
     #[test]
     fn real_blackwell_mxfp8_and_nvfp4_linear_accuracy() -> Result<()> {
+        let _nvfp4_guard = lock_nvfp4_test();
         let bf_path = Path::new("/home/zkz098/ComfyUI/models/diffusion_models/MiaoMiao RealSkin _Anima2.9b_v1_n.safetensors");
         let mx_path = Path::new("/home/zkz098/ComfyUI/models/diffusion_models/MiaoMiao_RealSkin_Anima_mxfp8.safetensors");
         let fp4_path = Path::new("/home/zkz098/ComfyUI/models/diffusion_models/MiaoMiao RealSkin _Anima2.9b_v1_n_nvfp4.safetensors");
@@ -5857,6 +6812,7 @@ mod tests {
         let f4_cos = cosine_sim(&y_f4, &y_ref);
         println!("Blackwell NVFP4 cuBLASLt linear vs BF16: cos={f4_cos:.6}");
         assert!(f4_cos > 0.98, "NVFP4 cos too low: {f4_cos}");
+        dev.synchronize()?;
         Ok(())
     }
 
@@ -6051,6 +7007,7 @@ mod tests {
 
     #[test]
     fn fused_rmsnorm_rope_strided_v_and_gelu_adaln_nvfp4() -> Result<()> {
+        let _nvfp4_guard = lock_nvfp4_test();
         let dev = Device::new_cuda(0)?;
         let eps = 1e-6f32;
 
@@ -6143,7 +7100,9 @@ mod tests {
             let (wl2, wl2s, s2l2) = load_f4("net.blocks.2.mlp.layer2")?;
 
             // gelu_nvfp4_linear (K=8192 -> N=2048)
+            // Warm up delayed amax cache so both calls use the same single-pass scale.
             let h = Tensor::randn(0.0f32, 1.0, (2, 150, 8192), &dev)?.to_dtype(DType::BF16)?;
+            let _ = gelu_nvfp4_linear(&h, &wl2, &wl2s, s2l2)?;
             let y_gelu = gelu_nvfp4_linear(&h, &wl2, &wl2s, s2l2)?
                 .to_dtype(DType::F32)?
                 .flatten_all()?
@@ -6227,6 +7186,8 @@ mod tests {
             println!("packed residual_gate: cos={cos_r:.6}");
             assert!(cos_r > 0.99999);
 
+            // Reset delayed amax cache so packed call runs exact first pass matching unpacked y_lin.
+            cuda_impl::clear_nvfp4_delayed_amax_cache();
             let l_pk = adaln_nvfp4_linear_packed(&x, &mod_sum_3, &wq, &wqs, s2q, eps, &[g, s])?
                 .to_dtype(DType::F32)?
                 .flatten_all()?
@@ -6237,6 +7198,14 @@ mod tests {
             );
             println!("packed adaln_nvfp4_linear vs unpacked: cos={cos_lp:.6}");
             assert!(cos_lp > 0.99999);
+            // Also verify the single-pass delayed path on the second call.
+            let l_pk_delayed = adaln_nvfp4_linear_packed(&x, &mod_sum_3, &wq, &wqs, s2q, eps, &[g, s])?
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+            let cos_lp_delayed = cosine_sim(&l_pk_delayed, &y_lin);
+            println!("packed adaln_nvfp4_linear (delayed) vs unpacked: cos={cos_lp_delayed:.6}");
+            assert!(cos_lp_delayed > 0.99);
 
             let (qp, kp, vp) = adaln_nvfp4_qkv_packed(
                 &x, &mod_sum_3, &wq, &wqs, s2q, &wk, &wks, s2k, &wv, &wvs, s2v, eps, g, s,
@@ -6256,6 +7225,7 @@ mod tests {
             println!("packed adaln_nvfp4_qkv vs unpacked: cos_q={cqp:.6} cos_k={ckp:.6} cos_v={cvp:.6}");
             assert!(cqp > 0.99999 && ckp > 0.99999 && cvp > 0.99999);
         }
+        dev.synchronize()?;
         Ok(())
     }
 
@@ -6298,6 +7268,7 @@ mod tests {
 
     #[test]
     fn residual_gate_adaln_and_vae_u8_accuracy() -> Result<()> {
+        let _nvfp4_guard = lock_nvfp4_test();
         let dev = Device::new_cuda(0)?;
         let eps = 1e-6f32;
         let (g, s, d) = (2usize, 150usize, 2048usize);
@@ -6334,6 +7305,8 @@ mod tests {
             let w = Tensor::from_raw_buffer(wv.data(), DType::U8, wv.shape(), &dev)?;
             let ws = Tensor::from_raw_buffer(sv.data(), DType::U8, sv.shape(), &dev)?;
 
+            // Warm up delayed amax cache so reference and fused calls share the same single-pass scale.
+            let _ = adaln_nvfp4_linear_packed(&ref_x, &mod_next, &w, &ws, s2, eps, &[g, s])?;
             let ref_lin = adaln_nvfp4_linear_packed(&ref_x, &mod_next, &w, &ws, s2, eps, &[g, s])?;
             let (got_x2, got_lin) = residual_gate_adaln_nvfp4_linear_packed(
                 &x, &y, &mod_prev, &mod_next, &w, &ws, s2, eps, &[g, s],
@@ -6397,6 +7370,7 @@ mod tests {
             assert!(err <= tol, "byte={b:#x} expected={expected_f} got={got_f} err={err}");
         }
         println!("rescale_fp8_e4m3_u8: all 256 byte values verified (ratio={ratio})");
+        dev.synchronize()?;
         Ok(())
     }
 
@@ -6610,6 +7584,7 @@ mod tests {
 
     #[test]
     fn beta1_inplace_add_and_pinned_async_h2d() -> Result<()> {
+        let _nvfp4_guard = lock_nvfp4_test();
         let dev = Device::new_cuda(0)?;
         // 1. Pinned host register + async non-blocking copy stream exact byte check
         let data: Vec<u8> = (0..(128 * 1024)).map(|i| (i * 37 + 13) as u8).collect();
@@ -6665,6 +7640,8 @@ mod tests {
             let s2 = f32::from_le_bytes(s2t.data()[0..4].try_into().unwrap());
             let x = Tensor::randn(0.0f32, 1.0, (256, 2048), &dev)?.to_dtype(DType::BF16)?;
             let acc = Tensor::randn(0.0f32, 0.5, (256, 2048), &dev)?.to_dtype(DType::BF16)?;
+            // Warm up delayed amax cache so reference and in-place beta=1.0 calls share the same scale.
+            let _ = nvfp4_linear(&x, &w, &s, s2)?;
             let ref_out = (nvfp4_linear(&x, &w, &s, s2)? + &acc)?
                 .to_dtype(DType::F32)?
                 .flatten_all()?
@@ -6678,6 +7655,7 @@ mod tests {
                 assert!(cos > 0.9999, "nvfp4 beta=1.0 iter={iter} cos={cos}");
             }
         }
+        dev.synchronize()?;
         Ok(())
     }
 
@@ -6712,6 +7690,100 @@ mod tests {
         let (free, total) = cuda_mem_info()?;
         println!("parallel_upload_and_mempool ok: free={}/{} MiB", free / (1024 * 1024), total / (1024 * 1024));
         assert!(total > 0 && free > 0);
+        Ok(())
+    }
+
+    #[test]
+    fn vae_attn_d384_qkv_bf16_accuracy() -> Result<()> {
+        let dev = Device::new_cuda(0)?;
+        let scale = (384.0f64).powf(-0.5) as f32;
+        for &hw in &[64usize, 100usize, 1024usize] {
+            let qkv_f32 = Tensor::randn(0.0f32, 0.5, (1, hw, 1152), &dev)?;
+            let qkv_bf16 = qkv_f32.to_dtype(DType::BF16)?;
+
+            let got = vae_attn_d384_qkv_bf16(&qkv_bf16, scale)?
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
+
+            let q = qkv_bf16.to_dtype(DType::F32)?.narrow(2, 0, 384)?.contiguous()?;
+            let k = qkv_bf16.to_dtype(DType::F32)?.narrow(2, 384, 384)?.transpose(1, 2)?.contiguous()?;
+            let v = qkv_bf16.to_dtype(DType::F32)?.narrow(2, 768, 384)?.contiguous()?;
+            let scores = (q.matmul(&k)? * (scale as f64))?;
+            let max_s = scores.max_keepdim(2)?;
+            let exps = scores.broadcast_sub(&max_s)?.exp()?;
+            let attn = exps.broadcast_div(&exps.sum_keepdim(2)?)?;
+            let ref_out = attn.matmul(&v)?.flatten_all()?.to_vec1::<f32>()?;
+
+            let cos = cosine_sim(&got, &ref_out);
+            let max_err = got
+                .iter()
+                .zip(ref_out.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            println!("vae_attn_d384_qkv_bf16 hw={hw}: cos={cos:.6} max_err={max_err:.5}");
+            assert!(cos > 0.9999, "hw={hw} cos={cos}");
+            assert!(max_err < 2e-2, "hw={hw} max_err={max_err}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn vae_tile_scatter_add_accuracy() -> Result<()> {
+        let dev = Device::new_cuda(0)?;
+        let (out_h, out_w, th, tw, feather) = (24usize, 24usize, 16usize, 16usize, 4usize);
+        let accum = Tensor::zeros((1, out_h, out_w, 3), DType::F32, &dev)?;
+        let wsum = Tensor::zeros((out_h, out_w), DType::F32, &dev)?;
+
+        let mut ref_acc = vec![0.0f32; out_h * out_w * 3];
+        let mut ref_w = vec![0.0f32; out_h * out_w];
+
+        let coords = [(0usize, 0usize), (0, 8), (8, 0), (8, 8)];
+        for (idx, &(gy, gx)) in coords.iter().enumerate() {
+            let vals: Vec<f32> = (0..(th * tw * 3))
+                .map(|i| (((i + idx * 17) % 101) as f32 / 50.0) - 1.0)
+                .collect();
+            let tile = Tensor::from_vec(vals.clone(), (1, th, tw, 3), &dev)?.to_dtype(DType::BF16)?;
+            let tile_f = tile.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+            let (ht, hb, hl, hr) = (gy > 0, gy + th < out_h, gx > 0, gx + tw < out_w);
+            vae_tile_scatter_add_nhwc_bf16(&tile, &accum, &wsum, gy, gx, feather, ht, hb, hl, hr)?;
+            for dy in 0..th {
+                let wy = if ht && dy < feather {
+                    (dy as f32 + 0.5) / feather as f32
+                } else if hb && dy >= th - feather {
+                    ((th - 1 - dy) as f32 + 0.5) / feather as f32
+                } else {
+                    1.0
+                };
+                for dx in 0..tw {
+                    let wx = if hl && dx < feather {
+                        (dx as f32 + 0.5) / feather as f32
+                    } else if hr && dx >= tw - feather {
+                        ((tw - 1 - dx) as f32 + 0.5) / feather as f32
+                    } else {
+                        1.0
+                    };
+                    let w = wy * wx;
+                    let src = (dy * tw + dx) * 3;
+                    let px = (gy + dy) * out_w + (gx + dx);
+                    ref_w[px] += w;
+                    for c in 0..3 {
+                        ref_acc[px * 3 + c] += tile_f[src + c] * w;
+                    }
+                }
+            }
+        }
+
+        let (_, _, got_u8) = vae_accum_nhwc_f32_to_rgb_u8(&accum, &wsum)?;
+        for px in 0..(out_h * out_w) {
+            let iw = 1.0 / ref_w[px].max(1e-6);
+            for c in 0..3 {
+                let v = ((ref_acc[px * 3 + c] * iw + 1.0) * 0.5).clamp(0.0, 1.0);
+                let exp = (v * 255.0).round() as i32;
+                let diff = (got_u8[px * 3 + c] as i32 - exp).abs();
+                assert!(diff <= 1, "px={px} c={c} got={} exp={exp}", got_u8[px * 3 + c]);
+            }
+        }
         Ok(())
     }
 }

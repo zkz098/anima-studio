@@ -282,28 +282,37 @@ impl WanAttnBlock {
             let hw = h * w;
             let normed = self.norm.forward(x)?;
             let qkv = self.to_qkv.forward(&normed, None)?.reshape((b, hw, self.dim * 3))?;
-            let q = qkv.narrow(2, 0, self.dim)?.contiguous()?;
-            let k = qkv.narrow(2, self.dim, self.dim)?.transpose(1, 2)?.contiguous()?;
-            let v = qkv.narrow(2, self.dim * 2, self.dim)?.contiguous()?;
-
-            let out = if hw > 4096 {
-                let chunk_q = 2048usize;
-                let mut chunks = Vec::with_capacity(hw.div_ceil(chunk_q));
-                let mut start = 0usize;
-                while start < hw {
-                    let len = chunk_q.min(hw - start);
-                    let qc = q.narrow(1, start, len)?;
-                    let attn = (qc.matmul(&k)? * scale)?;
-                    let attn = candle_nn::ops::softmax_last_dim(&attn)?;
-                    chunks.push(attn.matmul(&v)?);
-                    start += len;
-                }
-                let refs: Vec<&Tensor> = chunks.iter().collect();
-                Tensor::cat(&refs, 1)?
+            let out = if self.dim == 384
+                && anima_cuda_ops::cuda_available()
+                && x.device().is_cuda()
+                && x.dtype() == DType::BF16
+                && std::env::var_os("ANIMA_NO_VAE_FLASH_ATTN").is_none()
+            {
+                anima_cuda_ops::vae_attn_d384_qkv_bf16(&qkv, scale as f32)?
             } else {
-                let attn = (q.matmul(&k)? * scale)?;
-                let attn = candle_nn::ops::softmax_last_dim(&attn)?;
-                attn.matmul(&v)?
+                let q = qkv.narrow(2, 0, self.dim)?.contiguous()?;
+                let k = qkv.narrow(2, self.dim, self.dim)?.transpose(1, 2)?.contiguous()?;
+                let v = qkv.narrow(2, self.dim * 2, self.dim)?.contiguous()?;
+
+                if hw > 4096 {
+                    let chunk_q = 2048usize;
+                    let mut chunks = Vec::with_capacity(hw.div_ceil(chunk_q));
+                    let mut start = 0usize;
+                    while start < hw {
+                        let len = chunk_q.min(hw - start);
+                        let qc = q.narrow(1, start, len)?;
+                        let attn = (qc.matmul(&k)? * scale)?;
+                        let attn = candle_nn::ops::softmax_last_dim(&attn)?;
+                        chunks.push(attn.matmul(&v)?);
+                        start += len;
+                    }
+                    let refs: Vec<&Tensor> = chunks.iter().collect();
+                    Tensor::cat(&refs, 1)?
+                } else {
+                    let attn = (q.matmul(&k)? * scale)?;
+                    let attn = candle_nn::ops::softmax_last_dim(&attn)?;
+                    attn.matmul(&v)?
+                }
             };
             let out = out.reshape((b, h, w, c))?;
             return self.proj.forward(&out, Some(x));
@@ -509,7 +518,15 @@ impl Wan21VaeDecoder {
             4 => latent.clone(),
             r => bail!("expected latent rank 4 or 5 for VAE decode, got {r}"),
         };
-        if self.use_nhwc && tiling.is_none() {
+        if self.use_nhwc && anima_cuda_ops::cuda_available() && z4.device().is_cuda() {
+            if let Some(cfg) = tiling {
+                let (_b, _c, lh, lw) = z4.dims4()?;
+                let tile_lat = (cfg.tile_size / 8).max(16);
+                if lh > tile_lat || lw > tile_lat {
+                    let (accum, wsum) = self.decode_tiled_nhwc_accum(&z4, cfg)?;
+                    return Ok(anima_cuda_ops::vae_accum_nhwc_f32_to_rgb_u8(&accum, &wsum)?);
+                }
+            }
             let rgb_nhwc = self.decode_raw_4d_nhwc(&z4)?;
             return Ok(anima_cuda_ops::vae_nhwc_to_rgb_u8(&rgb_nhwc)?);
         }
@@ -548,7 +565,16 @@ impl Wan21VaeDecoder {
             r => bail!("expected latent rank 4 or 5 for VAE decode, got {r}"),
         };
 
-        if self.use_nhwc && tiling.is_none() {
+        if self.use_nhwc && anima_cuda_ops::cuda_available() && z4.device().is_cuda() {
+            if let Some(cfg) = tiling {
+                let (_b, _c, lh, lw) = z4.dims4()?;
+                let tile_lat = (cfg.tile_size / 8).max(16);
+                if lh > tile_lat || lw > tile_lat {
+                    let (accum, wsum) = self.decode_tiled_nhwc_accum(&z4, cfg)?;
+                    anima_cuda_ops::vae_accum_nhwc_f32_to_image_f32_inplace(&accum, &wsum)?;
+                    return Ok(accum);
+                }
+            }
             let rgb_nhwc = self.decode_raw_4d_nhwc(&z4)?.to_dtype(DType::F32)?;
             return Ok(((rgb_nhwc + 1.0)? * 0.5)?.clamp(0.0f32, 1.0f32)?);
         }
@@ -564,6 +590,73 @@ impl Wan21VaeDecoder {
             .contiguous()?;
         let out = ((out + 1.0)? * 0.5)?.clamp(0.0f32, 1.0f32)?;
         Ok(out)
+    }
+
+    /// Fast zero-padding tiled decode accumulating directly into NHWC F32 buffers on GPU.
+    fn decode_tiled_nhwc_accum(
+        &self,
+        z4: &Tensor,
+        cfg: TilingConfig,
+    ) -> candle_core::Result<(Tensor, Tensor)> {
+        let (b, _c, lh, lw) = z4.dims4()?;
+        let tile_lat = (cfg.tile_size / 8).max(16);
+        let overlap_lat = (cfg.overlap / 8).min(tile_lat / 4).max(2);
+        let stride_lat = tile_lat - overlap_lat;
+        let out_h = lh * 8;
+        let out_w = lw * 8;
+        let feather = overlap_lat * 8;
+
+        let mut ys = Vec::new();
+        let mut y = 0usize;
+        loop {
+            ys.push(y);
+            if y + tile_lat >= lh {
+                break;
+            }
+            y = (y + stride_lat).min(lh - tile_lat);
+        }
+
+        let mut xs = Vec::new();
+        let mut x = 0usize;
+        loop {
+            xs.push(x);
+            if x + tile_lat >= lw {
+                break;
+            }
+            x = (x + stride_lat).min(lw - tile_lat);
+        }
+
+        let accum = Tensor::zeros((b, out_h, out_w, 3), DType::F32, &self.device)?;
+        let weight_sum = Tensor::zeros((out_h, out_w), DType::F32, &self.device)?;
+
+        for &ty in &ys {
+            let th = tile_lat.min(lh - ty);
+            let gy = ty * 8;
+            let has_top = ty > 0;
+            let has_bottom = ty + th < lh;
+            for &tx in &xs {
+                let tw = tile_lat.min(lw - tx);
+                let gx = tx * 8;
+                let has_left = tx > 0;
+                let has_right = tx + tw < lw;
+
+                let tile_z = z4.narrow(2, ty, th)?.narrow(3, tx, tw)?.contiguous()?;
+                let tile_nhwc = self.decode_raw_4d_nhwc(&tile_z)?;
+                anima_cuda_ops::vae_tile_scatter_add_nhwc_bf16(
+                    &tile_nhwc,
+                    &accum,
+                    &weight_sum,
+                    gy,
+                    gx,
+                    feather,
+                    has_top,
+                    has_bottom,
+                    has_left,
+                    has_right,
+                )?;
+            }
+        }
+        Ok((accum, weight_sum))
     }
 
     fn decode_tiled(&self, z4: &Tensor, cfg: TilingConfig) -> candle_core::Result<Tensor> {

@@ -243,7 +243,11 @@ struct BatchGraphSlot {
     run_cache: crate::anima::DiTRunCache,
     // Single-graph mode state
     single_graph: Option<anima_cuda_ops::CudaGraphExec>,
-    // 3-stage FBCache graph mode state
+    // CUDA 12.4+/13.1 single conditional FBCache graph state (zero host sync!)
+    cond_graph: Option<anima_cuda_ops::FbCacheCondGraph>,
+    cond_graph_failed: bool,
+    cond_graph_needs_reset: bool,
+    // 3-stage FBCache graph mode state (fallback)
     graph_head: Option<anima_cuda_ops::CudaGraphExec>,
     graph_body: Option<anima_cuda_ops::CudaGraphExec>,
     graph_tail: Option<anima_cuda_ops::CudaGraphExec>,
@@ -320,6 +324,9 @@ impl BatchGraphSlot {
             ctx_b,
             run_cache,
             single_graph: None,
+            cond_graph: None,
+            cond_graph_failed: false,
+            cond_graph_needs_reset: true,
             graph_head: None,
             graph_body: None,
             graph_tail: None,
@@ -356,6 +363,7 @@ impl BatchGraphSlot {
             anima_cuda_ops::copy_tensor_inplace(dst_body, &body_b0)?;
             self.has_cache = true;
             self.consecutive_skips = 0;
+            self.cond_graph_needs_reset = true;
         }
         Ok(())
     }
@@ -371,7 +379,7 @@ pub fn sample_flow_matching<F>(
     opts: &SamplerOptions,
     device: &Device,
     dtype: DType,
-    on_step: F,
+    mut on_step: F,
 ) -> Result<Tensor>
 where
     F: FnMut(usize, usize, f32, &Tensor) -> bool,
@@ -469,7 +477,544 @@ where
     #[cfg(feature = "cuda")]
     let mut slot_b1: Option<BatchGraphSlot> = None;
 
-    let result = integrate_flow_matching_indexed(
+    // Static prev_x0 buffer for fused in-place DPM++ 2M step on CUDA BF16.
+    #[cfg(feature = "cuda")]
+    let fused_prev_x0: Option<Tensor> = if device.is_cuda()
+        && dtype == DType::BF16
+        && opts.sampler == SamplerKind::DpmPlusPlus2M
+    {
+        Some(Tensor::zeros_like(&x0)?)
+    } else {
+        None
+    };
+    #[cfg(feature = "cuda")]
+    let use_fused_step = device.is_cuda()
+        && dtype == DType::BF16
+        && opts.use_cuda_graph
+        && (!_streaming_offload || need_fbcache)
+        && matches!(opts.sampler, SamplerKind::Euler | SamplerKind::DpmPlusPlus2M);
+
+    let mut run_cuda_fused_result: Option<Tensor> = None;
+
+    #[cfg(feature = "cuda")]
+    if use_fused_step {
+        let x = x0.contiguous()?;
+        let mut prev_dt: f64 = 0.0;
+        let mut has_prev_x0 = false;
+        let mut cond_stats_b2_counted = false;
+        let mut cond_stats_b1_counted = false;
+        let _ = (&mut cond_stats_b2_counted, &mut cond_stats_b1_counted);
+
+        for i in 0..total_steps {
+            let step_start = Instant::now();
+            let sigma = sigmas[i];
+            let sigma_next = sigmas[i + 1];
+            let dt = (sigma_next - sigma) as f64;
+            total_evals += 1;
+
+            let progress = i as f32 / total_steps.max(1) as f32;
+            let use_cfg_this_step = neg_ctx.is_some()
+                && (opts.cfg - 1.0).abs() > 1e-4
+                && progress >= opts.cfg_start_percent
+                && progress < opts.cfg_end_percent;
+
+            if !use_cfg_this_step && neg_ctx.is_some() && last_cfg_step_counted != Some(i) {
+                cfg_off_steps += 1;
+                last_cfg_step_counted = Some(i);
+            }
+
+            let cur_batch = if use_cfg_this_step && use_batched {
+                2
+            } else {
+                1
+            };
+            let switched_b2_to_b1 = last_batch == Some(2) && cur_batch == 1;
+            last_batch = Some(cur_batch);
+
+            if !use_cfg_this_step || use_batched {
+                let fb_eligible = if let Some(fb) = fbcache_cfg {
+                    let end = fb.end_step.unwrap_or_else(|| total_steps.saturating_sub(1));
+                    i >= fb.start_step && i < end
+                } else {
+                    false
+                };
+
+                if cur_batch == 1 && slot_b1.is_none() {
+                    let rc_b1 = if let Some(ref rc) = run_cache_b1_opt {
+                        rc.clone()
+                    } else {
+                        let derived = run_cache_b2_opt.as_ref().unwrap().slice_batch0()?;
+                        run_cache_b1_opt = Some(derived.clone());
+                        derived
+                    };
+                    let mut new_slot = BatchGraphSlot::new(
+                        1,
+                        orig_t,
+                        orig_h,
+                        orig_w,
+                        _dit_cfg.model_channels,
+                        _dit_cfg.patch_temporal,
+                        _dit_cfg.patch_spatial,
+                        ctx_b1.clone(),
+                        rc_b1,
+                        need_fbcache,
+                        device,
+                        dtype,
+                    )?;
+                    if need_fbcache
+                        && let Some(ref b2) = slot_b2
+                    {
+                        new_slot.seed_cache_from_batch0(b2)?;
+                    }
+                    slot_b1 = Some(new_slot);
+                } else if cur_batch == 1
+                    && switched_b2_to_b1
+                    && need_fbcache
+                    && let (Some(b2), Some(b1)) = (slot_b2.as_ref(), slot_b1.as_mut())
+                {
+                    b1.seed_cache_from_batch0(b2)?;
+                }
+
+                let slot = if cur_batch == 2 {
+                    slot_b2.as_mut().unwrap()
+                } else {
+                    slot_b1.as_mut().unwrap()
+                };
+
+                if !slot.failed {
+                    // Zero-alloc step I/O directly into static graph buffers!
+                    if cur_batch == 2 {
+                        anima_cuda_ops::copy_broadcast_b2_bf16(&slot.static_x, &x)?;
+                    } else {
+                        anima_cuda_ops::copy_tensor_inplace(&slot.static_x, &x)?;
+                    }
+                    anima_cuda_ops::fill_scalar_bf16(&slot.static_t, sigma)?;
+
+                    if let Some(fb) = fbcache_cfg
+                        && need_fbcache
+                    {
+                        let s_h0 = slot.static_h0.as_ref().unwrap();
+                        let s_r0 = slot.static_r0.as_ref().unwrap();
+                        let s_temb = slot.static_t_emb_silu.as_ref().unwrap();
+                        let s_lora = slot.static_adaln_lora.as_ref().unwrap();
+                        let s_hlast = slot.static_h_last.as_ref().unwrap();
+                        let prev_r0 = slot.prev_r0.as_ref().unwrap();
+                        let cached_body = slot.cached_body_res.as_ref().unwrap();
+
+                        if slot.call_count == 0 {
+                            let _htod_guard =
+                                device.as_cuda_device()?.enable_cuda_graph_htod_cache();
+                            let (h0, r0, temb, lora) = dit.forward_video_head_cached(
+                                &slot.static_x,
+                                &slot.static_t,
+                                &slot.ctx_b,
+                                &slot.run_cache,
+                            )?;
+                            anima_cuda_ops::copy_tensor_inplace(s_h0, &h0)?;
+                            anima_cuda_ops::copy_tensor_inplace(s_r0, &r0)?;
+                            anima_cuda_ops::copy_tensor_inplace(s_temb, &temb)?;
+                            anima_cuda_ops::copy_tensor_inplace(s_lora, &lora)?;
+                            let h_last = dit.forward_video_body_cached(
+                                s_h0,
+                                s_temb,
+                                s_lora,
+                                &slot.ctx_b,
+                                &slot.run_cache,
+                            )?;
+                            anima_cuda_ops::copy_tensor_inplace(s_hlast, &h_last)?;
+                            let v_b = dit.forward_video_tail_cached(
+                                s_hlast, s_temb, s_lora, dtype, orig_t, orig_h, orig_w,
+                            )?;
+                            anima_cuda_ops::copy_tensor_inplace(&slot.static_v, &v_b)?;
+                            anima_cuda_ops::sub_into_bf16(s_hlast, s_h0, cached_body)?;
+                            anima_cuda_ops::copy_tensor_inplace(prev_r0, s_r0)?;
+                            slot.has_cache = true;
+                            slot.consecutive_skips = 0;
+                            slot.cond_graph_needs_reset = true;
+                            slot.call_count += 1;
+                        } else {
+                            // Opt-in CUDA 12.4+/13.1 single conditional graph (disabled by default
+                            // because Candle's `cudaMallocAsync` emits MemAlloc/MemFree nodes
+                            // disallowed inside conditional nodes on current CUDA).
+                            if !_streaming_offload
+                                && !slot.cond_graph_failed
+                                && slot.cond_graph.is_none()
+                                && std::env::var_os("ANIMA_FBCACHE_COND_GRAPH").is_some()
+                            {
+                                match anima_cuda_ops::FbCacheCondGraph::build(
+                                    device,
+                                    s_r0,
+                                    prev_r0,
+                                    || {
+                                        let (h0, r0, temb, lora) = dit
+                                            .forward_video_head_cached(
+                                                &slot.static_x,
+                                                &slot.static_t,
+                                                &slot.ctx_b,
+                                                &slot.run_cache,
+                                            )
+                                            .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
+                                        anima_cuda_ops::copy_tensor_inplace(s_h0, &h0)?;
+                                        anima_cuda_ops::copy_tensor_inplace(s_r0, &r0)?;
+                                        anima_cuda_ops::copy_tensor_inplace(s_temb, &temb)?;
+                                        anima_cuda_ops::copy_tensor_inplace(s_lora, &lora)?;
+                                        Ok(())
+                                    },
+                                    || {
+                                        let h_last = dit
+                                            .forward_video_body_cached(
+                                                s_h0,
+                                                s_temb,
+                                                s_lora,
+                                                &slot.ctx_b,
+                                                &slot.run_cache,
+                                            )
+                                            .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
+                                        anima_cuda_ops::copy_tensor_inplace(s_hlast, &h_last)?;
+                                        anima_cuda_ops::sub_into_bf16(s_hlast, s_h0, cached_body)?;
+                                        anima_cuda_ops::copy_tensor_inplace(prev_r0, s_r0)?;
+                                        Ok(())
+                                    },
+                                    || anima_cuda_ops::add_into_bf16(s_h0, cached_body, s_hlast),
+                                    || {
+                                        let v_b = dit
+                                            .forward_video_tail_cached(
+                                                s_hlast, s_temb, s_lora, dtype, orig_t, orig_h,
+                                                orig_w,
+                                            )
+                                            .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
+                                        anima_cuda_ops::copy_tensor_inplace(&slot.static_v, &v_b)?;
+                                        Ok(())
+                                    },
+                                ) {
+                                    Ok(cg) => {
+                                        slot.cond_graph = Some(cg);
+                                        slot.cond_graph_needs_reset = true;
+                                    }
+                                    Err(e) => {
+                                        eprintln!(
+                                            "warning: Conditional FBCache graph failed, falling back to 3-stage graph: {e}"
+                                        );
+                                        slot.cond_graph_failed = true;
+                                    }
+                                }
+                            }
+
+                            if let Some(ref cg) = slot.cond_graph {
+                                cg.set_params(
+                                    device,
+                                    fb_eligible,
+                                    fb.max_consecutive_skips,
+                                    fb.threshold,
+                                    slot.cond_graph_needs_reset,
+                                    slot.has_cache,
+                                )?;
+                                slot.cond_graph_needs_reset = false;
+                                cg.launch(device)?;
+                                slot.call_count += 1;
+                            } else {
+                                // Fallback: 3-stage FBCache graph (host sync decision).
+                                if slot.graph_head.is_none() {
+                                    match anima_cuda_ops::capture_cuda_graph(device, || {
+                                        let (h0, r0, temb, lora) = dit
+                                            .forward_video_head_cached(
+                                                &slot.static_x,
+                                                &slot.static_t,
+                                                &slot.ctx_b,
+                                                &slot.run_cache,
+                                            )
+                                            .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
+                                        anima_cuda_ops::copy_tensor_inplace(s_h0, &h0)?;
+                                        anima_cuda_ops::copy_tensor_inplace(s_r0, &r0)?;
+                                        anima_cuda_ops::copy_tensor_inplace(s_temb, &temb)?;
+                                        anima_cuda_ops::copy_tensor_inplace(s_lora, &lora)?;
+                                        Ok(())
+                                    }) {
+                                        Ok(g) => slot.graph_head = Some(g),
+                                        Err(e) => {
+                                            eprintln!(
+                                                "warning: FBCache Head CUDA Graph capture failed, falling back to eager: {e}"
+                                            );
+                                            slot.failed = true;
+                                        }
+                                    }
+                                }
+                                if let Some(ref gh) = slot.graph_head {
+                                    anima_cuda_ops::launch_cuda_graph(gh, device)?;
+                                } else {
+                                    let (h0, r0, temb, lora) = dit.forward_video_head_cached(
+                                        &slot.static_x,
+                                        &slot.static_t,
+                                        &slot.ctx_b,
+                                        &slot.run_cache,
+                                    )?;
+                                    anima_cuda_ops::copy_tensor_inplace(s_h0, &h0)?;
+                                    anima_cuda_ops::copy_tensor_inplace(s_r0, &r0)?;
+                                    anima_cuda_ops::copy_tensor_inplace(s_temb, &temb)?;
+                                    anima_cuda_ops::copy_tensor_inplace(s_lora, &lora)?;
+                                }
+
+                                let can_skip = !slot.failed
+                                    && fb_eligible
+                                    && slot.has_cache
+                                    && slot.consecutive_skips < fb.max_consecutive_skips;
+                                let is_hit = if can_skip {
+                                    anima_cuda_ops::rel_l1_diff_bf16(s_r0, prev_r0)? < fb.threshold
+                                } else {
+                                    false
+                                };
+
+                                if is_hit {
+                                    anima_cuda_ops::add_into_bf16(s_h0, cached_body, s_hlast)?;
+                                    slot.consecutive_skips += 1;
+                                    fbcache_hits += 1;
+                                } else {
+                                    if !_streaming_offload
+                                        && !slot.failed
+                                        && slot.graph_body.is_none()
+                                    {
+                                        match anima_cuda_ops::capture_cuda_graph(device, || {
+                                            let h_last = dit
+                                                .forward_video_body_cached(
+                                                    s_h0,
+                                                    s_temb,
+                                                    s_lora,
+                                                    &slot.ctx_b,
+                                                    &slot.run_cache,
+                                                )
+                                                .map_err(|e| {
+                                                    candle_core::Error::Msg(e.to_string())
+                                                })?;
+                                            anima_cuda_ops::copy_tensor_inplace(s_hlast, &h_last)?;
+                                            Ok(())
+                                        }) {
+                                            Ok(g) => slot.graph_body = Some(g),
+                                            Err(e) => {
+                                                eprintln!(
+                                                    "warning: FBCache Body CUDA Graph capture failed, falling back to eager: {e}"
+                                                );
+                                                slot.failed = true;
+                                            }
+                                        }
+                                    }
+                                    if !_streaming_offload
+                                        && let Some(ref gb) = slot.graph_body
+                                    {
+                                        anima_cuda_ops::launch_cuda_graph(gb, device)?;
+                                    } else {
+                                        let h_last = dit.forward_video_body_cached(
+                                            s_h0,
+                                            s_temb,
+                                            s_lora,
+                                            &slot.ctx_b,
+                                            &slot.run_cache,
+                                        )?;
+                                        anima_cuda_ops::copy_tensor_inplace(s_hlast, &h_last)?;
+                                    }
+                                    anima_cuda_ops::sub_into_bf16(s_hlast, s_h0, cached_body)?;
+                                    anima_cuda_ops::copy_tensor_inplace(prev_r0, s_r0)?;
+                                    slot.has_cache = true;
+                                    slot.consecutive_skips = 0;
+                                }
+
+                                if !slot.failed && slot.graph_tail.is_none() {
+                                    match anima_cuda_ops::capture_cuda_graph(device, || {
+                                        let v_b = dit
+                                            .forward_video_tail_cached(
+                                                s_hlast, s_temb, s_lora, dtype, orig_t, orig_h,
+                                                orig_w,
+                                            )
+                                            .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
+                                        anima_cuda_ops::copy_tensor_inplace(&slot.static_v, &v_b)?;
+                                        Ok(())
+                                    }) {
+                                        Ok(g) => slot.graph_tail = Some(g),
+                                        Err(e) => {
+                                            eprintln!(
+                                                "warning: FBCache Tail CUDA Graph capture failed, falling back to eager: {e}"
+                                            );
+                                            slot.failed = true;
+                                        }
+                                    }
+                                }
+                                if let Some(ref gt) = slot.graph_tail {
+                                    anima_cuda_ops::launch_cuda_graph(gt, device)?;
+                                } else {
+                                    let v_b = dit.forward_video_tail_cached(
+                                        s_hlast, s_temb, s_lora, dtype, orig_t, orig_h, orig_w,
+                                    )?;
+                                    anima_cuda_ops::copy_tensor_inplace(&slot.static_v, &v_b)?;
+                                }
+                                slot.call_count += 1;
+                            }
+                        }
+                    } else {
+                        // Standard single-graph capture/replay mode.
+                        if slot.call_count == 0 {
+                            let _htod_guard =
+                                device.as_cuda_device()?.enable_cuda_graph_htod_cache();
+                            let v_b = dit.forward_video_cached(
+                                &slot.static_x,
+                                &slot.static_t,
+                                &slot.ctx_b,
+                                &slot.run_cache,
+                            )?;
+                            anima_cuda_ops::copy_tensor_inplace(&slot.static_v, &v_b)?;
+                            slot.call_count += 1;
+                        } else {
+                            if slot.single_graph.is_none() {
+                                match anima_cuda_ops::capture_cuda_graph(device, || {
+                                    let v_b = dit
+                                        .forward_video_cached(
+                                            &slot.static_x,
+                                            &slot.static_t,
+                                            &slot.ctx_b,
+                                            &slot.run_cache,
+                                        )
+                                        .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
+                                    anima_cuda_ops::copy_tensor_inplace(&slot.static_v, &v_b)?;
+                                    Ok(())
+                                }) {
+                                    Ok(g) => slot.single_graph = Some(g),
+                                    Err(e) => {
+                                        eprintln!(
+                                            "warning: CUDA Graph capture failed (B={}), falling back to eager: {e}",
+                                            slot.batch
+                                        );
+                                        slot.failed = true;
+                                    }
+                                }
+                            }
+                            if let Some(ref graph) = slot.single_graph {
+                                anima_cuda_ops::launch_cuda_graph(graph, device)?;
+                            } else {
+                                let v_b = dit.forward_video_cached(
+                                    &slot.static_x,
+                                    &slot.static_t,
+                                    &slot.ctx_b,
+                                    &slot.run_cache,
+                                )?;
+                                anima_cuda_ops::copy_tensor_inplace(&slot.static_v, &v_b)?;
+                            }
+                            slot.call_count += 1;
+                        }
+                    }
+
+                    // Fused in-place CFG + Euler / DPM++ 2M step (1 kernel instead of 8!).
+                    match opts.sampler {
+                        SamplerKind::Euler => {
+                            anima_cuda_ops::cfg_euler_step_bf16(
+                                &x,
+                                &slot.static_v,
+                                cur_batch,
+                                opts.cfg,
+                                dt as f32,
+                            )?;
+                        }
+                        SamplerKind::DpmPlusPlus2M => {
+                            let corr = if has_prev_x0 && prev_dt.abs() > 1e-9 && sigma_next > 1e-6 {
+                                (0.5 * (dt / prev_dt)) as f32
+                            } else {
+                                0.0
+                            };
+                            let ratio = if sigma > 1e-6 {
+                                (sigma_next / sigma) as f32
+                            } else {
+                                0.0
+                            };
+                            anima_cuda_ops::cfg_dpmpp2m_step_bf16(
+                                &x,
+                                &slot.static_v,
+                                fused_prev_x0.as_ref().unwrap(),
+                                has_prev_x0 && prev_dt.abs() > 1e-9 && sigma_next > 1e-6,
+                                cur_batch,
+                                opts.cfg,
+                                sigma,
+                                ratio,
+                                corr,
+                            )?;
+                            has_prev_x0 = true;
+                            prev_dt = dt;
+                        }
+                        SamplerKind::Heun => unreachable!(),
+                    }
+
+                    let elapsed = step_start.elapsed().as_secs_f32().max(1e-6);
+                    if !on_step(i + 1, total_steps, 1.0 / elapsed, &x) {
+                        break;
+                    }
+                    continue;
+                }
+            }
+
+            // Fallback within fused loop (e.g. non-batched CFG or capture failure).
+            let v = eval_velocity(
+                dit,
+                &x,
+                sigma,
+                &pos_ctx,
+                if use_cfg_this_step { neg_ctx.as_ref() } else { None },
+                opts.cfg,
+                opts.batched_cfg,
+                device,
+                dtype,
+            )?;
+            match opts.sampler {
+                SamplerKind::Euler => {
+                    anima_cuda_ops::cfg_euler_step_bf16(&x, &v, 1, 1.0, dt as f32)?;
+                }
+                SamplerKind::DpmPlusPlus2M => {
+                    let corr = if has_prev_x0 && prev_dt.abs() > 1e-9 && sigma_next > 1e-6 {
+                        (0.5 * (dt / prev_dt)) as f32
+                    } else {
+                        0.0
+                    };
+                    let ratio = if sigma > 1e-6 {
+                        (sigma_next / sigma) as f32
+                    } else {
+                        0.0
+                    };
+                    anima_cuda_ops::cfg_dpmpp2m_step_bf16(
+                        &x,
+                        &v,
+                        fused_prev_x0.as_ref().unwrap(),
+                        has_prev_x0 && prev_dt.abs() > 1e-9 && sigma_next > 1e-6,
+                        1,
+                        1.0,
+                        sigma,
+                        ratio,
+                        corr,
+                    )?;
+                    has_prev_x0 = true;
+                    prev_dt = dt;
+                }
+                SamplerKind::Heun => unreachable!(),
+            }
+            let elapsed = step_start.elapsed().as_secs_f32().max(1e-6);
+            if !on_step(i + 1, total_steps, 1.0 / elapsed, &x) {
+                break;
+            }
+        }
+
+        if let Some(ref s2) = slot_b2
+            && let Some(ref cg) = s2.cond_graph
+            && let Ok((h, _e)) = cg.read_stats(device)
+        {
+            fbcache_hits += h;
+        }
+        if let Some(ref s1) = slot_b1
+            && let Some(ref cg) = s1.cond_graph
+            && let Ok((h, _e)) = cg.read_stats(device)
+        {
+            fbcache_hits += h;
+        }
+        run_cuda_fused_result = Some(x);
+    }
+
+    let result = if let Some(res) = run_cuda_fused_result {
+        res
+    } else {
+    integrate_flow_matching_indexed(
         x0,
         &sigmas,
         opts.sampler,
@@ -893,7 +1438,8 @@ where
             )
         },
         on_step,
-    )?;
+    )?
+    };
 
     if fbcache_cfg.is_some() || cfg_off_steps > 0 {
         println!(

@@ -9,15 +9,148 @@ use candle_nn::{Linear, Module};
 use memmap2::MmapOptions;
 use safetensors::{Dtype as StDtype, SafeTensors};
 
+/// Slab layout metadata for zero-copy typed GPU ping-pong streaming of offloaded DiT blocks.
+#[derive(Debug, Clone)]
+pub struct SlabSliceDesc {
+    pub elem_offset: usize,
+    pub elem_count: usize,
+    pub shape: Vec<usize>,
+}
+
+/// CPU-side builder that packs all `U8` and `BF16` tensors of a DiT block into
+/// two 256-byte-aligned contiguous slabs (enabling 2 large DMA copies per block).
+pub struct BlockSlabBuilder {
+    u8_data: Vec<u8>,
+    bf16_data: Vec<u16>,
+}
+
+impl BlockSlabBuilder {
+    pub fn new() -> Self {
+        Self {
+            u8_data: Vec::new(),
+            bf16_data: Vec::new(),
+        }
+    }
+
+    pub fn push_u8(&mut self, t: &Tensor) -> candle_core::Result<Option<SlabSliceDesc>> {
+        if !t.device().is_cpu() || t.dtype() != DType::U8 || !t.is_contiguous() {
+            return Ok(None);
+        }
+        let n = t.elem_count();
+        let align = 256usize;
+        let pad = (align - (self.u8_data.len() % align)) % align;
+        self.u8_data.resize(self.u8_data.len() + pad, 0u8);
+        let elem_offset = self.u8_data.len();
+        let raw = t.flatten_all()?.to_vec1::<u8>()?;
+        self.u8_data.extend_from_slice(&raw);
+        Ok(Some(SlabSliceDesc {
+            elem_offset,
+            elem_count: n,
+            shape: t.dims().to_vec(),
+        }))
+    }
+
+    pub fn push_bf16(&mut self, t: &Tensor) -> candle_core::Result<Option<SlabSliceDesc>> {
+        if !t.device().is_cpu() || t.dtype() != DType::BF16 || !t.is_contiguous() {
+            return Ok(None);
+        }
+        let n = t.elem_count();
+        // 128 BF16 elems = 256 bytes alignment
+        let align = 128usize;
+        let pad = (align - (self.bf16_data.len() % align)) % align;
+        self.bf16_data.resize(self.bf16_data.len() + pad, 0u16);
+        let elem_offset = self.bf16_data.len();
+        let (storage, layout) = t.storage_and_layout();
+        let candle_core::Storage::Cpu(candle_core::CpuStorage::BF16(v)) = &*storage else {
+            return Ok(None);
+        };
+        let off = layout.start_offset();
+        let slice = &v[off..off + n];
+        // SAFETY: `half::bf16` is `#[repr(transparent)]` over `u16` (2 bytes, identical layout).
+        let bits = unsafe { std::slice::from_raw_parts(slice.as_ptr() as *const u16, n) };
+        self.bf16_data.extend_from_slice(bits);
+        Ok(Some(SlabSliceDesc {
+            elem_offset,
+            elem_count: n,
+            shape: t.dims().to_vec(),
+        }))
+    }
+
+    pub fn finish(self) -> candle_core::Result<(Tensor, Tensor)> {
+        let u8_len = self.u8_data.len();
+        let u8_t = if u8_len == 0 {
+            Tensor::zeros((0,), DType::U8, &Device::Cpu)?
+        } else {
+            Tensor::from_vec(self.u8_data, (u8_len,), &Device::Cpu)?
+        };
+        let bf16_len = self.bf16_data.len();
+        let bf16_t = if bf16_len == 0 {
+            Tensor::zeros((0,), DType::BF16, &Device::Cpu)?
+        } else {
+            // SAFETY: `bf16_data` contains valid raw little-endian BF16 bit patterns matching `DType::BF16`.
+            let raw_bytes = unsafe {
+                std::slice::from_raw_parts(self.bf16_data.as_ptr() as *const u8, bf16_len * 2)
+            };
+            Tensor::from_raw_buffer(raw_bytes, DType::BF16, &[bf16_len], &Device::Cpu)?
+        };
+        Ok((u8_t, bf16_t))
+    }
+}
+
+pub fn slab_view(slab: &Tensor, desc: &SlabSliceDesc) -> candle_core::Result<Tensor> {
+    slab.narrow(0, desc.elem_offset, desc.elem_count)?
+        .reshape(desc.shape.as_slice())
+}
+
+#[derive(Debug, Clone)]
+pub enum LoraBypassLayout {
+    Dense {
+        down_t: SlabSliceDesc,
+        up_t: SlabSliceDesc,
+    },
+    BlockDiag3 {
+        parts: Box<[Option<(SlabSliceDesc, SlabSliceDesc)>; 3]>,
+        out_slice_dim: usize,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub enum LinearLayerLayout {
+    Dense {
+        weight: SlabSliceDesc,
+        bias: Option<SlabSliceDesc>,
+    },
+    Mxfp8 {
+        weight: SlabSliceDesc,
+        scale: SlabSliceDesc,
+    },
+    Nvfp4 {
+        weight: SlabSliceDesc,
+        scale: SlabSliceDesc,
+        scale_2: f32,
+    },
+    Bypass {
+        base: Box<LinearLayerLayout>,
+        lora: LoraBypassLayout,
+    },
+}
+
 /// Low-rank GPU runtime LoRA bypass adapter (`y += (x @ down_t) @ up_t`).
 /// Scales are pre-multiplied into `up_t`, and multiple stacked LoRAs are concatenated
 /// along the rank dimension so any number of LoRAs costs only 2 small matmuls + 1 add.
+/// Fused 3-way projections (QKV / AdaLN L1) use `BlockDiag3` so zero blocks are never multiplied.
 #[derive(Debug, Clone)]
-pub struct LoraBypass {
-    /// Concatenated transposed down weights `[in_dim, sum_r]`.
-    pub down_t: Tensor,
-    /// Concatenated transposed scaled up weights `[sum_r, out_dim]`.
-    pub up_t: Tensor,
+pub enum LoraBypass {
+    Dense {
+        /// Concatenated transposed down weights `[in_dim, sum_r]`.
+        down_t: Tensor,
+        /// Concatenated transposed scaled up weights `[sum_r, out_dim]`.
+        up_t: Tensor,
+    },
+    BlockDiag3 {
+        parts: Box<[Option<(Tensor, Tensor)>; 3]>,
+        out_slice_dim: usize,
+    },
 }
 
 impl LoraBypass {
@@ -34,7 +167,7 @@ impl LoraBypass {
             let refs: Vec<&Tensor> = pairs.iter().map(|(_, u)| u).collect();
             Tensor::cat(&refs, 0)?.contiguous()?
         };
-        Ok(Self { down_t, up_t })
+        Ok(Self::Dense { down_t, up_t })
     }
 
     pub fn forward(&self, x: &Tensor) -> candle_core::Result<Tensor> {
@@ -46,7 +179,24 @@ impl LoraBypass {
         } else {
             x.reshape((leading, last))?.contiguous()?
         };
-        let out = x2.matmul(&self.down_t)?.matmul(&self.up_t)?;
+        let out = match self {
+            Self::Dense { down_t, up_t } => x2.matmul(down_t)?.matmul(up_t)?,
+            Self::BlockDiag3 {
+                parts,
+                out_slice_dim,
+            } => {
+                let mut slices: Vec<Tensor> = Vec::with_capacity(3);
+                for slot in parts.iter() {
+                    if let Some((dt, ut)) = slot {
+                        slices.push(x2.matmul(dt)?.matmul(ut)?);
+                    } else {
+                        slices.push(Tensor::zeros((leading, *out_slice_dim), x2.dtype(), x2.device())?);
+                    }
+                }
+                let refs: Vec<&Tensor> = slices.iter().collect();
+                Tensor::cat(&refs, 1)?.contiguous()?
+            }
+        };
         let out_dim = out.dims()[1];
         if dims.len() == 2 {
             Ok(out)
@@ -57,7 +207,14 @@ impl LoraBypass {
         }
     }
 
-    /// Build a block-diagonal fused QKV LoRA bypass `[in_dim, r_total] -> [r_total, 3 * inner]`.
+    pub fn out_dim(&self) -> usize {
+        match self {
+            Self::Dense { up_t, .. } => up_t.dims()[1],
+            Self::BlockDiag3 { out_slice_dim, .. } => out_slice_dim * 3,
+        }
+    }
+
+    /// Build a sparse block-diagonal fused QKV/AdaLN LoRA bypass that skips multiplying zero blocks.
     pub fn fuse_three(
         qa: Option<&Self>,
         ka: Option<&Self>,
@@ -67,75 +224,190 @@ impl LoraBypass {
         if qa.is_none() && ka.is_none() && va.is_none() {
             return Ok(None);
         }
-        let sample = qa.or(ka).or(va).unwrap();
-        let dev = sample.down_t.device();
-        let dtype = sample.down_t.dtype();
-
-        let mut downs: Vec<&Tensor> = Vec::with_capacity(3);
-        let mut up_rows: Vec<Tensor> = Vec::with_capacity(3);
-        for (slot_idx, opt) in [qa, ka, va].into_iter().enumerate() {
-            let Some(lb) = opt else {
-                continue;
-            };
-            let r = lb.down_t.dims()[1];
-            downs.push(&lb.down_t);
-            let mut parts: Vec<Tensor> = Vec::with_capacity(3);
-            for col in 0..3 {
-                if col == slot_idx {
-                    parts.push(lb.up_t.clone());
-                } else {
-                    parts.push(Tensor::zeros((r, inner), dtype, dev)?);
-                }
+        let extract = |opt: Option<&Self>| -> Option<(Tensor, Tensor)> {
+            match opt? {
+                Self::Dense { down_t, up_t } => Some((down_t.clone(), up_t.clone())),
+                Self::BlockDiag3 { .. } => None,
             }
-            let refs: Vec<&Tensor> = parts.iter().collect();
-            up_rows.push(Tensor::cat(&refs, 1)?);
+        };
+        let p0 = extract(qa);
+        let p1 = extract(ka);
+        let p2 = extract(va);
+        if (qa.is_some() && p0.is_none())
+            || (ka.is_some() && p1.is_none())
+            || (va.is_some() && p2.is_none())
+        {
+            return Ok(None);
         }
-        let down_t = if downs.len() == 1 {
-            downs[0].clone()
-        } else {
-            Tensor::cat(&downs, 1)?.contiguous()?
-        };
-        let up_t = if up_rows.len() == 1 {
-            up_rows.pop().unwrap().contiguous()?
-        } else {
-            let refs: Vec<&Tensor> = up_rows.iter().collect();
-            Tensor::cat(&refs, 0)?.contiguous()?
-        };
-        Ok(Some(Self { down_t, up_t }))
+        Ok(Some(Self::BlockDiag3 {
+            parts: Box::new([p0, p1, p2]),
+            out_slice_dim: inner,
+        }))
     }
 
     pub fn estimated_bytes(&self) -> usize {
-        self.down_t.elem_count() * self.down_t.dtype().size_in_bytes()
-            + self.up_t.elem_count() * self.up_t.dtype().size_in_bytes()
+        match self {
+            Self::Dense { down_t, up_t } => {
+                down_t.elem_count() * down_t.dtype().size_in_bytes()
+                    + up_t.elem_count() * up_t.dtype().size_in_bytes()
+            }
+            Self::BlockDiag3 { parts, .. } => parts
+                .iter()
+                .filter_map(|p| p.as_ref())
+                .map(|(dt, ut)| {
+                    dt.elem_count() * dt.dtype().size_in_bytes()
+                        + ut.elem_count() * ut.dtype().size_in_bytes()
+                })
+                .sum(),
+        }
     }
 
     pub fn move_to_device(&mut self, device: &Device) -> candle_core::Result<()> {
-        self.down_t = self.down_t.to_device(device)?;
-        self.up_t = self.up_t.to_device(device)?;
+        match self {
+            Self::Dense { down_t, up_t } => {
+                *down_t = down_t.to_device(device)?;
+                *up_t = up_t.to_device(device)?;
+            }
+            Self::BlockDiag3 { parts, .. } => {
+                for slot in parts.iter_mut() {
+                    if let Some((dt, ut)) = slot {
+                        *dt = dt.to_device(device)?;
+                        *ut = ut.to_device(device)?;
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
     pub fn clone_to_device(&self, device: &Device) -> candle_core::Result<Self> {
-        Ok(Self {
-            down_t: self.down_t.to_device(device)?,
-            up_t: self.up_t.to_device(device)?,
-        })
+        match self {
+            Self::Dense { down_t, up_t } => Ok(Self::Dense {
+                down_t: down_t.to_device(device)?,
+                up_t: up_t.to_device(device)?,
+            }),
+            Self::BlockDiag3 {
+                parts,
+                out_slice_dim,
+            } => {
+                let mut out: [Option<(Tensor, Tensor)>; 3] = [None, None, None];
+                for (i, slot) in parts.iter().enumerate() {
+                    if let Some((dt, ut)) = slot {
+                        out[i] = Some((dt.to_device(device)?, ut.to_device(device)?));
+                    }
+                }
+                Ok(Self::BlockDiag3 {
+                    parts: Box::new(out),
+                    out_slice_dim: *out_slice_dim,
+                })
+            }
+        }
     }
 
     pub fn pin_cpu_tensors(&self, out: &mut Vec<std::sync::Arc<anima_cuda_ops::PinnedHostGuard>>) {
-        if let Some(g) = anima_cuda_ops::pin_cpu_tensor(&self.down_t) {
-            out.push(std::sync::Arc::new(g));
-        }
-        if let Some(g) = anima_cuda_ops::pin_cpu_tensor(&self.up_t) {
-            out.push(std::sync::Arc::new(g));
+        match self {
+            Self::Dense { down_t, up_t } => {
+                if let Some(g) = anima_cuda_ops::pin_cpu_tensor(down_t) {
+                    out.push(std::sync::Arc::new(g));
+                }
+                if let Some(g) = anima_cuda_ops::pin_cpu_tensor(up_t) {
+                    out.push(std::sync::Arc::new(g));
+                }
+            }
+            Self::BlockDiag3 { parts, .. } => {
+                for (dt, ut) in parts.iter().filter_map(|p| p.as_ref()) {
+                    if let Some(g) = anima_cuda_ops::pin_cpu_tensor(dt) {
+                        out.push(std::sync::Arc::new(g));
+                    }
+                    if let Some(g) = anima_cuda_ops::pin_cpu_tensor(ut) {
+                        out.push(std::sync::Arc::new(g));
+                    }
+                }
+            }
         }
     }
 
     pub fn clone_to_gpu_async(&self, gpu: &Device) -> candle_core::Result<Self> {
-        Ok(Self {
-            down_t: anima_cuda_ops::copy_h2d_async_tensor(&self.down_t, gpu)?,
-            up_t: anima_cuda_ops::copy_h2d_async_tensor(&self.up_t, gpu)?,
-        })
+        match self {
+            Self::Dense { down_t, up_t } => Ok(Self::Dense {
+                down_t: anima_cuda_ops::copy_h2d_async_tensor(down_t, gpu)?,
+                up_t: anima_cuda_ops::copy_h2d_async_tensor(up_t, gpu)?,
+            }),
+            Self::BlockDiag3 {
+                parts,
+                out_slice_dim,
+            } => {
+                let mut out: [Option<(Tensor, Tensor)>; 3] = [None, None, None];
+                for (i, slot) in parts.iter().enumerate() {
+                    if let Some((dt, ut)) = slot {
+                        out[i] = Some((
+                            anima_cuda_ops::copy_h2d_async_tensor(dt, gpu)?,
+                            anima_cuda_ops::copy_h2d_async_tensor(ut, gpu)?,
+                        ));
+                    }
+                }
+                Ok(Self::BlockDiag3 {
+                    parts: Box::new(out),
+                    out_slice_dim: *out_slice_dim,
+                })
+            }
+        }
+    }
+
+    pub fn pack_to_slabs(
+        &self,
+        builder: &mut BlockSlabBuilder,
+    ) -> candle_core::Result<Option<LoraBypassLayout>> {
+        match self {
+            Self::Dense { down_t, up_t } => {
+                let (Some(d), Some(u)) = (builder.push_bf16(down_t)?, builder.push_bf16(up_t)?) else {
+                    return Ok(None);
+                };
+                Ok(Some(LoraBypassLayout::Dense { down_t: d, up_t: u }))
+            }
+            Self::BlockDiag3 {
+                parts,
+                out_slice_dim,
+            } => {
+                let mut out: [Option<(SlabSliceDesc, SlabSliceDesc)>; 3] = [None, None, None];
+                for (i, slot) in parts.iter().enumerate() {
+                    if let Some((dt, ut)) = slot {
+                        let (Some(d), Some(u)) = (builder.push_bf16(dt)?, builder.push_bf16(ut)?) else {
+                            return Ok(None);
+                        };
+                        out[i] = Some((d, u));
+                    }
+                }
+                Ok(Some(LoraBypassLayout::BlockDiag3 {
+                    parts: Box::new(out),
+                    out_slice_dim: *out_slice_dim,
+                }))
+            }
+        }
+    }
+
+    pub fn from_slab_views(layout: &LoraBypassLayout, bf16_slab: &Tensor) -> candle_core::Result<Self> {
+        match layout {
+            LoraBypassLayout::Dense { down_t, up_t } => Ok(Self::Dense {
+                down_t: slab_view(bf16_slab, down_t)?,
+                up_t: slab_view(bf16_slab, up_t)?,
+            }),
+            LoraBypassLayout::BlockDiag3 {
+                parts,
+                out_slice_dim,
+            } => {
+                let mut out: [Option<(Tensor, Tensor)>; 3] = [None, None, None];
+                for (i, slot) in parts.iter().enumerate() {
+                    if let Some((dt, ut)) = slot {
+                        out[i] = Some((slab_view(bf16_slab, dt)?, slab_view(bf16_slab, ut)?));
+                    }
+                }
+                Ok(Self::BlockDiag3 {
+                    parts: Box::new(out),
+                    out_slice_dim: *out_slice_dim,
+                })
+            }
+        }
     }
 }
 
@@ -382,6 +654,121 @@ impl LinearLayer {
         }
     }
 
+    pub fn base_nvfp4_parts(&self) -> Option<(&Tensor, &Tensor, f32, Option<&LoraBypass>)> {
+        match self {
+            LinearLayer::Nvfp4 {
+                weight,
+                scale,
+                scale_2,
+            } => Some((weight, scale, *scale_2, None)),
+            LinearLayer::Bypass { base, lora } => match base.as_ref() {
+                LinearLayer::Nvfp4 {
+                    weight,
+                    scale,
+                    scale_2,
+                } => Some((weight, scale, *scale_2, Some(lora))),
+                _ => None,
+            },
+            LinearLayer::Dense(_) | LinearLayer::Mxfp8 { .. } => None,
+        }
+    }
+
+    pub fn base_mxfp8_parts(&self) -> Option<(&Tensor, &Tensor, Option<&LoraBypass>)> {
+        match self {
+            LinearLayer::Mxfp8 { weight, scale } => Some((weight, scale, None)),
+            LinearLayer::Bypass { base, lora } => match base.as_ref() {
+                LinearLayer::Mxfp8 { weight, scale } => Some((weight, scale, Some(lora))),
+                _ => None,
+            },
+            LinearLayer::Dense(_) | LinearLayer::Nvfp4 { .. } => None,
+        }
+    }
+
+    pub fn pack_to_slabs(
+        &self,
+        builder: &mut BlockSlabBuilder,
+    ) -> candle_core::Result<Option<LinearLayerLayout>> {
+        match self {
+            LinearLayer::Dense(l) => {
+                let Some(w) = builder.push_bf16(l.weight())? else {
+                    return Ok(None);
+                };
+                let b = match l.bias() {
+                    Some(bias) => match builder.push_bf16(bias)? {
+                        Some(d) => Some(d),
+                        None => return Ok(None),
+                    },
+                    None => None,
+                };
+                Ok(Some(LinearLayerLayout::Dense { weight: w, bias: b }))
+            }
+            LinearLayer::Mxfp8 { weight, scale } => {
+                let (Some(w), Some(s)) = (builder.push_u8(weight)?, builder.push_u8(scale)?) else {
+                    return Ok(None);
+                };
+                Ok(Some(LinearLayerLayout::Mxfp8 { weight: w, scale: s }))
+            }
+            LinearLayer::Nvfp4 {
+                weight,
+                scale,
+                scale_2,
+            } => {
+                let (Some(w), Some(s)) = (builder.push_u8(weight)?, builder.push_u8(scale)?) else {
+                    return Ok(None);
+                };
+                Ok(Some(LinearLayerLayout::Nvfp4 {
+                    weight: w,
+                    scale: s,
+                    scale_2: *scale_2,
+                }))
+            }
+            LinearLayer::Bypass { base, lora } => {
+                let (Some(bl), Some(ll)) = (base.pack_to_slabs(builder)?, lora.pack_to_slabs(builder)?)
+                else {
+                    return Ok(None);
+                };
+                Ok(Some(LinearLayerLayout::Bypass {
+                    base: Box::new(bl),
+                    lora: ll,
+                }))
+            }
+        }
+    }
+
+    pub fn from_slab_views(
+        layout: &LinearLayerLayout,
+        u8_slab: &Tensor,
+        bf16_slab: &Tensor,
+    ) -> candle_core::Result<Self> {
+        match layout {
+            LinearLayerLayout::Dense { weight, bias } => {
+                let w = slab_view(bf16_slab, weight)?;
+                let b = match bias {
+                    Some(bd) => Some(slab_view(bf16_slab, bd)?),
+                    None => None,
+                };
+                Ok(LinearLayer::Dense(Linear::new(w, b)))
+            }
+            LinearLayerLayout::Mxfp8 { weight, scale } => Ok(LinearLayer::Mxfp8 {
+                weight: slab_view(u8_slab, weight)?,
+                scale: slab_view(u8_slab, scale)?,
+            }),
+            LinearLayerLayout::Nvfp4 {
+                weight,
+                scale,
+                scale_2,
+            } => Ok(LinearLayer::Nvfp4 {
+                weight: slab_view(u8_slab, weight)?,
+                scale: slab_view(u8_slab, scale)?,
+                scale_2: *scale_2,
+            }),
+            LinearLayerLayout::Bypass { base, lora } => Ok(LinearLayer::Bypass {
+                base: Box::new(Self::from_slab_views(base, u8_slab, bf16_slab)?),
+                lora: LoraBypass::from_slab_views(lora, bf16_slab)?,
+            }),
+        }
+    }
+
     pub fn forward_after_gelu(&self, x: &Tensor) -> candle_core::Result<Tensor> {
         if let LinearLayer::Bypass { base, lora } = self {
             let gx = x.gelu_erf()?;
@@ -448,7 +835,7 @@ impl LinearLayer {
             let Some(base_fused) = Self::fuse_three(ba, bb, bc)? else {
                 return Ok(None);
             };
-            let inner = la.or(lb).or(lc).unwrap().up_t.dims()[1];
+            let inner = la.or(lb).or(lc).unwrap().out_dim();
             let Some(lora_fused) = LoraBypass::fuse_three(la, lb, lc, inner)? else {
                 return Ok(Some(base_fused));
             };
@@ -1601,7 +1988,7 @@ mod tests {
             let up_t = ((&up * scale)?).transpose(0, 1)?.contiguous()?;
             let layer = LinearLayer::Bypass {
                 base: Box::new(LinearLayer::Dense(Linear::new(w.clone(), None))),
-                lora: LoraBypass { down_t, up_t },
+                lora: LoraBypass::Dense { down_t, up_t },
             };
             Ok((layer, w, down, up, scale))
         };

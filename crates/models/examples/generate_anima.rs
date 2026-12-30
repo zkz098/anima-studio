@@ -228,7 +228,13 @@ fn main() -> Result<()> {
     let t_vae_dec = Instant::now();
     let latent_fmt = Wan21LatentFormat::default();
     let latent_unscaled = latent_fmt.process_out(&latent)?;
-    let (img_w, img_h, rgb_bytes) = vae.decode_to_rgb_u8(&latent_unscaled, None)?;
+    let vae_tiled = args.iter().any(|a| a == "--vae-tiled") || width > 1536 || height > 1536;
+    let tiling = if vae_tiled {
+        Some(anima_core::TilingConfig::default())
+    } else {
+        None
+    };
+    let (img_w, img_h, rgb_bytes) = vae.decode_to_rgb_u8(&latent_unscaled, tiling)?;
     #[cfg(feature = "cuda")]
     device.synchronize()?;
     let vae_dec_s = t_vae_dec.elapsed().as_secs_f32();

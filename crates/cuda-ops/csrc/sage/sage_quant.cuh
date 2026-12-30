@@ -439,4 +439,225 @@ __global__ void ScaleFuseQuantKernel(
     }
 }
 
+// Fused RMSNorm + 3D Split-Half RoPE + Per-Warp INT8 Quantize for Q (HEAD_DIM=128, WARP_Q=32).
+// Grid: (n_q_scales, H, B), Block: 256 (8 warps, 4 tokens/warp).
+// Reads Q directly from packed QKV (row_stride = 3 * H * 128, col_offset = 0) and writes
+// directly to q_int8 + q_scale with zero BF16 q allocation or global round-trip!
+__global__ void fused_rmsnorm_rope_quant_q_int8_d128_kernel(
+    const nv_bfloat16* __restrict__ qkv,
+    const nv_bfloat16* __restrict__ q_norm_w,
+    const nv_bfloat16* __restrict__ cos_ptr,
+    const nv_bfloat16* __restrict__ sin_ptr,
+    int8_t* __restrict__ q_int8,
+    float* __restrict__ q_scale,
+    uint32_t S,
+    uint32_t H,
+    uint32_t qkv_row_stride,
+    uint32_t n_q_scales,
+    float eps
+) {
+    __shared__ float s_warp_max[8];
+    __shared__ float s_amax;
+
+    uint32_t bx = blockIdx.x;
+    uint32_t h = blockIdx.y;
+    uint32_t b = blockIdx.z;
+    uint32_t warp = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31;
+
+    uint32_t j0 = lane;
+    uint32_t j1 = lane + 32;
+    float w0a = __bfloat162float(q_norm_w[j0]);
+    float w1a = __bfloat162float(q_norm_w[j0 + 64]);
+    float w0b = __bfloat162float(q_norm_w[j1]);
+    float w1b = __bfloat162float(q_norm_w[j1 + 64]);
+
+    float r0a[4], r1a[4], r0b[4], r1b[4];
+    float local_max = 1e-7f;
+
+    uint32_t base_tok = bx * 32 + warp * 4;
+    #pragma unroll
+    for (int it = 0; it < 4; ++it) {
+        uint32_t s = base_tok + it;
+        if (s < S) {
+            size_t x_base = (static_cast<size_t>(b) * S + s) * qkv_row_stride + static_cast<size_t>(h) * 128;
+            size_t cs_base = static_cast<size_t>(s) * 128;
+            float x0a = __bfloat162float(qkv[x_base + j0]);
+            float x1a = __bfloat162float(qkv[x_base + j0 + 64]);
+            float x0b = __bfloat162float(qkv[x_base + j1]);
+            float x1b = __bfloat162float(qkv[x_base + j1 + 64]);
+
+            float sum_sq = x0a * x0a + x1a * x1a + x0b * x0b + x1b * x1b;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                sum_sq += __shfl_xor_sync(0xffffffff, sum_sq, off);
+            }
+            float inv_rms = rsqrtf(sum_sq * (1.0f / 128.0f) + eps);
+
+            float q0a = x0a * inv_rms * w0a;
+            float q1a = x1a * inv_rms * w1a;
+            float q0b = x0b * inv_rms * w0b;
+            float q1b = x1b * inv_rms * w1b;
+
+            float c0a = __bfloat162float(cos_ptr[cs_base + j0]);
+            float s0a = __bfloat162float(sin_ptr[cs_base + j0]);
+            float c0b = __bfloat162float(cos_ptr[cs_base + j1]);
+            float s0b = __bfloat162float(sin_ptr[cs_base + j1]);
+
+            r0a[it] = q0a * c0a - q1a * s0a;
+            r1a[it] = q1a * c0a + q0a * s0a;
+            r0b[it] = q0b * c0b - q1b * s0b;
+            r1b[it] = q1b * c0b + q0b * s0b;
+
+            local_max = fmaxf(local_max, fmaxf(fmaxf(fabsf(r0a[it]), fabsf(r1a[it])),
+                                               fmaxf(fabsf(r0b[it]), fabsf(r1b[it]))));
+        } else {
+            r0a[it] = 0.0f;
+            r1a[it] = 0.0f;
+            r0b[it] = 0.0f;
+            r1b[it] = 0.0f;
+        }
+    }
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffff, local_max, off));
+    }
+    if (lane == 0) {
+        s_warp_max[warp] = local_max;
+    }
+    __syncthreads();
+    if (warp == 0) {
+        float w = (lane < 8) ? s_warp_max[lane] : 1e-7f;
+        #pragma unroll
+        for (int off = 4; off > 0; off >>= 1) {
+            w = fmaxf(w, __shfl_xor_sync(0xffffffff, w, off));
+        }
+        if (lane == 0) {
+            s_amax = w;
+            q_scale[(static_cast<size_t>(b) * H + h) * n_q_scales + bx] = w / 127.0f;
+        }
+    }
+    __syncthreads();
+
+    float inv_scale = 127.0f / s_amax;
+    #pragma unroll
+    for (int it = 0; it < 4; ++it) {
+        uint32_t s = base_tok + it;
+        if (s < S) {
+            size_t o_base = ((static_cast<size_t>(b) * S + s) * H + h) * 128;
+            q_int8[o_base + j0] = float_to_int8_rn(r0a[it] * inv_scale);
+            q_int8[o_base + j0 + 64] = float_to_int8_rn(r1a[it] * inv_scale);
+            q_int8[o_base + j1] = float_to_int8_rn(r0b[it] * inv_scale);
+            q_int8[o_base + j1 + 64] = float_to_int8_rn(r1b[it] * inv_scale);
+        }
+    }
+}
+
+// Fused RMSNorm + 3D Split-Half RoPE + Partial K-mean reduction for K (HEAD_DIM=128).
+// Reads K directly from packed QKV (row_stride = 3 * H * 128, col_offset = H * 128),
+// writes rotated BF16 K to sc.k_rot, and atomically accumulates per-(b, h, d) sums into km_f32.
+__global__ void fused_rmsnorm_rope_k_and_mean_d128_kernel(
+    const nv_bfloat16* __restrict__ qkv,
+    const nv_bfloat16* __restrict__ k_norm_w,
+    const nv_bfloat16* __restrict__ cos_ptr,
+    const nv_bfloat16* __restrict__ sin_ptr,
+    nv_bfloat16* __restrict__ k_rot,
+    float* __restrict__ km_f32,
+    uint32_t S,
+    uint32_t H,
+    uint32_t qkv_row_stride,
+    uint32_t k_col_offset,
+    float eps
+) {
+    __shared__ float s_sum[8][128];
+
+    uint32_t bx = blockIdx.x;
+    uint32_t h = blockIdx.y;
+    uint32_t b = blockIdx.z;
+    uint32_t warp = threadIdx.x >> 5;
+    uint32_t lane = threadIdx.x & 31;
+
+    uint32_t j0 = lane;
+    uint32_t j1 = lane + 32;
+    float w0a = __bfloat162float(k_norm_w[j0]);
+    float w1a = __bfloat162float(k_norm_w[j0 + 64]);
+    float w0b = __bfloat162float(k_norm_w[j1]);
+    float w1b = __bfloat162float(k_norm_w[j1 + 64]);
+
+    float sum0a = 0.0f, sum1a = 0.0f, sum0b = 0.0f, sum1b = 0.0f;
+    uint32_t base_tok = bx * 32 + warp * 4;
+    #pragma unroll
+    for (int it = 0; it < 4; ++it) {
+        uint32_t s = base_tok + it;
+        if (s < S) {
+            size_t x_base = (static_cast<size_t>(b) * S + s) * qkv_row_stride + k_col_offset + static_cast<size_t>(h) * 128;
+            size_t o_base = ((static_cast<size_t>(b) * S + s) * H + h) * 128;
+            size_t cs_base = static_cast<size_t>(s) * 128;
+
+            float x0a = __bfloat162float(qkv[x_base + j0]);
+            float x1a = __bfloat162float(qkv[x_base + j0 + 64]);
+            float x0b = __bfloat162float(qkv[x_base + j1]);
+            float x1b = __bfloat162float(qkv[x_base + j1 + 64]);
+
+            float sum_sq = x0a * x0a + x1a * x1a + x0b * x0b + x1b * x1b;
+            #pragma unroll
+            for (int off = 16; off > 0; off >>= 1) {
+                sum_sq += __shfl_xor_sync(0xffffffff, sum_sq, off);
+            }
+            float inv_rms = rsqrtf(sum_sq * (1.0f / 128.0f) + eps);
+
+            float q0a = x0a * inv_rms * w0a;
+            float q1a = x1a * inv_rms * w1a;
+            float q0b = x0b * inv_rms * w0b;
+            float q1b = x1b * inv_rms * w1b;
+
+            float c0a = __bfloat162float(cos_ptr[cs_base + j0]);
+            float s0a = __bfloat162float(sin_ptr[cs_base + j0]);
+            float c0b = __bfloat162float(cos_ptr[cs_base + j1]);
+            float s0b = __bfloat162float(sin_ptr[cs_base + j1]);
+
+            nv_bfloat16 y0a = __float2bfloat16(q0a * c0a - q1a * s0a);
+            nv_bfloat16 y1a = __float2bfloat16(q1a * c0a + q0a * s0a);
+            nv_bfloat16 y0b = __float2bfloat16(q0b * c0b - q1b * s0b);
+            nv_bfloat16 y1b = __float2bfloat16(q1b * c0b + q0b * s0b);
+
+            k_rot[o_base + j0] = y0a;
+            k_rot[o_base + j0 + 64] = y1a;
+            k_rot[o_base + j1] = y0b;
+            k_rot[o_base + j1 + 64] = y1b;
+
+            sum0a += __bfloat162float(y0a);
+            sum1a += __bfloat162float(y1a);
+            sum0b += __bfloat162float(y0b);
+            sum1b += __bfloat162float(y1b);
+        }
+    }
+
+    s_sum[warp][j0] = sum0a;
+    s_sum[warp][j0 + 64] = sum1a;
+    s_sum[warp][j1] = sum0b;
+    s_sum[warp][j1 + 64] = sum1b;
+    __syncthreads();
+
+    if (warp < 4) {
+        uint32_t d = warp * 32 + lane;
+        float total = s_sum[0][d] + s_sum[1][d] + s_sum[2][d] + s_sum[3][d]
+                    + s_sum[4][d] + s_sum[5][d] + s_sum[6][d] + s_sum[7][d];
+        atomicAdd(&km_f32[(static_cast<size_t>(b) * H + h) * 128 + d], total);
+    }
+}
+
+__global__ void finalize_k_mean_bf16_kernel(
+    const float* __restrict__ km_f32,
+    nv_bfloat16* __restrict__ km_bf16,
+    int n_elems,
+    float inv_s
+) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n_elems) {
+        km_bf16[i] = __float2bfloat16_rn(km_f32[i] * inv_s);
+    }
+}
+
 }  // namespace sage_quant
