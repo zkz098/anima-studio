@@ -4,7 +4,31 @@ use std::collections::HashMap;
 use anyhow::Result;
 use candle_core::{Device, Tensor};
 
-use crate::types::ConditioningEntry;
+/// A single conditioning entry in a ComfyUI-compatible conditioning list.
+#[derive(Debug, Clone)]
+pub struct ConditioningEntry {
+    pub embeds: Tensor,
+    pub t5xxl_ids: Option<Tensor>,
+    pub t5xxl_weights: Option<Tensor>,
+    pub pooled_output: Option<Tensor>,
+    pub mask: Option<Tensor>,
+    pub timestep_range: Option<(f32, f32)>,
+    pub extra: HashMap<String, Tensor>,
+}
+
+impl ConditioningEntry {
+    pub fn new(embeds: Tensor) -> Self {
+        Self {
+            embeds,
+            t5xxl_ids: None,
+            t5xxl_weights: None,
+            pooled_output: None,
+            mask: None,
+            timestep_range: None,
+            extra: HashMap::new(),
+        }
+    }
+}
 
 /// Parsed prompt chunk with optional emphasis weight (e.g. `(tag:1.2)`).
 #[derive(Debug, Clone, PartialEq)]

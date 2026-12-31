@@ -831,11 +831,11 @@ impl LinearLayer {
         let (bb, lb) = unwrap_bypass(b);
         let (bc, lc) = unwrap_bypass(c);
 
-        if la.is_some() || lb.is_some() || lc.is_some() {
+        if let Some(first_lora) = la.or(lb).or(lc) {
             let Some(base_fused) = Self::fuse_three(ba, bb, bc)? else {
                 return Ok(None);
             };
-            let inner = la.or(lb).or(lc).unwrap().out_dim();
+            let inner = first_lora.out_dim();
             let Some(lora_fused) = LoraBypass::fuse_three(la, lb, lc, inner)? else {
                 return Ok(Some(base_fused));
             };

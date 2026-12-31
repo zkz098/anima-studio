@@ -1,10 +1,12 @@
 pub mod dit;
 pub mod llm_adapter;
+pub mod sampler;
 pub mod text_encoder;
 pub mod vae;
 
 pub use dit::*;
 pub use llm_adapter::*;
+pub use sampler::*;
 pub use text_encoder::*;
 pub use vae::*;
 

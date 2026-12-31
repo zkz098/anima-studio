@@ -1,5 +1,4 @@
 use std::any::Any;
-use std::collections::HashMap;
 use std::sync::Arc;
 
 use candle_core::Tensor;
@@ -7,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::traits::{AutoEncoder, DenoiserModel, TextEncoder};
+pub use crate::traits::ConditioningEntry;
 
 /// Opaque handle to a base model plus a lazy patch stack (LoRA/DoRA/etc.).
 ///
@@ -28,32 +28,6 @@ pub enum ScalarValue {
     Float(f64),
     Bool(bool),
     String(String),
-}
-
-/// A single conditioning entry in a ComfyUI-compatible conditioning list.
-#[derive(Debug, Clone)]
-pub struct ConditioningEntry {
-    pub embeds: Tensor,
-    pub t5xxl_ids: Option<Tensor>,
-    pub t5xxl_weights: Option<Tensor>,
-    pub pooled_output: Option<Tensor>,
-    pub mask: Option<Tensor>,
-    pub timestep_range: Option<(f32, f32)>,
-    pub extra: HashMap<String, Tensor>,
-}
-
-impl ConditioningEntry {
-    pub fn new(embeds: Tensor) -> Self {
-        Self {
-            embeds,
-            t5xxl_ids: None,
-            t5xxl_weights: None,
-            pooled_output: None,
-            mask: None,
-            timestep_range: None,
-            extra: HashMap::new(),
-        }
-    }
 }
 
 /// Latent tensor paired with architecture-agnostic spatial metadata.

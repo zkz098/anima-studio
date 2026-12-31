@@ -2,10 +2,11 @@ use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::Instant;
 
-use anima_models::anima::{AnimaDiT, AnimaTokenizer, Qwen3TextEncoder, Wan21VaeDecoder};
-use anima_models::common::{
-    FBCacheConfig, SamplerKind, SamplerOptions, Wan21LatentFormat, sample_flow_matching,
+use anima_models::anima::{
+    AnimaDiT, AnimaTokenizer, FBCacheConfig, Qwen3TextEncoder, SamplerKind, SamplerOptions,
+    Wan21VaeDecoder, sample_flow_matching,
 };
+use anima_models::common::Wan21LatentFormat;
 use anima_weights::LoraPatch;
 use anyhow::Result;
 use candle_core::{DType, Device};
@@ -21,7 +22,10 @@ fn parse_loras(args: &[String]) -> Vec<LoraPatch> {
         if w[0] == "--lora" {
             let mut parts = w[1].rsplitn(2, ':');
             let (strength, path) = match (parts.next(), parts.next()) {
-                (Some(s), Some(p)) if s.parse::<f32>().is_ok() => (s.parse::<f32>().unwrap(), p),
+                (Some(s), Some(p)) => match s.parse::<f32>() {
+                    Ok(v) => (v, p),
+                    Err(_) => (1.0, w[1].as_str()),
+                },
                 _ => (1.0, w[1].as_str()),
             };
             out.push(LoraPatch {

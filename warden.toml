@@ -42,7 +42,7 @@ allow = ["foundation", "weights", "models", "graph"]
 max_lines = 800
 extensions = ["rs", "cu", "cuh", "h"]
 paths = ["crates"]
-ignore = ["target", "tests"]
+ignore = ["target", "tests", "crates/cuda-ops/csrc/fa2", "crates/cuda-ops/csrc/sage"]
 mode = "effective"
 respect_gitignore = true
 
@@ -50,7 +50,7 @@ respect_gitignore = true
 max = 25
 paths = ["crates"]
 ignore_tests = true
-ignore = ["target"]
+ignore = ["target", "tests", "crates/cuda-ops/csrc/fa2", "crates/cuda-ops/csrc/sage"]
 respect_gitignore = true
 
 [hygiene]

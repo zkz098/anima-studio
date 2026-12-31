@@ -9,9 +9,9 @@ use anima_core::{
     PortSchema, PortType, ServerEvent, TextEncoder, TilingConfig, Value, VramStrategy,
     WidgetConfig,
 };
-use anima_models::anima::{AnimaDiT, AnimaTokenizer, Qwen3TextEncoder, Wan21VaeDecoder};
-use anima_models::common::{
-    FBCacheConfig, SamplerKind, SamplerOptions, Wan21LatentFormat, sample_flow_matching,
+use anima_models::anima::{
+    AnimaDiT, AnimaTokenizer, FBCacheConfig, Qwen3TextEncoder, SamplerKind, SamplerOptions,
+    Wan21VaeDecoder, sample_flow_matching,
 };
 use anima_weights::{LoraPatch, ModelInfo, ModelPatcher};
 use anyhow::{Context, Result, bail};
@@ -130,7 +130,7 @@ impl TextEncoder for ManagedTe {
 
     fn encode(&self, prompt: &ParsedPrompt, device: &Device) -> Result<Vec<ConditioningEntry>> {
         self.pool.ensure_te_on_gpu(&self.inner, &self.device)?;
-        let te = self.inner.read().unwrap();
+        let te = self.inner.read().unwrap_or_else(|e| e.into_inner());
         te.encode(prompt, device)
     }
 }
@@ -152,13 +152,13 @@ impl AutoEncoder for ManagedVae {
 
     fn encode(&self, image: &Tensor, tiling: Option<TilingConfig>) -> Result<Tensor> {
         self.pool.ensure_vae_on_gpu(&self.inner, &self.device)?;
-        let vae = self.inner.read().unwrap();
+        let vae = self.inner.read().unwrap_or_else(|e| e.into_inner());
         vae.encode(image, tiling)
     }
 
     fn decode(&self, latent: &Tensor, tiling: Option<TilingConfig>) -> Result<Tensor> {
         self.pool.ensure_vae_on_gpu(&self.inner, &self.device)?;
-        let vae = self.inner.read().unwrap();
+        let vae = self.inner.read().unwrap_or_else(|e| e.into_inner());
         vae.decode(latent, tiling)
     }
 
@@ -168,7 +168,7 @@ impl AutoEncoder for ManagedVae {
         tiling: Option<TilingConfig>,
     ) -> Result<(usize, usize, Vec<u8>)> {
         self.pool.ensure_vae_on_gpu(&self.inner, &self.device)?;
-        let vae = self.inner.read().unwrap();
+        let vae = self.inner.read().unwrap_or_else(|e| e.into_inner());
         vae.decode_rgb_u8(latent, tiling)
     }
 }
@@ -182,8 +182,8 @@ impl ModelPool {
     }
 
     fn offload_te_if_gpu(&self) {
-        if let Some((_, te)) = self.te.lock().unwrap().as_ref() {
-            let mut guard = te.write().unwrap();
+        if let Some((_, te)) = self.te.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            let mut guard = te.write().unwrap_or_else(|e| e.into_inner());
             if guard.is_on_gpu() {
                 let _ = guard.move_to_device(&Device::Cpu);
                 let _ = anima_models::cuda_mempool_trim(0);
@@ -192,8 +192,8 @@ impl ModelPool {
     }
 
     fn offload_vae_if_gpu(&self) {
-        if let Some((_, vae)) = self.vae.lock().unwrap().as_ref() {
-            let mut guard = vae.write().unwrap();
+        if let Some((_, vae)) = self.vae.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            let mut guard = vae.write().unwrap_or_else(|e| e.into_inner());
             if guard.is_on_gpu() {
                 let _ = guard.move_to_device(&Device::Cpu);
                 let _ = anima_models::cuda_mempool_trim(0);
@@ -202,8 +202,8 @@ impl ModelPool {
     }
 
     fn offload_dit_if_gpu(&self) {
-        if let Some((_, dit)) = self.dit.lock().unwrap().as_ref() {
-            let mut guard = dit.write().unwrap();
+        if let Some((_, dit)) = self.dit.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            let mut guard = dit.write().unwrap_or_else(|e| e.into_inner());
             if guard.is_on_gpu() || guard.is_streaming_offload() {
                 let _ = guard.move_to_device(&Device::Cpu);
                 let _ = anima_models::cuda_mempool_trim(0);
@@ -219,7 +219,7 @@ impl ModelPool {
         if !device.is_cuda() {
             return Ok(());
         }
-        let need = inner.read().unwrap().estimated_bytes();
+        let need = inner.read().unwrap_or_else(|e| e.into_inner()).estimated_bytes();
         if self.strategy != VramStrategy::HighVram
             && let Some(free) = Self::free_vram_bytes()
             && free < need + VRAM_HEADROOM_BYTES
@@ -227,7 +227,7 @@ impl ModelPool {
             self.offload_vae_if_gpu();
             self.offload_dit_if_gpu();
         }
-        let mut guard = inner.write().unwrap();
+        let mut guard = inner.write().unwrap_or_else(|e| e.into_inner());
         if !guard.is_on_gpu() {
             guard.move_to_device(device)?;
         }
@@ -242,7 +242,7 @@ impl ModelPool {
         if !device.is_cuda() {
             return Ok(());
         }
-        let need = inner.read().unwrap().estimated_bytes();
+        let need = inner.read().unwrap_or_else(|e| e.into_inner()).estimated_bytes();
         if self.strategy != VramStrategy::HighVram
             && let Some(free) = Self::free_vram_bytes()
             && free < need + VRAM_HEADROOM_BYTES
@@ -250,7 +250,7 @@ impl ModelPool {
             self.offload_te_if_gpu();
             self.offload_dit_if_gpu();
         }
-        let mut guard = inner.write().unwrap();
+        let mut guard = inner.write().unwrap_or_else(|e| e.into_inner());
         if !guard.is_on_gpu() {
             guard.move_to_device(device)?;
         }
@@ -261,7 +261,7 @@ impl ModelPool {
         if !device.is_cuda() {
             return Ok(());
         }
-        let need = inner.read().unwrap().estimated_bytes();
+        let need = inner.read().unwrap_or_else(|e| e.into_inner()).estimated_bytes();
         if self.strategy != VramStrategy::HighVram {
             if let Some(free) = Self::free_vram_bytes()
                 && free < need + VRAM_HEADROOM_BYTES
@@ -270,7 +270,7 @@ impl ModelPool {
                 self.offload_vae_if_gpu();
             }
         }
-        let mut guard = inner.write().unwrap();
+        let mut guard = inner.write().unwrap_or_else(|e| e.into_inner());
         if self.strategy == VramStrategy::LowVram {
             if let Some(free) = Self::free_vram_bytes() {
                 let budget = free.saturating_sub(VRAM_HEADROOM_BYTES);
@@ -296,7 +296,7 @@ impl ModelPool {
         device: &Device,
         dtype: DType,
     ) -> Result<Arc<RwLock<Qwen3TextEncoder>>> {
-        let mut slot = self.te.lock().unwrap();
+        let mut slot = self.te.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((cached_path, cached)) = slot.as_ref()
             && cached_path == path
         {
@@ -320,7 +320,7 @@ impl ModelPool {
         device: &Device,
         dtype: DType,
     ) -> Result<Arc<RwLock<Wan21VaeDecoder>>> {
-        let mut slot = self.vae.lock().unwrap();
+        let mut slot = self.vae.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((cached_path, cached)) = slot.as_ref()
             && cached_path == path
         {
@@ -352,7 +352,7 @@ impl ModelPool {
             fp.push(':');
             fp.push_str(&format!("{:.4}", p.strength_model));
         }
-        let mut slot = self.dit.lock().unwrap();
+        let mut slot = self.dit.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((cached_fp, cached)) = slot.as_ref()
             && cached_fp == &fp
         {
@@ -673,9 +673,9 @@ impl NodeExecutor for KSamplerNode {
             self.dtype,
         )?;
         self.pool.ensure_dit_ready(&dit_lock, &self.device)?;
-        let dit_guard = dit_lock.read().unwrap();
+        let dit_guard = dit_lock.read().unwrap_or_else(|e| e.into_inner());
         let dit = &*dit_guard;
-        let latent_fmt = Wan21LatentFormat::default();
+        let latent_fmt = anima_models::common::Wan21LatentFormat::default();
 
         let use_cuda_graph = params
             .get("use_cuda_graph")
@@ -812,7 +812,7 @@ impl NodeExecutor for VaeDecodeNode {
             None
         };
 
-        let latent_fmt = Wan21LatentFormat::default();
+        let latent_fmt = anima_models::common::Wan21LatentFormat::default();
         let unscaled = latent_fmt.process_out(&latent.tensor)?;
         let (img_w, img_h, rgb_bytes) = AutoEncoder::decode_rgb_u8(vae.as_ref(), &unscaled, tiling)?;
         let image = Tensor::from_vec(rgb_bytes, (1, img_h, img_w, 3), &Device::Cpu)?;

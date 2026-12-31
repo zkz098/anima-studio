@@ -1935,7 +1935,7 @@ fn build_packed_offload(
     let mut max_u8 = 0usize;
     let mut max_bf16 = 0usize;
     for (idx, item) in raw.into_iter().enumerate() {
-        let pb = item.unwrap();
+        let pb = item.ok_or_else(|| candle_core::Error::Msg(format!("missing packed offload block at index {idx}")))?;
         let u8_len = pb.u8_slab.elem_count();
         let bf16_len = pb.bf16_slab.elem_count();
         if any_quant && u8_len == 0 && bf16_len > OUTLIER_BF16_THRESHOLD {
@@ -2128,6 +2128,7 @@ impl AnimaDiT {
                 && keep < cfg.num_blocks
                 && device.is_cuda()
             {
+                // SAFETY: read-only memory mapping of local safetensors weights.
                 let vc = unsafe { VarBuilder::from_mmaped_safetensors(&[path], dtype, &Device::Cpu)? };
                 Some(if prefix.is_empty() { vc } else { vc.pp(prefix) })
             } else {
