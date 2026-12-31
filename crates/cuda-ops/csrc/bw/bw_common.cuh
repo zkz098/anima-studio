@@ -315,7 +315,9 @@ __device__ __forceinline__ float block_reduce_max_256(float v, float* smem) {
         if (lane == 0) smem[0] = w;
     }
     __syncthreads();
-    return smem[0];
+    float res = smem[0];
+    __syncthreads();
+    return res;
 }
 
 // Each thread handles 1 group of 16 BF16 elements (one NVFP4 scale block, 8 packed bytes).
@@ -341,7 +343,9 @@ __device__ __forceinline__ float block_reduce_sum_256(float v, float* smem) {
         if (lane == 0) smem[0] = w;
     }
     __syncthreads();
-    return smem[0];
+    float res = smem[0];
+    __syncthreads();
+    return res;
 }
 
 __device__ __forceinline__ float gelu_erf_f32(float x) { return 0.5f * x * (1.0f + erff(x * 0.7071067811865475f)); }

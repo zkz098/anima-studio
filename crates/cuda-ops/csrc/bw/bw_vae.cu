@@ -123,6 +123,42 @@ extern "C" int anima_vae_accum_nhwc_f32_to_image_f32(void* accum_nhwc, const voi
 // into GEMM 1, runs in-place exp2f softmax (SMEM-cached vectorized fast path),
 // and writes directly to out [B, HW, 384] with zero Tensor::cat or extra copies.
 // ============================================================================
+__device__ __forceinline__ float vae_block_reduce_max(float v, float* s_buf) {
+    int lane = threadIdx.x & 31;
+    int wid = threadIdx.x >> 5;
+    int nwarps = blockDim.x >> 5;
+    v = warp_reduce_max(v);
+    if (lane == 0) s_buf[wid] = v;
+    __syncthreads();
+    if (wid == 0) {
+        float w = (lane < nwarps) ? s_buf[lane] : -1e30f;
+        w = warp_reduce_max(w);
+        if (lane == 0) s_buf[0] = w;
+    }
+    __syncthreads();
+    float res = s_buf[0];
+    __syncthreads();
+    return res;
+}
+
+__device__ __forceinline__ float vae_block_reduce_sum(float v, float* s_buf) {
+    int lane = threadIdx.x & 31;
+    int wid = threadIdx.x >> 5;
+    int nwarps = blockDim.x >> 5;
+    v = warp_reduce_sum(v);
+    if (lane == 0) s_buf[wid] = v;
+    __syncthreads();
+    if (wid == 0) {
+        float w = (lane < nwarps) ? s_buf[lane] : 0.0f;
+        w = warp_reduce_sum(w);
+        if (lane == 0) s_buf[0] = w;
+    }
+    __syncthreads();
+    float res = s_buf[0];
+    __syncthreads();
+    return res;
+}
+
 __global__ void vae_row_softmax_smem_inplace_bf16_kernel(__nv_bfloat16* __restrict__ data, int N) {
     constexpr float LOG2E = 1.4426950408889634f;
     extern __shared__ __nv_bfloat16 s_row[];
@@ -146,25 +182,7 @@ __global__ void vae_row_softmax_smem_inplace_bf16_kernel(__nv_bfloat16* __restri
     }
 
     __shared__ float s_buf[32];
-    int lane = tid & 31;
-    int wid = tid >> 5;
-    int nwarps = blockDim.x >> 5;
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffff, local_max, off));
-    }
-    if (lane == 0) s_buf[wid] = local_max;
-    __syncthreads();
-    if (wid == 0) {
-        float v = (lane < nwarps) ? s_buf[lane] : -1e30f;
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            v = fmaxf(v, __shfl_xor_sync(0xffffffff, v, off));
-        }
-        s_buf[0] = v;
-    }
-    __syncthreads();
-    float gmax = s_buf[0] * LOG2E;
+    float gmax = vae_block_reduce_max(local_max, s_buf) * LOG2E;
 
     float local_sum = 0.0f;
     for (int i = tid; i < nvec; i += blockDim.x) {
@@ -181,22 +199,8 @@ __global__ void vae_row_softmax_smem_inplace_bf16_kernel(__nv_bfloat16* __restri
         s_vec[i] = v;
     }
 
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        local_sum += __shfl_xor_sync(0xffffffff, local_sum, off);
-    }
-    if (lane == 0) s_buf[wid] = local_sum;
-    __syncthreads();
-    if (wid == 0) {
-        float v = (lane < nwarps) ? s_buf[lane] : 0.0f;
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            v += __shfl_xor_sync(0xffffffff, v, off);
-        }
-        s_buf[0] = (v > 0.0f) ? (1.0f / v) : 0.0f;
-    }
-    __syncthreads();
-    float inv = s_buf[0];
+    float gsum = vae_block_reduce_sum(local_sum, s_buf);
+    float inv = (gsum > 0.0f) ? (1.0f / gsum) : 0.0f;
 
     for (int i = tid; i < nvec; i += blockDim.x) {
         uint4 v = s_vec[i];
@@ -222,25 +226,7 @@ __global__ void vae_row_softmax_generic_inplace_bf16_kernel(__nv_bfloat16* __res
     }
 
     __shared__ float s_buf[32];
-    int lane = tid & 31;
-    int wid = tid >> 5;
-    int nwarps = blockDim.x >> 5;
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        local_max = fmaxf(local_max, __shfl_xor_sync(0xffffffff, local_max, off));
-    }
-    if (lane == 0) s_buf[wid] = local_max;
-    __syncthreads();
-    if (wid == 0) {
-        float v = (lane < nwarps) ? s_buf[lane] : -1e30f;
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            v = fmaxf(v, __shfl_xor_sync(0xffffffff, v, off));
-        }
-        s_buf[0] = v;
-    }
-    __syncthreads();
-    float gmax = s_buf[0];
+    float gmax = vae_block_reduce_max(local_max, s_buf);
 
     float local_sum = 0.0f;
     for (int i = tid; i < N; i += blockDim.x) {
@@ -249,22 +235,8 @@ __global__ void vae_row_softmax_generic_inplace_bf16_kernel(__nv_bfloat16* __res
         row_ptr[i] = __float2bfloat16_rn(ev);
     }
 
-#pragma unroll
-    for (int off = 16; off > 0; off >>= 1) {
-        local_sum += __shfl_xor_sync(0xffffffff, local_sum, off);
-    }
-    if (lane == 0) s_buf[wid] = local_sum;
-    __syncthreads();
-    if (wid == 0) {
-        float v = (lane < nwarps) ? s_buf[lane] : 0.0f;
-#pragma unroll
-        for (int off = 16; off > 0; off >>= 1) {
-            v += __shfl_xor_sync(0xffffffff, v, off);
-        }
-        s_buf[0] = (v > 0.0f) ? (1.0f / v) : 0.0f;
-    }
-    __syncthreads();
-    float inv = s_buf[0];
+    float gsum = vae_block_reduce_sum(local_sum, s_buf);
+    float inv = (gsum > 0.0f) ? (1.0f / gsum) : 0.0f;
 
     for (int i = tid; i < N; i += blockDim.x) {
         row_ptr[i] = __float2bfloat16_rn(__bfloat162float(row_ptr[i]) * inv);
