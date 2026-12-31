@@ -85,34 +85,6 @@
       "message": "crates/models/src/anima/dit.rs:2096 - `from_safetensors_with_options()` score: 31 (> 25)",
       "max_value": 31
     },
-    "complexity:crates/models/src/common/quant.rs:apply_lora_patches": {
-      "rule_id": "warden/complexity",
-      "check": "complexity",
-      "file": "crates/models/src/common/quant.rs",
-      "message": "crates/models/src/common/quant.rs:1745 - `apply_lora_patches()` score: 28 (> 25)",
-      "max_value": 28
-    },
-    "complexity:crates/models/src/common/quant.rs:fuse_three": {
-      "rule_id": "warden/complexity",
-      "check": "complexity",
-      "file": "crates/models/src/common/quant.rs",
-      "message": "crates/models/src/common/quant.rs:823 - `fuse_three()` score: 34 (> 25)",
-      "max_value": 34
-    },
-    "complexity:crates/models/src/common/quant.rs:load_native_blackwell_weights_ex": {
-      "rule_id": "warden/complexity",
-      "check": "complexity",
-      "file": "crates/models/src/common/quant.rs",
-      "message": "crates/models/src/common/quant.rs:998 - `load_native_blackwell_weights_ex()` score: 119 (> 25)",
-      "max_value": 119
-    },
-    "complexity:crates/models/src/common/quant.rs:load_native_blackwell_weights_with_lora_ex": {
-      "rule_id": "warden/complexity",
-      "check": "complexity",
-      "file": "crates/models/src/common/quant.rs",
-      "message": "crates/models/src/common/quant.rs:1382 - `load_native_blackwell_weights_with_lora_ex()` score: 55 (> 25)",
-      "max_value": 55
-    },
     "file-length:crates/cuda-ops/csrc/blackwell_ops.cu": {
       "rule_id": "warden/file-length",
       "check": "file-length",
@@ -133,13 +105,6 @@
       "file": "crates/models/src/anima/dit.rs",
       "message": "crates/models/src/anima/dit.rs has 2635 effective lines (> 800)",
       "max_value": 2635
-    },
-    "file-length:crates/models/src/common/quant.rs": {
-      "rule_id": "warden/file-length",
-      "check": "file-length",
-      "file": "crates/models/src/common/quant.rs",
-      "message": "crates/models/src/common/quant.rs has 1845 effective lines (> 800)",
-      "max_value": 1845
     }
   }
 }
