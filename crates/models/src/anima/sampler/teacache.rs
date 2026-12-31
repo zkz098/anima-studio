@@ -15,6 +15,18 @@ pub const ANIMA_2B_TEACACHE_COEFFS: [f32; 5] = [
     5.726_523e-2,
 ];
 
+/// Default 4th-order polynomial coefficients `[c4, c3, c2, c1, c0]` (Horner order)
+/// for Anima 2.9B (40-block) DiT TeaCache distance rescaling.
+/// Calibrated on `MiaoMiao RealSkin _Anima2.9b_v1_n.safetensors` (`1024x1024`, 24 steps, R^2 = 0.856, RMSE = 0.0278)
+/// via `cargo run --release -p anima-models --features cuda --example calibrate_teacache`.
+pub const ANIMA_29B_TEACACHE_COEFFS: [f32; 5] = [
+    -4.104_946e1,
+    1.896_175e1,
+    3.954_363e0,
+    -1.289_178e0,
+    1.063_786e-1,
+];
+
 /// Configuration for TeaCache (Timestep Embedding Aware Cache) acceleration.
 #[derive(Debug, Clone, Copy)]
 pub struct TeaCacheConfig {
@@ -33,6 +45,16 @@ pub struct TeaCacheConfig {
 impl TeaCacheConfig {
     pub fn new(threshold: f32) -> Self {
         Self::with_coefficients(threshold, ANIMA_2B_TEACACHE_COEFFS)
+    }
+
+    /// Select calibrated coefficients matching the DiT depth (`>= 36` blocks -> 2.9B, otherwise 2B).
+    pub fn for_num_blocks(threshold: f32, num_blocks: usize) -> Self {
+        let coeffs = if num_blocks >= 36 {
+            ANIMA_29B_TEACACHE_COEFFS
+        } else {
+            ANIMA_2B_TEACACHE_COEFFS
+        };
+        Self::with_coefficients(threshold, coeffs)
     }
 
     pub fn identity(threshold: f32) -> Self {
@@ -232,5 +254,13 @@ mod tests {
         assert!(tracker.has_cache);
         assert_eq!(tracker.accumulated_dist, 0.0);
         assert_eq!(tracker.consecutive_skips, 0);
+    }
+
+    #[test]
+    fn teacache_for_num_blocks_selects_2b_or_29b_coeffs() {
+        let c2b = TeaCacheConfig::for_num_blocks(0.08, 28);
+        assert_eq!(c2b.coefficients, ANIMA_2B_TEACACHE_COEFFS);
+        let c29b = TeaCacheConfig::for_num_blocks(0.08, 40);
+        assert_eq!(c29b.coefficients, ANIMA_29B_TEACACHE_COEFFS);
     }
 }

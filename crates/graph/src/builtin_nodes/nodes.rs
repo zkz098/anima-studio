@@ -374,7 +374,10 @@ impl NodeExecutor for KSamplerNode {
             .and_then(|v| v.as_f64())
             .unwrap_or(0.0) as f32;
         let teacache = if teacache_threshold > 0.0 {
-            Some(TeaCacheConfig::new(teacache_threshold))
+            Some(TeaCacheConfig::for_num_blocks(
+                teacache_threshold,
+                dit.total_block_count(),
+            ))
         } else {
             None
         };

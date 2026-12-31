@@ -6,7 +6,7 @@ mod teacache;
 #[cfg(feature = "cuda")]
 mod teacache_graph;
 
-pub use teacache::{ANIMA_2B_TEACACHE_COEFFS, TeaCacheConfig};
+pub use teacache::{ANIMA_2B_TEACACHE_COEFFS, ANIMA_29B_TEACACHE_COEFFS, TeaCacheConfig};
 
 use std::str::FromStr;
 use std::time::Instant;

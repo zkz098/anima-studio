@@ -127,17 +127,6 @@ fn main() -> Result<()> {
         .and_then(|s| s.parse().ok())
         .unwrap_or(3);
     let teacache_linear = args.iter().any(|a| a == "--teacache-linear");
-    let teacache = if teacache_threshold > 0.0 {
-        let mut c = if teacache_linear {
-            TeaCacheConfig::identity(teacache_threshold)
-        } else {
-            TeaCacheConfig::new(teacache_threshold)
-        };
-        c.max_consecutive_skips = teacache_max_skip;
-        Some(c)
-    } else {
-        None
-    };
     let loras = parse_loras(&args);
     let out_path =
         PathBuf::from(parse_arg(&args, "--out").unwrap_or_else(|| "output_test.png".to_string()));
@@ -213,6 +202,17 @@ fn main() -> Result<()> {
     }
     println!("Anima DiT loaded in {:.2}s", t0.elapsed().as_secs_f32());
 
+    let teacache = if teacache_threshold > 0.0 {
+        let mut c = if teacache_linear {
+            TeaCacheConfig::identity(teacache_threshold)
+        } else {
+            TeaCacheConfig::for_num_blocks(teacache_threshold, dit.total_block_count())
+        };
+        c.max_consecutive_skips = teacache_max_skip;
+        Some(c)
+    } else {
+        None
+    };
     let opts = SamplerOptions {
         width,
         height,
