@@ -3,8 +3,7 @@ use std::ffi::c_void;
 use candle_core::cuda_backend::CudaStorageSlice;
 use candle_core::cuda_backend::cudarc::driver::DevicePtr;
 use candle_core::{
-    CpuStorage, CudaStorage, CustomOp2, CustomOp3, Layout, Result,
-    Shape, Storage, Tensor, bail,
+    CpuStorage, CudaStorage, CustomOp2, CustomOp3, Layout, Result, Shape, Storage, Tensor, bail,
 };
 use half::bf16;
 
@@ -78,11 +77,7 @@ impl CustomOp3 for GeluMxfp8LinearOp {
     }
 }
 
-pub fn gelu_mxfp8_linear(
-    x: &Tensor,
-    w_fp8: &Tensor,
-    w_scale_blocked: &Tensor,
-) -> Result<Tensor> {
+pub fn gelu_mxfp8_linear(x: &Tensor, w_fp8: &Tensor, w_scale_blocked: &Tensor) -> Result<Tensor> {
     let orig_dims = x.dims();
     let k = orig_dims[orig_dims.len() - 1];
     let m: usize = orig_dims[..orig_dims.len() - 1].iter().product();
@@ -254,8 +249,7 @@ impl CustomOp3 for ResidualGateAdalnMxfp8LinearPackedOp<'_> {
         let (mn_s, mn_l) = self.mod_next.storage_and_layout();
         let (ws_s, ws_l) = self.w_fp8.storage_and_layout();
         let (wss_s, wss_l) = self.w_scale.storage_and_layout();
-        let (Storage::Cuda(mnc), Storage::Cuda(wc), Storage::Cuda(wsc)) =
-            (&*mn_s, &*ws_s, &*wss_s)
+        let (Storage::Cuda(mnc), Storage::Cuda(wc), Storage::Cuda(wsc)) = (&*mn_s, &*ws_s, &*wss_s)
         else {
             bail!("residual_gate_adaln_mxfp8_linear_packed requires CUDA tensors");
         };
@@ -297,9 +291,7 @@ impl CustomOp3 for ResidualGateAdalnMxfp8LinearPackedOp<'_> {
             }
         };
         if rc != 0 {
-            bail!(
-                "anima_residual_gate_adaln_mxfp8_linear_packed_bf16 failed with error code {rc}"
-            );
+            bail!("anima_residual_gate_adaln_mxfp8_linear_packed_bf16 failed with error code {rc}");
         }
         let out_storage = CudaStorage {
             slice: CudaStorageSlice::BF16(out_slice),
@@ -370,4 +362,3 @@ pub fn residual_gate_adaln_mxfp8_linear_packed(
     let out_lin = packed.narrow(0, m * k, m * n)?.reshape(out_dims)?;
     Ok((out_x, out_lin))
 }
-

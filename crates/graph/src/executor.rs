@@ -56,7 +56,11 @@ impl DagExecutor {
 
         for node in &workflow.nodes {
             if !self.registry.contains(&node.node_type) {
-                bail!("unknown node type `{}` (node id `{}`)", node.node_type, node.id);
+                bail!(
+                    "unknown node type `{}` (node id `{}`)",
+                    node.node_type,
+                    node.id
+                );
             }
             if id_to_idx.contains_key(node.id.as_str()) {
                 bail!("duplicate node id `{}`", node.id);
@@ -66,20 +70,25 @@ impl DagExecutor {
         }
 
         for edge in &workflow.edges {
-            let from = *id_to_idx
-                .get(edge.from_node.as_str())
-                .with_context(|| format!("edge `{}` references missing from_node `{}`", edge.id, edge.from_node))?;
-            let to = *id_to_idx
-                .get(edge.to_node.as_str())
-                .with_context(|| format!("edge `{}` references missing to_node `{}`", edge.id, edge.to_node))?;
+            let from = *id_to_idx.get(edge.from_node.as_str()).with_context(|| {
+                format!(
+                    "edge `{}` references missing from_node `{}`",
+                    edge.id, edge.from_node
+                )
+            })?;
+            let to = *id_to_idx.get(edge.to_node.as_str()).with_context(|| {
+                format!(
+                    "edge `{}` references missing to_node `{}`",
+                    edge.id, edge.to_node
+                )
+            })?;
             graph.add_edge(from, to, edge.clone());
         }
 
-        let order = toposort(&graph, None)
-            .map_err(|cycle| {
-                let node_id = &graph[cycle.node_id()].id;
-                anyhow::anyhow!("workflow contains a cycle involving node `{node_id}`")
-            })?;
+        let order = toposort(&graph, None).map_err(|cycle| {
+            let node_id = &graph[cycle.node_id()].id;
+            anyhow::anyhow!("workflow contains a cycle involving node `{node_id}`")
+        })?;
 
         Ok((graph, order))
     }
@@ -128,7 +137,10 @@ impl DagExecutor {
                 }
                 if let Some(src_key) = node_cache_keys.get(&src_idx) {
                     upstream_keys.insert(
-                        format!("{}:{}->{}", binding.from_node, binding.from_port, binding.to_port),
+                        format!(
+                            "{}:{}->{}",
+                            binding.from_node, binding.from_port, binding.to_port
+                        ),
                         src_key.clone(),
                     );
                 }
@@ -236,7 +248,10 @@ mod tests {
             params: &HashMap<String, serde_json::Value>,
         ) -> Result<HashMap<String, Value>> {
             let v = params.get("value").and_then(|v| v.as_i64()).unwrap_or(0);
-            Ok(HashMap::from([("out".into(), Value::Scalar(ScalarValue::Int(v)))]))
+            Ok(HashMap::from([(
+                "out".into(),
+                Value::Scalar(ScalarValue::Int(v)),
+            )]))
         }
     }
 
@@ -370,7 +385,9 @@ mod tests {
         assert_eq!(r2.cached_nodes, 2);
 
         // Mutate only downstream node parameter: n1 stays cached, n2 re-runs.
-        wf.nodes[1].params.insert("tag".into(), serde_json::json!("changed"));
+        wf.nodes[1]
+            .params
+            .insert("tag".into(), serde_json::json!("changed"));
         let r3 = exec.execute("job3", &wf, &cancel, &events_cb)?;
         assert_eq!(r3.executed_nodes, 1);
         assert_eq!(r3.cached_nodes, 1);

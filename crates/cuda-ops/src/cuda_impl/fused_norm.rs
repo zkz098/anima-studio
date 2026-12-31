@@ -3,13 +3,12 @@ use std::ffi::c_void;
 use candle_core::cuda_backend::CudaStorageSlice;
 use candle_core::cuda_backend::cudarc::driver::DevicePtr;
 use candle_core::{
-    CpuStorage, CudaStorage, CustomOp2, CustomOp3, Layout, Result,
-    Shape, Tensor, bail,
+    CpuStorage, CudaStorage, CustomOp2, CustomOp3, Layout, Result, Shape, Tensor, bail,
 };
 use half::bf16;
 
-use super::ffi::*;
 use super::bf16_ptr;
+use super::ffi::*;
 
 struct FusedRmsNormOp {
     eps: f32,
@@ -238,11 +237,7 @@ impl CustomOp2 for FusedAdalnLayerNormPackedOp {
     }
 }
 
-pub fn fused_adaln_layernorm_packed_bf16(
-    x: &Tensor,
-    mod_sum: &Tensor,
-    eps: f32,
-) -> Result<Tensor> {
+pub fn fused_adaln_layernorm_packed_bf16(x: &Tensor, mod_sum: &Tensor, eps: f32) -> Result<Tensor> {
     let orig_shape = x.shape().clone();
     let x_dims = x.dims();
     let d = x_dims[x_dims.len() - 1];
@@ -499,16 +494,16 @@ impl CustomOp3 for FusedResidualGatePackedOp {
     }
 }
 
-pub fn fused_residual_gate_packed_bf16(
-    x: &Tensor,
-    y: &Tensor,
-    mod_sum: &Tensor,
-) -> Result<Tensor> {
+pub fn fused_residual_gate_packed_bf16(x: &Tensor, y: &Tensor, mod_sum: &Tensor) -> Result<Tensor> {
     let x_dims = x.dims();
     let d = x_dims[x_dims.len() - 1];
     let (g, mod_stride) = mod_sum.dims2()?;
     let total = x.elem_count();
-    if g == 0 || d == 0 || mod_stride < 3 * d || !total.is_multiple_of(g * d) || y.shape() != x.shape()
+    if g == 0
+        || d == 0
+        || mod_stride < 3 * d
+        || !total.is_multiple_of(g * d)
+        || y.shape() != x.shape()
     {
         bail!(
             "fused_residual_gate_packed_bf16 shape mismatch: x={:?}, y={:?}, mod_sum={:?}",

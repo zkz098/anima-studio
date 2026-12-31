@@ -111,7 +111,9 @@ pub fn seeded_gaussian_latent(
     let lw = width / 8;
     let count = 16 * lh * lw;
     let mut rng = StdRng::seed_from_u64(seed);
-    let data: Vec<f32> = (0..count).map(|_| StandardNormal.sample(&mut rng)).collect();
+    let data: Vec<f32> = (0..count)
+        .map(|_| StandardNormal.sample(&mut rng))
+        .collect();
     Ok(Tensor::from_vec(data, (1, 16, 1, lh, lw), device)?.to_dtype(dtype)?)
 }
 
@@ -461,9 +463,7 @@ impl<'a> SamplerRunState<'a> {
         if cur_batch == 1 && self.run_cache_b1.is_none() {
             let _ = self.ensure_run_cache_b1()?;
         }
-        if switched_b2_to_b1
-            && let Some(ref mut fb) = self.eager_fb
-        {
+        if switched_b2_to_b1 && let Some(ref mut fb) = self.eager_fb {
             fb.prev_r0 = fb.prev_r0.narrow(0, 0, 1)?.contiguous()?;
             fb.cached_body = fb.cached_body.narrow(0, 0, 1)?.contiguous()?;
             fb.consecutive_skips = 0;
@@ -627,15 +627,13 @@ where
     #[cfg(feature = "cuda")]
     let result = match fused_result? {
         cuda_graph::FusedOutcome::Completed(res) => res,
-        cuda_graph::FusedOutcome::Skipped(on_step) => {
-            integrate_flow_matching_indexed(
-                x0,
-                &sigmas,
-                opts.sampler,
-                |x, sigma, step_idx| state.eval_step(x, sigma, step_idx),
-                on_step,
-            )?
-        }
+        cuda_graph::FusedOutcome::Skipped(on_step) => integrate_flow_matching_indexed(
+            x0,
+            &sigmas,
+            opts.sampler,
+            |x, sigma, step_idx| state.eval_step(x, sigma, step_idx),
+            on_step,
+        )?,
     };
 
     #[cfg(not(feature = "cuda"))]

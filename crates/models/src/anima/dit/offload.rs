@@ -2,7 +2,9 @@ use candle_core::{DType, Device, Result, Tensor};
 
 use super::attention::{DiTAttention, QkvProj};
 use super::block::{AdalnLoraModulation, AdalnModSet, DiTBlock, GPT2FeedForward};
-use crate::common::{BlockSlabBuilder, LayerNormNoAffine, LinearLayer, LinearLayerLayout, SlabSliceDesc, slab_view};
+use crate::common::{
+    BlockSlabBuilder, LayerNormNoAffine, LinearLayer, LinearLayerLayout, SlabSliceDesc, slab_view,
+};
 
 impl AdalnLoraModulation {
     pub(super) fn estimated_bytes(&self) -> usize {
@@ -14,7 +16,10 @@ impl AdalnLoraModulation {
         self.linear_2.move_to_device(device)
     }
 
-    pub(super) fn pin_cpu_tensors(&self, out: &mut Vec<std::sync::Arc<anima_cuda_ops::PinnedHostGuard>>) {
+    pub(super) fn pin_cpu_tensors(
+        &self,
+        out: &mut Vec<std::sync::Arc<anima_cuda_ops::PinnedHostGuard>>,
+    ) {
         self.linear_1.pin_cpu_tensors(out);
         self.linear_2.pin_cpu_tensors(out);
     }
@@ -76,7 +81,10 @@ impl DiTAttention {
         })
     }
 
-    pub(super) fn pin_cpu_tensors(&self, out: &mut Vec<std::sync::Arc<anima_cuda_ops::PinnedHostGuard>>) {
+    pub(super) fn pin_cpu_tensors(
+        &self,
+        out: &mut Vec<std::sync::Arc<anima_cuda_ops::PinnedHostGuard>>,
+    ) {
         match &self.qkv {
             QkvProj::Fused(l) => l.pin_cpu_tensors(out),
             QkvProj::Separate { q, k, v } => {
@@ -125,7 +133,10 @@ impl GPT2FeedForward {
         self.layer2.move_to_device(device)
     }
 
-    pub(super) fn pin_cpu_tensors(&self, out: &mut Vec<std::sync::Arc<anima_cuda_ops::PinnedHostGuard>>) {
+    pub(super) fn pin_cpu_tensors(
+        &self,
+        out: &mut Vec<std::sync::Arc<anima_cuda_ops::PinnedHostGuard>>,
+    ) {
         self.layer1.pin_cpu_tensors(out);
         self.layer2.pin_cpu_tensors(out);
     }
@@ -201,7 +212,10 @@ pub(super) struct PackedBlockCpu {
 }
 
 impl DiTAttention {
-    pub(super) fn pack_to_slabs(&self, builder: &mut BlockSlabBuilder) -> Result<Option<DiTAttentionSlabLayout>> {
+    pub(super) fn pack_to_slabs(
+        &self,
+        builder: &mut BlockSlabBuilder,
+    ) -> Result<Option<DiTAttentionSlabLayout>> {
         let qkv = match &self.qkv {
             QkvProj::Fused(l) => {
                 let Some(ll) = l.pack_to_slabs(builder)? else {
@@ -217,7 +231,11 @@ impl DiTAttention {
                 ) else {
                     return Ok(None);
                 };
-                QkvProjSlabLayout::Separate { q: ql, k: kl, v: vl }
+                QkvProjSlabLayout::Separate {
+                    q: ql,
+                    k: kl,
+                    v: vl,
+                }
             }
         };
         let (Some(qnw), Some(knw), Some(op)) = (
@@ -266,7 +284,10 @@ impl DiTAttention {
 }
 
 impl GPT2FeedForward {
-    pub(super) fn pack_to_slabs(&self, builder: &mut BlockSlabBuilder) -> Result<Option<GPT2FeedForwardSlabLayout>> {
+    pub(super) fn pack_to_slabs(
+        &self,
+        builder: &mut BlockSlabBuilder,
+    ) -> Result<Option<GPT2FeedForwardSlabLayout>> {
         let (Some(l1), Some(l2)) = (
             self.layer1.pack_to_slabs(builder)?,
             self.layer2.pack_to_slabs(builder)?,
@@ -292,7 +313,10 @@ impl GPT2FeedForward {
 }
 
 impl AdalnModSet {
-    pub(super) fn pack_to_slabs(&self, builder: &mut BlockSlabBuilder) -> Result<Option<AdalnModSetSlabLayout>> {
+    pub(super) fn pack_to_slabs(
+        &self,
+        builder: &mut BlockSlabBuilder,
+    ) -> Result<Option<AdalnModSetSlabLayout>> {
         match self {
             Self::FusedL1 {
                 l1,
@@ -440,7 +464,10 @@ impl DiTBlock {
         self.adaln.move_to_device(device)
     }
 
-    pub(super) fn pin_cpu_tensors(&self, out: &mut Vec<std::sync::Arc<anima_cuda_ops::PinnedHostGuard>>) {
+    pub(super) fn pin_cpu_tensors(
+        &self,
+        out: &mut Vec<std::sync::Arc<anima_cuda_ops::PinnedHostGuard>>,
+    ) {
         self.self_attn.pin_cpu_tensors(out);
         self.cross_attn.pin_cpu_tensors(out);
         self.mlp.pin_cpu_tensors(out);
@@ -486,7 +513,8 @@ pub(super) fn build_packed_offload(
     keep: usize,
     pinned_regs: &mut Vec<std::sync::Arc<anima_cuda_ops::PinnedHostGuard>>,
 ) -> Result<(Vec<OffloadBlock>, usize, usize)> {
-    let mut raw: Vec<Option<PackedBlockCpu>> = Vec::with_capacity(blocks.len().saturating_sub(keep));
+    let mut raw: Vec<Option<PackedBlockCpu>> =
+        Vec::with_capacity(blocks.len().saturating_sub(keep));
     let mut any_quant = false;
     let mut all_packed = true;
     for blk in blocks.iter().skip(keep) {
@@ -512,7 +540,9 @@ pub(super) fn build_packed_offload(
     let mut max_u8 = 0usize;
     let mut max_bf16 = 0usize;
     for (idx, item) in raw.into_iter().enumerate() {
-        let pb = item.ok_or_else(|| candle_core::Error::Msg(format!("missing packed offload block at index {idx}")))?;
+        let pb = item.ok_or_else(|| {
+            candle_core::Error::Msg(format!("missing packed offload block at index {idx}"))
+        })?;
         let u8_len = pb.u8_slab.elem_count();
         let bf16_len = pb.bf16_slab.elem_count();
         if any_quant && u8_len == 0 && bf16_len > OUTLIER_BF16_THRESHOLD {

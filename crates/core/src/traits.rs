@@ -132,7 +132,10 @@ pub trait AutoEncoder: Send + Sync {
         };
         let (h, w, c) = img.dims3()?;
         anyhow::ensure!(c == 3, "expected 3 RGB channels, got {c}");
-        let vals = img.to_dtype(candle_core::DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+        let vals = img
+            .to_dtype(candle_core::DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
         let bytes = vals
             .into_iter()
             .map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)

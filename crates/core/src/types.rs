@@ -5,8 +5,8 @@ use candle_core::Tensor;
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
-use crate::traits::{AutoEncoder, DenoiserModel, TextEncoder};
 pub use crate::traits::ConditioningEntry;
+use crate::traits::{AutoEncoder, DenoiserModel, TextEncoder};
 
 /// Opaque handle to a base model plus a lazy patch stack (LoRA/DoRA/etc.).
 ///

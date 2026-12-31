@@ -100,7 +100,14 @@ pub fn load_native_blackwell_weights_ex(
 
     #[cfg(feature = "cuda")]
     if device.is_cuda() && anima_cuda_ops::cuda_available() {
-        return load_native_blackwell_cuda(&st, &names, &quant_bases, device, dtype, resident_blocks);
+        return load_native_blackwell_cuda(
+            &st,
+            &names,
+            &quant_bases,
+            device,
+            dtype,
+            resident_blocks,
+        );
     }
 
     load_native_blackwell_sequential(&st, &names, &quant_bases, device, dtype, resident_blocks)
@@ -131,12 +138,18 @@ fn load_native_blackwell_sequential(
             let (is_mxfp8, scale_2) = parse_quant_format(st, base)?;
             let w_view = st.tensor(name)?;
             let s_view = st.tensor(&format!("{base}.weight_scale"))?;
-            let weight = Tensor::from_raw_buffer(w_view.data(), DType::U8, w_view.shape(), target_dev)?;
-            let scale = Tensor::from_raw_buffer(s_view.data(), DType::U8, s_view.shape(), target_dev)?;
+            let weight =
+                Tensor::from_raw_buffer(w_view.data(), DType::U8, w_view.shape(), target_dev)?;
+            let scale =
+                Tensor::from_raw_buffer(s_view.data(), DType::U8, s_view.shape(), target_dev)?;
             let layer = if is_mxfp8 {
                 LinearLayer::Mxfp8 { weight, scale }
             } else {
-                LinearLayer::Nvfp4 { weight, scale, scale_2 }
+                LinearLayer::Nvfp4 {
+                    weight,
+                    scale,
+                    scale_2,
+                }
             };
             quant_store.layers.insert(base.to_string(), layer);
             continue;
@@ -278,7 +291,10 @@ mod cuda_loader {
             .with_context(|| format!("unsupported safetensors dtype {:?}", view.dtype()))?;
         if to_cpu {
             if dt.is_float() && dt != dtype {
-                dense_cpu.insert(name.to_string(), view_to_tensor(&view, &Device::Cpu, dtype)?);
+                dense_cpu.insert(
+                    name.to_string(),
+                    view_to_tensor(&view, &Device::Cpu, dtype)?,
+                );
             } else {
                 work.push(WorkItem::CpuRaw {
                     kind: CpuKind::Dense,
@@ -439,7 +455,15 @@ mod cuda_loader {
             if let Some(base) = name.strip_suffix(".weight")
                 && quant_bases.contains(base)
             {
-                enqueue_quant_tensor(st, name, base, to_cpu, device, &mut work, &mut pending_quants)?;
+                enqueue_quant_tensor(
+                    st,
+                    name,
+                    base,
+                    to_cpu,
+                    device,
+                    &mut work,
+                    &mut pending_quants,
+                )?;
             } else {
                 enqueue_dense_tensor(
                     st,

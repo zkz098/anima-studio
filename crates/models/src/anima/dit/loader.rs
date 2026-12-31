@@ -5,7 +5,8 @@ use anyhow::bail;
 use candle_core::{DType, Device, Result};
 use candle_nn::{VarBuilder, linear_no_bias, rms_norm};
 
-use super::block::{DiTBlock, FinalLayer, TimestepEmbedding};
+use super::block::{DiTBlock, TimestepEmbedding};
+use super::final_layer::FinalLayer;
 use super::offload::build_packed_offload;
 use super::{AnimaConfig, AnimaDiT};
 use crate::anima::llm_adapter::LLMAdapter;
@@ -15,11 +16,7 @@ use crate::common::{
 };
 
 fn build_sub_vb<'a>(vb: VarBuilder<'a>, prefix: &str) -> VarBuilder<'a> {
-    if prefix.is_empty() {
-        vb
-    } else {
-        vb.pp(prefix)
-    }
+    if prefix.is_empty() { vb } else { vb.pp(prefix) }
 }
 
 impl AnimaDiT {
@@ -72,12 +69,14 @@ impl AnimaDiT {
         let llm_adapter = LLMAdapter::new(cfg.adapter.clone(), vb.pp("llm_adapter"))?;
         let compute_device = vb.device().clone();
         let mut pinned_regs = Vec::new();
-        let (offload_blocks, slab_max_u8, slab_max_bf16) =
-            if compute_device.is_cuda() && anima_cuda_ops::cuda_available() && keep < blocks.len() {
-                build_packed_offload(&blocks, keep, &mut pinned_regs)?
-            } else {
-                (Vec::new(), 0, 0)
-            };
+        let (offload_blocks, slab_max_u8, slab_max_bf16) = if compute_device.is_cuda()
+            && anima_cuda_ops::cuda_available()
+            && keep < blocks.len()
+        {
+            build_packed_offload(&blocks, keep, &mut pinned_regs)?
+        } else {
+            (Vec::new(), 0, 0)
+        };
 
         Ok(Self {
             cfg,
@@ -326,10 +325,8 @@ impl AnimaDiT {
                 .map(|b| b.to_device(device))
                 .transpose()?,
         );
-        self.t_embedding_norm = candle_nn::RmsNorm::new(
-            self.t_embedding_norm.weight().to_device(device)?,
-            1e-6,
-        );
+        self.t_embedding_norm =
+            candle_nn::RmsNorm::new(self.t_embedding_norm.weight().to_device(device)?, 1e-6);
         for blk in &mut self.blocks {
             blk.move_to_device(device)?;
         }
@@ -344,11 +341,7 @@ impl AnimaDiT {
 
     /// Place non-block layers + first `keep` DiT blocks on `device` (GPU),
     /// and keep remaining blocks `keep..N` in CPU RAM for async double-buffered DMA streaming.
-    pub fn configure_lowvram_blocks(
-        &mut self,
-        keep: usize,
-        device: &Device,
-    ) -> anyhow::Result<()> {
+    pub fn configure_lowvram_blocks(&mut self, keep: usize, device: &Device) -> anyhow::Result<()> {
         let keep = keep.max(1).min(self.blocks.len());
         self.offload_blocks.clear();
         self.slab_max_u8 = 0;
@@ -371,10 +364,8 @@ impl AnimaDiT {
                 .map(|b| b.to_device(device))
                 .transpose()?,
         );
-        self.t_embedding_norm = candle_nn::RmsNorm::new(
-            self.t_embedding_norm.weight().to_device(device)?,
-            1e-6,
-        );
+        self.t_embedding_norm =
+            candle_nn::RmsNorm::new(self.t_embedding_norm.weight().to_device(device)?, 1e-6);
         self.final_layer.move_to_device(device)?;
         self.llm_adapter.move_to_device(device)?;
         for (i, blk) in self.blocks.iter_mut().enumerate() {

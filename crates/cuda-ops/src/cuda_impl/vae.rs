@@ -3,8 +3,8 @@ use std::ffi::c_void;
 use candle_core::cuda_backend::CudaStorageSlice;
 use candle_core::cuda_backend::cudarc::driver::DevicePtr;
 use candle_core::{
-    CpuStorage, CudaStorage, CustomOp1, CustomOp2, CustomOp3, DType, Layout, Result,
-    Shape, Storage, Tensor, bail,
+    CpuStorage, CudaStorage, CustomOp1, CustomOp2, CustomOp3, DType, Layout, Result, Shape,
+    Storage, Tensor, bail,
 };
 use half::bf16;
 
@@ -49,7 +49,6 @@ pub fn vae_nchw_to_rgb_u8(x_nchw_bf16: &Tensor) -> Result<(usize, usize, Vec<u8>
         .map_err(|e| candle_core::Error::Msg(format!("clone_dtoh failed: {e}")))?;
     Ok((w, h, bytes))
 }
-
 
 pub fn cudnn_available() -> bool {
     // SAFETY: Queries whether cuDNN runtime support is linked and initialized.
@@ -250,7 +249,10 @@ impl CustomOp2 for FusedNhwcRmsNormOp {
     ) -> Result<(CudaStorage, Shape)> {
         let (b, h, w, c) = l_x.shape().dims4()?;
         if l_g.shape().elem_count() != c {
-            bail!("fused_nhwc_rmsnorm_bf16 gamma size mismatch: expected {c}, got {:?}", l_g.shape());
+            bail!(
+                "fused_nhwc_rmsnorm_bf16 gamma size mismatch: expected {c}, got {:?}",
+                l_g.shape()
+            );
         }
         let b_hw = b * h * w;
         let dev = s_x.device.clone();
@@ -441,7 +443,10 @@ pub fn vae_accum_nhwc_f32_to_rgb_u8(
 ) -> Result<(usize, usize, Vec<u8>)> {
     let (b, h, w, c) = accum_nhwc.dims4()?;
     if b != 1 || c != 3 {
-        bail!("vae_accum_nhwc_f32_to_rgb_u8 expected [1, H, W, 3], got {:?}", accum_nhwc.shape());
+        bail!(
+            "vae_accum_nhwc_f32_to_rgb_u8 expected [1, H, W, 3], got {:?}",
+            accum_nhwc.shape()
+        );
     }
     let (acs, acl) = accum_nhwc.storage_and_layout();
     let (ws, wl) = weight_sum.storage_and_layout();
@@ -562,4 +567,3 @@ pub fn vae_attn_d384_qkv_bf16(qkv: &Tensor, scale: f32) -> Result<Tensor> {
     let qkv = qkv.contiguous()?;
     qkv.apply_op1_no_bwd(&VaeAttnD384QkvOp { scale })
 }
-

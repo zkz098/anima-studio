@@ -53,7 +53,9 @@ impl AppState {
                         let _ = worker_event_tx.send(event);
                     };
 
-                    if let Err(err) = executor.execute(&job.job_id, &job.workflow, &job.cancel, &emit) {
+                    if let Err(err) =
+                        executor.execute(&job.job_id, &job.workflow, &job.cancel, &emit)
+                    {
                         tracing::error!(job_id = %job.job_id, error = %err, "workflow failed");
                         let _ = worker_event_tx.send(ServerEvent::Error {
                             job_id: Some(job.job_id.clone()),

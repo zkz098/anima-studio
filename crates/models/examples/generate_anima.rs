@@ -65,21 +65,33 @@ fn main() -> Result<()> {
     );
     let dit_name = parse_arg(&args, "--dit")
         .unwrap_or_else(|| "miaomiaoRealskin_anima13.safetensors".to_string());
-    let te_name = parse_arg(&args, "--te")
-        .unwrap_or_else(|| "qwen_3_06b_base.safetensors".to_string());
-    let vae_name = parse_arg(&args, "--vae")
-        .unwrap_or_else(|| "qwen_image_vae.safetensors".to_string());
+    let te_name =
+        parse_arg(&args, "--te").unwrap_or_else(|| "qwen_3_06b_base.safetensors".to_string());
+    let vae_name =
+        parse_arg(&args, "--vae").unwrap_or_else(|| "qwen_image_vae.safetensors".to_string());
     let prompt = parse_arg(&args, "--prompt").unwrap_or_else(|| {
         "masterpiece, best quality, 1girl, (silver hair:1.2), blue eyes, soft lighting, anime illustration".to_string()
     });
     let neg = parse_arg(&args, "--neg")
         .unwrap_or_else(|| "lowres, bad anatomy, blurry, text, watermark".to_string());
-    let width: usize = parse_arg(&args, "--width").and_then(|s| s.parse().ok()).unwrap_or(512);
-    let height: usize = parse_arg(&args, "--height").and_then(|s| s.parse().ok()).unwrap_or(512);
-    let steps: usize = parse_arg(&args, "--steps").and_then(|s| s.parse().ok()).unwrap_or(14);
-    let cfg: f32 = parse_arg(&args, "--cfg").and_then(|s| s.parse().ok()).unwrap_or(4.5);
-    let shift: f32 = parse_arg(&args, "--shift").and_then(|s| s.parse().ok()).unwrap_or(3.0);
-    let seed: u64 = parse_arg(&args, "--seed").and_then(|s| s.parse().ok()).unwrap_or(42);
+    let width: usize = parse_arg(&args, "--width")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(512);
+    let height: usize = parse_arg(&args, "--height")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(512);
+    let steps: usize = parse_arg(&args, "--steps")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(14);
+    let cfg: f32 = parse_arg(&args, "--cfg")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(4.5);
+    let shift: f32 = parse_arg(&args, "--shift")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(3.0);
+    let seed: u64 = parse_arg(&args, "--seed")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(42);
     let sampler_str = parse_arg(&args, "--sampler").unwrap_or_else(|| "dpmpp_2m".to_string());
     let sampler = SamplerKind::from_str(&sampler_str)?;
     let batched_cfg = !args.iter().any(|a| a == "--no-batch-cfg");
@@ -109,9 +121,8 @@ fn main() -> Result<()> {
         None
     };
     let loras = parse_loras(&args);
-    let out_path = PathBuf::from(
-        parse_arg(&args, "--out").unwrap_or_else(|| "output_test.png".to_string()),
-    );
+    let out_path =
+        PathBuf::from(parse_arg(&args, "--out").unwrap_or_else(|| "output_test.png".to_string()));
 
     #[cfg(feature = "cuda")]
     let (device, dtype) = (Device::new_cuda(0)?, DType::BF16);
@@ -163,13 +174,8 @@ fn main() -> Result<()> {
     } else {
         None
     };
-    let dit = AnimaDiT::from_safetensors_with_options(
-        &dit_path,
-        &loras,
-        &device,
-        dtype,
-        requested_keep,
-    )?;
+    let dit =
+        AnimaDiT::from_safetensors_with_options(&dit_path, &loras, &device, dtype, requested_keep)?;
     if dit.is_streaming_offload() {
         println!(
             "LowVram streaming enabled (Direct-to-CPU): {}/{} blocks GPU-resident",

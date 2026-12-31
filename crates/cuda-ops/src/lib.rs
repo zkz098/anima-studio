@@ -183,12 +183,30 @@ pub fn cfg_dpmpp2m_step_bf16(
     #[cfg(feature = "cuda")]
     {
         cuda_impl::cfg_dpmpp2m_step_bf16(
-            x_inout, v_b, prev_x0_inout, has_prev, batch, cfg, sigma, ratio, corr_coeff,
+            x_inout,
+            v_b,
+            prev_x0_inout,
+            has_prev,
+            batch,
+            cfg,
+            sigma,
+            ratio,
+            corr_coeff,
         )
     }
     #[cfg(not(feature = "cuda"))]
     {
-        let _ = (x_inout, v_b, prev_x0_inout, has_prev, batch, cfg, sigma, ratio, corr_coeff);
+        let _ = (
+            x_inout,
+            v_b,
+            prev_x0_inout,
+            has_prev,
+            batch,
+            cfg,
+            sigma,
+            ratio,
+            corr_coeff,
+        );
         candle_core::bail!("anima-cuda-ops compiled without `cuda` feature")
     }
 }
@@ -393,7 +411,10 @@ pub fn supports_flash_attn(q: &Tensor) -> bool {
 /// Returns true when a `[B, S, H, D]` tensor should dispatch to BSHD Sage2++ / FA2.
 pub fn supports_flash_attn_bshd(q: &Tensor) -> bool {
     cfg!(feature = "cuda")
-        && matches!(selected_attn_backend(), AttnBackend::Sage | AttnBackend::Fa2)
+        && matches!(
+            selected_attn_backend(),
+            AttnBackend::Sage | AttnBackend::Fa2
+        )
         && q.device().is_cuda()
         && q.dtype() == DType::BF16
         && q.rank() == 4
@@ -512,4 +533,3 @@ pub fn flash_attn_fa2_bshd(
         candle_core::bail!("anima-cuda-ops compiled without `cuda` feature")
     }
 }
-

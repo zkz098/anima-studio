@@ -2,6 +2,7 @@ mod dequant;
 mod linear;
 mod loader;
 mod lora;
+mod lora_bypass;
 
 use candle_core::{DType, Device, Tensor};
 
@@ -9,7 +10,7 @@ pub use self::dequant::{
     FP4_E2M1_LUT, dequantize_mxfp8, dequantize_nvfp4, e8m0_to_f32, f32_to_fp8_e4m3,
     fp8_e4m3_to_f32, from_blocked,
 };
-pub use self::linear::{LinearLayer, LoraBypass, NativeQuantWeights};
+pub use self::linear::{LinearLayer, NativeQuantWeights};
 pub use self::loader::{
     load_native_blackwell_weights, load_native_blackwell_weights_ex, tensor_block_index,
 };
@@ -17,6 +18,7 @@ pub use self::lora::{
     apply_lora_patches, load_native_blackwell_weights_with_lora,
     load_native_blackwell_weights_with_lora_ex, load_safetensors_with_quant_and_lora,
 };
+pub use self::lora_bypass::LoraBypass;
 
 /// Slab layout metadata for zero-copy typed GPU ping-pong streaming of offloaded DiT blocks.
 #[derive(Debug, Clone)]

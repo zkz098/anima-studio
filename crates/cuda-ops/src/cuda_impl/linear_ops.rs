@@ -2,10 +2,7 @@ use std::ffi::c_void;
 
 use candle_core::cuda_backend::CudaStorageSlice;
 use candle_core::cuda_backend::cudarc::driver::DevicePtr;
-use candle_core::{
-    CpuStorage, CudaStorage, CustomOp3, DType, Layout, Result,
-    Shape, Tensor, bail,
-};
+use candle_core::{CpuStorage, CudaStorage, CustomOp3, DType, Layout, Result, Shape, Tensor, bail};
 use half::bf16;
 
 use super::ffi::*;
@@ -152,7 +149,6 @@ impl CustomOp3 for Nvfp4LinearOp {
     }
 }
 
-
 pub fn mxfp8_linear(x: &Tensor, w_fp8: &Tensor, w_scale_blocked: &Tensor) -> Result<Tensor> {
     let dims = x.dims();
     let k = dims[dims.len() - 1];
@@ -180,8 +176,11 @@ pub fn nvfp4_linear(
     let k = dims[dims.len() - 1];
     let m: usize = dims[..dims.len() - 1].iter().product();
     let x2 = x.to_dtype(DType::BF16)?.contiguous()?.reshape((m, k))?;
-    let y2 =
-        x2.apply_op3_no_bwd(w_fp4, w_scale_blocked, &Nvfp4LinearOp { scale_2: w_scale_2 })?;
+    let y2 = x2.apply_op3_no_bwd(
+        w_fp4,
+        w_scale_blocked,
+        &Nvfp4LinearOp { scale_2: w_scale_2 },
+    )?;
     let n = y2.dims()[1];
     let mut out_dims = dims[..dims.len() - 1].to_vec();
     out_dims.push(n);
@@ -192,4 +191,3 @@ pub fn nvfp4_linear(
         Ok(out)
     }
 }
-

@@ -19,13 +19,13 @@ impl Wan21LatentFormat {
     pub const TEMPORAL_DOWNSCALE: usize = 4;
 
     pub const LATENTS_MEAN: [f32; 16] = [
-        -0.7571, -0.7089, -0.9113, 0.1075, -0.1745, 0.9653, -0.1517, 1.5508,
-        0.4134, -0.0715, 0.5517, -0.3632, -0.1922, -0.9497, 0.2503, -0.2921,
+        -0.7571, -0.7089, -0.9113, 0.1075, -0.1745, 0.9653, -0.1517, 1.5508, 0.4134, -0.0715,
+        0.5517, -0.3632, -0.1922, -0.9497, 0.2503, -0.2921,
     ];
 
     pub const LATENTS_STD: [f32; 16] = [
-        2.8184, 1.4541, 2.3275, 2.6558, 1.2196, 1.7708, 2.6052, 2.0743,
-        3.2687, 2.1526, 2.8652, 1.5579, 1.6382, 1.1253, 2.8251, 1.9160,
+        2.8184, 1.4541, 2.3275, 2.6558, 1.2196, 1.7708, 2.6052, 2.0743, 3.2687, 2.1526, 2.8652,
+        1.5579, 1.6382, 1.1253, 2.8251, 1.9160,
     ];
 
     pub const RGB_FACTORS: [[f32; 3]; 16] = [
@@ -49,13 +49,20 @@ impl Wan21LatentFormat {
 
     pub const RGB_FACTORS_BIAS: [f32; 3] = [-0.1835, -0.0868, -0.3360];
 
-    fn stats_tensors(&self, device: &Device, dtype: DType, rank: usize) -> Result<(Tensor, Tensor)> {
+    fn stats_tensors(
+        &self,
+        device: &Device,
+        dtype: DType,
+        rank: usize,
+    ) -> Result<(Tensor, Tensor)> {
         let shape: Vec<usize> = match rank {
             5 => vec![1, Self::LATENT_CHANNELS, 1, 1, 1],
             _ => vec![1, Self::LATENT_CHANNELS, 1, 1],
         };
-        let mean = Tensor::from_slice(&Self::LATENTS_MEAN, shape.as_slice(), device)?.to_dtype(dtype)?;
-        let std = Tensor::from_slice(&Self::LATENTS_STD, shape.as_slice(), device)?.to_dtype(dtype)?;
+        let mean =
+            Tensor::from_slice(&Self::LATENTS_MEAN, shape.as_slice(), device)?.to_dtype(dtype)?;
+        let std =
+            Tensor::from_slice(&Self::LATENTS_STD, shape.as_slice(), device)?.to_dtype(dtype)?;
         Ok((mean, std))
     }
 

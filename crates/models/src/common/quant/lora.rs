@@ -101,7 +101,10 @@ fn apply_single_dense_lora_patch(
             format!("{norm_base}.weight"),
             format!("{clean_prefix}.{}.weight", norm_base.replace('_', ".")),
         ];
-        if let Some(target_key) = candidates.iter().find(|k| tensors.contains_key(*k)).cloned()
+        if let Some(target_key) = candidates
+            .iter()
+            .find(|k| tensors.contains_key(*k))
+            .cloned()
             && let Some(orig) = tensors.get(&target_key)
         {
             let delta = (up.matmul(&down)? * scale)?;
@@ -201,7 +204,10 @@ fn merge_dense_lora_weight(
     let Some(orig) = map.get(&dkey) else {
         return Ok(false);
     };
-    let delta = (up.to_dtype(DType::F32)?.matmul(&down.to_dtype(DType::F32)?)? * scale)?;
+    let delta = (up
+        .to_dtype(DType::F32)?
+        .matmul(&down.to_dtype(DType::F32)?)?
+        * scale)?;
     if orig.dims() != delta.dims() {
         return Ok(false);
     }
@@ -389,7 +395,15 @@ pub fn load_safetensors_with_quant_and_lora(
             let rows = w_view.shape()[0];
             let deq = if is_mxfp8 {
                 let cols = w_view.shape()[1];
-                dequantize_mxfp8(w_view.data(), s_view.data(), rows, cols, true, device, dtype)?
+                dequantize_mxfp8(
+                    w_view.data(),
+                    s_view.data(),
+                    rows,
+                    cols,
+                    true,
+                    device,
+                    dtype,
+                )?
             } else {
                 let cols = w_view.shape()[1] * 2;
                 dequantize_nvfp4(

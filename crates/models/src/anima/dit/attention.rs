@@ -1,7 +1,7 @@
-use candle_core::{DType, Device, Result, Tensor};
-use candle_nn::VarBuilder;
 use super::block::load_linear_layer;
 use crate::common::{LinearLayer, NativeQuantWeights, apply_split_half_rope};
+use candle_core::{DType, Device, Result, Tensor};
+use candle_nn::VarBuilder;
 
 pub(super) fn apply_rms_norm(x: &Tensor, weight: &Tensor, eps: f64) -> Result<Tensor> {
     if anima_cuda_ops::cuda_available() && x.device().is_cuda() && x.dtype() == DType::BF16 {
@@ -48,7 +48,6 @@ pub(super) struct DiTAttention {
     pub(super) k_norm_w: Tensor,
     pub(super) output_proj: LinearLayer,
 }
-
 
 impl DiTAttention {
     pub(super) fn new(
@@ -235,9 +234,8 @@ impl DiTAttention {
             && let Some((wqkv, wqkvs)) = qkv_layer.mxfp8_parts()
             && self.can_use_fused_qkv_bshd(x)
         {
-            let qkv = anima_cuda_ops::adaln_mxfp8_linear_packed(
-                x, mod_sum, wqkv, wqkvs, 1e-6, &[b, sq],
-            )?;
+            let qkv =
+                anima_cuda_ops::adaln_mxfp8_linear_packed(x, mod_sum, wqkv, wqkvs, 1e-6, &[b, sq])?;
             return self.run_fused_qkv_attn_bshd(&qkv, rope, b, sq);
         }
 
@@ -263,11 +261,18 @@ impl DiTAttention {
             return Ok(None);
         }
         let qkv = qkv_layer.forward(sa_in)?; // [B, S, 3*inner]
-        Ok(Some(self.run_fused_qkv_attn_bshd(&qkv, rope, b_sq.0, b_sq.1)?))
+        Ok(Some(
+            self.run_fused_qkv_attn_bshd(&qkv, rope, b_sq.0, b_sq.1)?,
+        ))
     }
 
     pub(super) fn precompute_kv_bshd(&self, ctx: &Tensor) -> Result<(Tensor, Tensor)> {
-        let QkvProj::Separate { k: k_proj, v: v_proj, .. } = &self.qkv else {
+        let QkvProj::Separate {
+            k: k_proj,
+            v: v_proj,
+            ..
+        } = &self.qkv
+        else {
             candle_core::bail!("precompute_kv_bshd called on fused self-attn QKV layer");
         };
         let (b, sk, _) = ctx.dims3()?;
@@ -283,8 +288,17 @@ impl DiTAttention {
 
     /// Minimal cross-attention KV precomputation for CPU-offloaded blocks:
     /// uploads ONLY `k_proj`, `v_proj`, and `k_norm_w` (skipping `q_proj` and `output_proj`).
-    pub(super) fn precompute_kv_bshd_from_cpu(&self, ctx: &Tensor, gpu: &Device) -> Result<(Tensor, Tensor)> {
-        let QkvProj::Separate { k: k_proj, v: v_proj, .. } = &self.qkv else {
+    pub(super) fn precompute_kv_bshd_from_cpu(
+        &self,
+        ctx: &Tensor,
+        gpu: &Device,
+    ) -> Result<(Tensor, Tensor)> {
+        let QkvProj::Separate {
+            k: k_proj,
+            v: v_proj,
+            ..
+        } = &self.qkv
+        else {
             candle_core::bail!("precompute_kv_bshd_from_cpu called on fused self-attn QKV layer");
         };
         let k_gpu = k_proj.clone_to_device(gpu)?;
@@ -317,23 +331,35 @@ impl DiTAttention {
             && let Some((wqkv, wqkvs, s2qkv)) = qkv_layer.nvfp4_parts()
         {
             let qkv = anima_cuda_ops::adaln_nvfp4_linear_packed(
-                x, mod_sum, wqkv, wqkvs, s2qkv, 1e-6, &[b, sq],
+                x,
+                mod_sum,
+                wqkv,
+                wqkvs,
+                s2qkv,
+                1e-6,
+                &[b, sq],
             )?; // [B, S, 3*inner]
             if self.can_use_fused_qkv_bshd(x) {
                 return self.run_fused_qkv_attn_bshd(&qkv, rope, b, sq);
             }
-            let q_bshd = qkv
-                .narrow(2, 0, inner)?
-                .contiguous()?
-                .reshape((b, sq, self.n_heads, self.head_dim))?;
-            let k_bshd = qkv
-                .narrow(2, inner, inner)?
-                .contiguous()?
-                .reshape((b, sq, self.n_heads, self.head_dim))?;
-            let v_bshd = qkv
-                .narrow(2, 2 * inner, inner)?
-                .contiguous()?
-                .reshape((b, sq, self.n_heads, self.head_dim))?;
+            let q_bshd = qkv.narrow(2, 0, inner)?.contiguous()?.reshape((
+                b,
+                sq,
+                self.n_heads,
+                self.head_dim,
+            ))?;
+            let k_bshd = qkv.narrow(2, inner, inner)?.contiguous()?.reshape((
+                b,
+                sq,
+                self.n_heads,
+                self.head_dim,
+            ))?;
+            let v_bshd = qkv.narrow(2, 2 * inner, inner)?.contiguous()?.reshape((
+                b,
+                sq,
+                self.n_heads,
+                self.head_dim,
+            ))?;
             let v = v_bshd.transpose(1, 2)?.contiguous()?;
             let mut q = apply_rms_norm(&q_bshd, &self.q_norm_w, 1e-6)?
                 .transpose(1, 2)?
@@ -421,7 +447,6 @@ impl DiTAttention {
         self.output_proj.forward(&out)
     }
 
-
     pub(super) fn resolve_q_and_fused_kv(
         &self,
         x: &Tensor,
@@ -435,18 +460,24 @@ impl DiTAttention {
         match (&self.qkv, q_override) {
             (QkvProj::Fused(qkv_layer), None) if cached_kv.is_none() => {
                 let qkv = qkv_layer.forward(x)?;
-                let q = qkv
-                    .narrow(2, 0, inner)?
-                    .contiguous()?
-                    .reshape((b, sq, self.n_heads, self.head_dim))?;
-                let k = qkv
-                    .narrow(2, inner, inner)?
-                    .contiguous()?
-                    .reshape((b, sk, self.n_heads, self.head_dim))?;
-                let v = qkv
-                    .narrow(2, 2 * inner, inner)?
-                    .contiguous()?
-                    .reshape((b, sk, self.n_heads, self.head_dim))?;
+                let q = qkv.narrow(2, 0, inner)?.contiguous()?.reshape((
+                    b,
+                    sq,
+                    self.n_heads,
+                    self.head_dim,
+                ))?;
+                let k = qkv.narrow(2, inner, inner)?.contiguous()?.reshape((
+                    b,
+                    sk,
+                    self.n_heads,
+                    self.head_dim,
+                ))?;
+                let v = qkv.narrow(2, 2 * inner, inner)?.contiguous()?.reshape((
+                    b,
+                    sk,
+                    self.n_heads,
+                    self.head_dim,
+                ))?;
                 Ok((q, Some((k, v))))
             }
             (_, Some(q_pre)) => Ok((q_pre.reshape((b, sq, self.n_heads, self.head_dim))?, None)),
@@ -518,10 +549,26 @@ impl DiTAttention {
             {
                 (
                     anima_cuda_ops::fused_rmsnorm_rope_3d_bshd_bf16(
-                        &q, &self.q_norm_w, cos, sin, self.n_heads, self.head_dim, inner, 0, 1e-6,
+                        &q,
+                        &self.q_norm_w,
+                        cos,
+                        sin,
+                        self.n_heads,
+                        self.head_dim,
+                        inner,
+                        0,
+                        1e-6,
                     )?,
                     anima_cuda_ops::fused_rmsnorm_rope_3d_bshd_bf16(
-                        &k, &self.k_norm_w, cos, sin, self.n_heads, self.head_dim, inner, 0, 1e-6,
+                        &k,
+                        &self.k_norm_w,
+                        cos,
+                        sin,
+                        self.n_heads,
+                        self.head_dim,
+                        inner,
+                        0,
+                        1e-6,
                     )?,
                 )
             } else {
@@ -575,10 +622,10 @@ impl DiTAttention {
             let attn = candle_nn::ops::softmax_last_dim(&attn)?;
             attn.matmul(&v)?
         };
-        let out = out
-            .transpose(1, 2)?
-            .contiguous()?
-            .reshape((b, sq, self.n_heads * self.head_dim))?;
+        let out =
+            out.transpose(1, 2)?
+                .contiguous()?
+                .reshape((b, sq, self.n_heads * self.head_dim))?;
         self.output_proj.forward(&out)
     }
 
@@ -602,7 +649,8 @@ impl DiTAttention {
 
         // Zero-transpose [B, S, H, D] fast path for Official FlashAttention-2 / Sage2++ on CUDA BF16.
         if anima_cuda_ops::supports_flash_attn_bshd(&q) {
-            return self.forward_bshd_flash_attn(q, ctx, fused_kv, cached_kv, rope, b, sq, sk, scale);
+            return self
+                .forward_bshd_flash_attn(q, ctx, fused_kv, cached_kv, rope, b, sq, sk, scale);
         }
         self.forward_sdpa_fallback(q, ctx, fused_kv, cached_kv, rope, b, sq, sk, scale)
     }

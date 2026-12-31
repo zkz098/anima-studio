@@ -3,8 +3,8 @@ use std::ffi::c_void;
 use candle_core::cuda_backend::CudaStorageSlice;
 use candle_core::cuda_backend::cudarc::driver::DevicePtr;
 use candle_core::{
-    CpuStorage, CudaStorage, CustomOp1, CustomOp2, CustomOp3, DType, Layout, Result,
-    Shape, Storage, Tensor, bail,
+    CpuStorage, CudaStorage, CustomOp1, CustomOp2, CustomOp3, DType, Layout, Result, Shape,
+    Storage, Tensor, bail,
 };
 use half::bf16;
 
@@ -348,7 +348,6 @@ pub fn adaln_nvfp4_qkv_packed(
     Ok((q, k_t, v))
 }
 
-
 struct RescaleFp8E4m3Op {
     ratio: f32,
 }
@@ -395,9 +394,11 @@ impl CustomOp1 for RescaleFp8E4m3Op {
 
 pub fn rescale_fp8_e4m3_u8(x: &Tensor, ratio: f32) -> Result<Tensor> {
     if x.dtype() != DType::U8 {
-        bail!("rescale_fp8_e4m3_u8 expected U8 tensor, got {:?}", x.dtype());
+        bail!(
+            "rescale_fp8_e4m3_u8 expected U8 tensor, got {:?}",
+            x.dtype()
+        );
     }
     let x = x.contiguous()?;
     x.apply_op1_no_bwd(&RescaleFp8E4m3Op { ratio })
 }
-

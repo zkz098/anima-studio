@@ -2,10 +2,7 @@ use std::ffi::c_void;
 
 use candle_core::cuda_backend::CudaStorageSlice;
 use candle_core::cuda_backend::cudarc::driver::DevicePtr;
-use candle_core::{
-    CudaStorage, DType, Result,
-    Shape, Storage, Tensor, bail,
-};
+use candle_core::{CudaStorage, DType, Result, Shape, Storage, Tensor, bail};
 use half::bf16;
 
 use super::ffi::*;
@@ -13,7 +10,10 @@ use super::{bf16_ptr, u8_ptr};
 
 pub fn copy_broadcast_b2_bf16(dst_b2: &Tensor, src_b1: &Tensor) -> Result<()> {
     let n_elems = src_b1.elem_count();
-    if dst_b2.elem_count() != 2 * n_elems || dst_b2.dtype() != DType::BF16 || src_b1.dtype() != DType::BF16 {
+    if dst_b2.elem_count() != 2 * n_elems
+        || dst_b2.dtype() != DType::BF16
+        || src_b1.dtype() != DType::BF16
+    {
         bail!("copy_broadcast_b2_bf16 shape/dtype mismatch");
     }
     let src = src_b1.contiguous()?;
@@ -327,7 +327,6 @@ pub fn nvfp4_linear_add_inplace(
     Ok(())
 }
 
-
 pub fn copy_tensor_inplace(dst: &Tensor, src: &Tensor) -> Result<()> {
     if dst.shape() != src.shape() || dst.dtype() != src.dtype() {
         bail!(
@@ -386,4 +385,3 @@ pub fn copy_tensor_inplace(dst: &Tensor, src: &Tensor) -> Result<()> {
     }
     Ok(())
 }
-

@@ -157,8 +157,12 @@ impl AnimaTokenizer {
         qwen.with_decoder(Some(ByteLevel::new(false, false, false)));
 
         let t5_path = te_dir.join("t5_tokenizer").join("tokenizer.json");
-        let t5 = Tokenizer::from_file(&t5_path)
-            .map_err(|e| anyhow::anyhow!("failed to load T5XXL tokenizer from {}: {e}", t5_path.display()))?;
+        let t5 = Tokenizer::from_file(&t5_path).map_err(|e| {
+            anyhow::anyhow!(
+                "failed to load T5XXL tokenizer from {}: {e}",
+                t5_path.display()
+            )
+        })?;
 
         Ok(Self { qwen, t5 })
     }
@@ -336,10 +340,10 @@ impl Qwen3Attention {
             let attn = candle_nn::ops::softmax_last_dim(&attn)?;
             attn.matmul(&v)?
         };
-        let out = out
-            .transpose(1, 2)?
-            .contiguous()?
-            .reshape((b, s, self.n_heads * self.head_dim))?;
+        let out =
+            out.transpose(1, 2)?
+                .contiguous()?
+                .reshape((b, s, self.n_heads * self.head_dim))?;
         self.o_proj.forward(&out)
     }
 }
@@ -497,8 +501,8 @@ impl Qwen3TextEncoder {
         let embeds = self.forward_ids(&q_tensor)?;
 
         let t5_ids_t = Tensor::from_vec(t5_ids, (1, t_len), &self.device)?;
-        let t5_weights_t = Tensor::from_vec(t5_weights, (1, t_len, 1), &self.device)?
-            .to_dtype(embeds.dtype())?;
+        let t5_weights_t =
+            Tensor::from_vec(t5_weights, (1, t_len, 1), &self.device)?.to_dtype(embeds.dtype())?;
 
         let mut entry = ConditioningEntry::new(embeds);
         entry.t5xxl_ids = Some(t5_ids_t);
@@ -558,8 +562,10 @@ impl Offloadable for Qwen3TextEncoder {
                     + linear_bytes(&l.self_attn.k_proj)
                     + linear_bytes(&l.self_attn.v_proj)
                     + linear_bytes(&l.self_attn.o_proj)
-                    + l.self_attn.q_norm_w.elem_count() * l.self_attn.q_norm_w.dtype().size_in_bytes()
-                    + l.self_attn.k_norm_w.elem_count() * l.self_attn.k_norm_w.dtype().size_in_bytes()
+                    + l.self_attn.q_norm_w.elem_count()
+                        * l.self_attn.q_norm_w.dtype().size_in_bytes()
+                    + l.self_attn.k_norm_w.elem_count()
+                        * l.self_attn.k_norm_w.dtype().size_in_bytes()
                     + linear_bytes(&l.mlp.gate_proj)
                     + linear_bytes(&l.mlp.up_proj)
                     + linear_bytes(&l.mlp.down_proj)

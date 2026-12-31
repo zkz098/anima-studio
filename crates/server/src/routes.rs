@@ -41,20 +41,12 @@ pub async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
 }
 
 pub async fn node_defs(State(state): State<AppState>) -> Json<Vec<NodeSchema>> {
-    let schemas = state
-        .schemas
-        .lock()
-        .map(|s| s.clone())
-        .unwrap_or_default();
+    let schemas = state.schemas.lock().map(|s| s.clone()).unwrap_or_default();
     Json(schemas)
 }
 
 pub async fn list_models(State(state): State<AppState>) -> Json<Vec<ModelInfo>> {
-    let models = state
-        .models
-        .lock()
-        .map(|m| m.clone())
-        .unwrap_or_default();
+    let models = state.models.lock().map(|m| m.clone()).unwrap_or_default();
     Json(models)
 }
 
@@ -97,10 +89,7 @@ pub async fn cancel_workflow(State(state): State<AppState>) -> Json<CancelRespon
     Json(CancelResponse { cancelled })
 }
 
-pub async fn ws_handler(
-    ws: WebSocketUpgrade,
-    State(state): State<AppState>,
-) -> impl IntoResponse {
+pub async fn ws_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> impl IntoResponse {
     ws.on_upgrade(move |socket| handle_socket(socket, state))
 }
 

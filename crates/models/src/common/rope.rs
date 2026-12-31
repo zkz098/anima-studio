@@ -15,7 +15,8 @@ pub fn rotate_half(x: &Tensor) -> Result<Tensor> {
 pub fn apply_rotary_pos_emb(x: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
     let cos = cos.unsqueeze(1)?;
     let sin = sin.unsqueeze(1)?;
-    x.broadcast_mul(&cos)?.broadcast_add(&rotate_half(x)?.broadcast_mul(&sin)?)
+    x.broadcast_mul(&cos)?
+        .broadcast_add(&rotate_half(x)?.broadcast_mul(&sin)?)
 }
 
 /// 1D RoPE table generator matching `RotaryEmbedding` in `comfy/ldm/anima/model.py`.
@@ -34,7 +35,13 @@ impl RotaryEmbedding1D {
     }
 
     /// Returns `(cos, sin)` each of shape `[batch, seq_len, head_dim]` in `dtype`.
-    pub fn forward(&self, batch: usize, seq_len: usize, device: &Device, dtype: DType) -> Result<(Tensor, Tensor)> {
+    pub fn forward(
+        &self,
+        batch: usize,
+        seq_len: usize,
+        device: &Device,
+        dtype: DType,
+    ) -> Result<(Tensor, Tensor)> {
         let half = self.head_dim / 2;
         let mut inv_freq = Vec::with_capacity(half);
         for i in 0..half {
@@ -46,8 +53,14 @@ impl RotaryEmbedding1D {
         let pos = Tensor::from_vec(pos, (1, 1, seq_len), device)?;
         let freqs = inv_freq.broadcast_mul(&pos)?.transpose(1, 2)?; // [1, seq_len, half]
         let emb = Tensor::cat(&[&freqs, &freqs], 2)?; // [1, seq_len, head_dim]
-        let cos = emb.cos()?.expand((batch, seq_len, self.head_dim))?.to_dtype(dtype)?;
-        let sin = emb.sin()?.expand((batch, seq_len, self.head_dim))?.to_dtype(dtype)?;
+        let cos = emb
+            .cos()?
+            .expand((batch, seq_len, self.head_dim))?
+            .to_dtype(dtype)?;
+        let sin = emb
+            .sin()?
+            .expand((batch, seq_len, self.head_dim))?
+            .to_dtype(dtype)?;
         Ok((cos, sin))
     }
 }
@@ -167,13 +180,16 @@ impl VideoRopePosition3DEmb {
             }
         }
 
-        let cos = Tensor::from_vec(cos_vals, (1, 1, seq_len, self.head_dim), device)?.to_dtype(dtype)?;
-        let sin = Tensor::from_vec(sin_vals, (1, 1, seq_len, self.head_dim), device)?.to_dtype(dtype)?;
+        let cos =
+            Tensor::from_vec(cos_vals, (1, 1, seq_len, self.head_dim), device)?.to_dtype(dtype)?;
+        let sin =
+            Tensor::from_vec(sin_vals, (1, 1, seq_len, self.head_dim), device)?.to_dtype(dtype)?;
         Ok((cos, sin))
     }
 }
 
 /// Apply split-half 3D RoPE to `q`/`k` shaped `[B, H, S, D]` with `cos`/`sin` shaped `[1, 1, S, D]`.
 pub fn apply_split_half_rope(x: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
-    x.broadcast_mul(cos)?.broadcast_add(&rotate_half(x)?.broadcast_mul(sin)?)
+    x.broadcast_mul(cos)?
+        .broadcast_add(&rotate_half(x)?.broadcast_mul(sin)?)
 }

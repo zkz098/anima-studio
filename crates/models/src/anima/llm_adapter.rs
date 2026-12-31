@@ -1,5 +1,7 @@
 use candle_core::{DType, Result, Tensor};
-use candle_nn::{Embedding, Linear, Module, RmsNorm, VarBuilder, embedding, linear, linear_no_bias, rms_norm};
+use candle_nn::{
+    Embedding, Linear, Module, RmsNorm, VarBuilder, embedding, linear, linear_no_bias, rms_norm,
+};
 
 use crate::common::{RotaryEmbedding1D, apply_rotary_pos_emb};
 
@@ -152,10 +154,7 @@ impl AdapterAttention {
             let attn = candle_nn::ops::softmax_last_dim(&attn)?;
             attn.matmul(&v)?
         };
-        let out = out
-            .transpose(1, 2)?
-            .contiguous()?
-            .reshape((b, sq, inner))?;
+        let out = out.transpose(1, 2)?.contiguous()?.reshape((b, sq, inner))?;
         self.o_proj.forward(&out)
     }
 }
@@ -273,12 +272,19 @@ impl LLMAdapter {
         })
     }
 
-    pub fn forward(&self, source_hidden_states: &Tensor, target_input_ids: &Tensor) -> Result<Tensor> {
+    pub fn forward(
+        &self,
+        source_hidden_states: &Tensor,
+        target_input_ids: &Tensor,
+    ) -> Result<Tensor> {
         let (b, sq) = target_input_ids.dims2()?;
         let (_, sk, _) = source_hidden_states.dims3()?;
         let compute_dtype = source_hidden_states.dtype();
 
-        let mut x = self.embed.forward(target_input_ids)?.to_dtype(compute_dtype)?;
+        let mut x = self
+            .embed
+            .forward(target_input_ids)?
+            .to_dtype(compute_dtype)?;
         if let Some(in_proj) = &self.in_proj {
             x = in_proj.forward(&x)?;
         }
@@ -317,11 +323,7 @@ impl LLMAdapter {
 
         let (b, s, d) = out.dims3()?;
         if s < self.cfg.pad_to_len {
-            let pad = Tensor::zeros(
-                (b, self.cfg.pad_to_len - s, d),
-                out.dtype(),
-                out.device(),
-            )?;
+            let pad = Tensor::zeros((b, self.cfg.pad_to_len - s, d), out.dtype(), out.device())?;
             out = Tensor::cat(&[&out, &pad], 1)?;
         }
         Ok(out)

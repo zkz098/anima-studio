@@ -1,5 +1,6 @@
 mod attention;
 mod block;
+mod final_layer;
 mod loader;
 mod offload;
 
@@ -8,7 +9,8 @@ use anima_weights::AnimaModelMeta;
 use candle_core::{DType, Device, Result, Tensor};
 use candle_nn::{Linear, Module, RmsNorm};
 
-use self::block::{DiTBlock, FinalLayer, TimestepEmbedding, apply_linear_nd};
+use self::block::{DiTBlock, TimestepEmbedding, apply_linear_nd};
+use self::final_layer::FinalLayer;
 use self::offload::{OffloadBlock, alloc_uninit_slab};
 use crate::anima::llm_adapter::{LLMAdapter, LLMAdapterConfig};
 use crate::common::VideoRopePosition3DEmb;
@@ -105,7 +107,6 @@ impl DiTRunCache {
     }
 }
 
-
 /// Candle port of `Anima(MiniTrainDIT)` from ComfyUI.
 #[derive(Debug, Clone)]
 pub struct AnimaDiT {
@@ -126,7 +127,6 @@ pub struct AnimaDiT {
     resident_blocks: usize,
     compute_device: Device,
 }
-
 
 #[allow(clippy::too_many_arguments)]
 fn run_block_step(
@@ -218,7 +218,13 @@ impl AnimaDiT {
         Ok((emb, tp, hp, wp))
     }
 
-    fn unpatchify(&self, x: &Tensor, orig_t: usize, orig_h: usize, orig_w: usize) -> Result<Tensor> {
+    fn unpatchify(
+        &self,
+        x: &Tensor,
+        orig_t: usize,
+        orig_h: usize,
+        orig_w: usize,
+    ) -> Result<Tensor> {
         let (b, tp, hp, wp, _) = x.dims5()?;
         let pt = self.cfg.patch_temporal;
         let ps = self.cfg.patch_spatial;
@@ -260,7 +266,11 @@ impl AnimaDiT {
             .pos_embedder
             .generate_cos_sin(tp, hp, wp, fps, device, dtype)?;
         let padding_mask = if self.cfg.concat_padding_mask {
-            Some(Tensor::zeros((batch, 1, orig_t, orig_h, orig_w), dtype, device)?)
+            Some(Tensor::zeros(
+                (batch, 1, orig_t, orig_h, orig_w),
+                dtype,
+                device,
+            )?)
         } else {
             None
         };
@@ -523,11 +533,25 @@ impl AnimaDiT {
         let n_offload = self.blocks.len() - split;
         if !self.offload_blocks.is_empty() && self.offload_blocks.len() == n_offload {
             return self.forward_body_packed_offload(
-                hidden, pending, split, use_cuda_fused, t_emb_silu, adaln_lora, crossattn_emb, cache,
+                hidden,
+                pending,
+                split,
+                use_cuda_fused,
+                t_emb_silu,
+                adaln_lora,
+                crossattn_emb,
+                cache,
             );
         }
         self.forward_body_direct_offload(
-            hidden, pending, split, use_cuda_fused, t_emb_silu, adaln_lora, crossattn_emb, cache,
+            hidden,
+            pending,
+            split,
+            use_cuda_fused,
+            t_emb_silu,
+            adaln_lora,
+            crossattn_emb,
+            cache,
         )
     }
 
@@ -543,9 +567,9 @@ impl AnimaDiT {
         orig_h: usize,
         orig_w: usize,
     ) -> Result<Tensor> {
-        let out = self
-            .final_layer
-            .forward(&h_last.to_dtype(compute_dtype)?, t_emb_silu, adaln_lora)?;
+        let out =
+            self.final_layer
+                .forward(&h_last.to_dtype(compute_dtype)?, t_emb_silu, adaln_lora)?;
         self.unpatchify(&out, orig_t, orig_h, orig_w)
     }
 
@@ -610,7 +634,6 @@ impl AnimaDiT {
     pub fn config(&self) -> &AnimaConfig {
         &self.cfg
     }
-
 }
 
 impl DenoiserModel for AnimaDiT {
@@ -644,10 +667,6 @@ impl DenoiserModel for AnimaDiT {
             entry.t5xxl_weights.as_ref(),
             None,
         )?;
-        if was_4d {
-            Ok(out.squeeze(2)?)
-        } else {
-            Ok(out)
-        }
+        if was_4d { Ok(out.squeeze(2)?) } else { Ok(out) }
     }
 }

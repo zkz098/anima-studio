@@ -605,7 +605,11 @@ impl FusedStepState {
                 } else {
                     0.0
                 };
-                let ratio = if sigma > 1e-6 { sigma_next / sigma } else { 0.0 };
+                let ratio = if sigma > 1e-6 {
+                    sigma_next / sigma
+                } else {
+                    0.0
+                };
                 anima_cuda_ops::cfg_dpmpp2m_step_bf16(
                     x, v, prev_x0, use_corr, batch, cfg, sigma, ratio, corr,
                 )?;
@@ -672,7 +676,11 @@ where
                 &x,
                 sigma,
                 &state.pos_ctx,
-                if use_cfg { state.neg_ctx.as_ref() } else { None },
+                if use_cfg {
+                    state.neg_ctx.as_ref()
+                } else {
+                    None
+                },
                 state.opts.cfg,
                 state.opts.batched_cfg,
                 state.device,

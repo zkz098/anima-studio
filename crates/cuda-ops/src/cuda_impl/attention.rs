@@ -2,14 +2,11 @@ use std::ffi::c_void;
 
 use candle_core::cuda_backend::CudaStorageSlice;
 use candle_core::cuda_backend::cudarc::driver::DevicePtr;
-use candle_core::{
-    CpuStorage, CudaStorage, CustomOp3, Layout, Result,
-    Shape, Tensor, bail,
-};
+use candle_core::{CpuStorage, CudaStorage, CustomOp3, Layout, Result, Shape, Tensor, bail};
 use half::bf16;
 
-use super::ffi::*;
 use super::bf16_ptr;
+use super::ffi::*;
 
 struct FlashAttnOp {
     scale: f32,
@@ -191,7 +188,10 @@ impl CustomOp3 for Fa2AttnOp {
             }
         };
         if rc != 0 {
-            bail!("anima_fa2_bf16 failed with error code {rc} (D={d}, causal={})", self.is_causal);
+            bail!(
+                "anima_fa2_bf16 failed with error code {rc} (D={d}, causal={})",
+                self.is_causal
+            );
         }
 
         let out_storage = CudaStorage {
@@ -214,7 +214,6 @@ pub fn flash_attn_fa2_bf16(
     let v = v.contiguous()?;
     q.apply_op3_no_bwd(&k, &v, &Fa2AttnOp { scale, is_causal })
 }
-
 
 pub fn flash_attn_bf16(
     q: &Tensor,
@@ -344,7 +343,6 @@ pub fn flash_attn_fa2_bshd(
     let v = v.contiguous()?;
     q.apply_op3_no_bwd(&k, &v, &Fa2BshdAttnOp { scale, is_causal })
 }
-
 
 struct Fa2BshdStridedVAttnOp {
     v_row_stride: usize,
@@ -476,7 +474,6 @@ pub fn flash_attn_fa2_bshd_strided_v(
     )
 }
 
-
 struct Sage2ppBshdAttnOp {
     v_row_stride: usize,
     v_col_offset: usize,
@@ -583,7 +580,6 @@ pub fn sage2pp_bshd_bf16(
         },
     )
 }
-
 
 pub fn sage2pp_bshd_strided_v_bf16(
     q: &Tensor,

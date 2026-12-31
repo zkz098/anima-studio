@@ -16,11 +16,7 @@ pub fn fused_rmsnorm_bf16(x: &Tensor, weight: &Tensor, eps: f32) -> Result<Tenso
     }
 }
 
-pub fn fused_channel_rmsnorm_bf16(
-    x: &Tensor,
-    gamma: &Tensor,
-    apply_silu: bool,
-) -> Result<Tensor> {
+pub fn fused_channel_rmsnorm_bf16(x: &Tensor, gamma: &Tensor, apply_silu: bool) -> Result<Tensor> {
     #[cfg(feature = "cuda")]
     {
         cuda_impl::fused_channel_rmsnorm_bf16(x, gamma, apply_silu)
@@ -41,9 +37,7 @@ pub fn residual_gate_adaln_layernorm_packed_bf16(
 ) -> Result<(Tensor, Tensor)> {
     #[cfg(feature = "cuda")]
     {
-        cuda_impl::residual_gate_adaln_layernorm_packed_bf16(
-            x, y, mod_prev, mod_next, eps,
-        )
+        cuda_impl::residual_gate_adaln_layernorm_packed_bf16(x, y, mod_prev, mod_next, eps)
     }
     #[cfg(not(feature = "cuda"))]
     {
@@ -292,11 +286,7 @@ pub fn vae_attn_d384_qkv_bf16(qkv: &Tensor, scale: f32) -> Result<Tensor> {
     }
 }
 
-pub fn gelu_mxfp8_linear(
-    x: &Tensor,
-    w_fp8: &Tensor,
-    w_scale_blocked: &Tensor,
-) -> Result<Tensor> {
+pub fn gelu_mxfp8_linear(x: &Tensor, w_fp8: &Tensor, w_scale_blocked: &Tensor) -> Result<Tensor> {
     #[cfg(feature = "cuda")]
     {
         cuda_impl::gelu_mxfp8_linear(x, w_fp8, w_scale_blocked)
@@ -318,14 +308,7 @@ pub fn adaln_mxfp8_linear_packed(
 ) -> Result<Tensor> {
     #[cfg(feature = "cuda")]
     {
-        cuda_impl::adaln_mxfp8_linear_packed(
-            x,
-            mod_sum,
-            w_fp8,
-            w_scale_blocked,
-            eps,
-            leading_dims,
-        )
+        cuda_impl::adaln_mxfp8_linear_packed(x, mod_sum, w_fp8, w_scale_blocked, eps, leading_dims)
     }
     #[cfg(not(feature = "cuda"))]
     {
@@ -391,11 +374,7 @@ pub fn fused_adaln_layernorm_bf16(
     }
 }
 
-pub fn fused_adaln_layernorm_packed_bf16(
-    x: &Tensor,
-    mod_sum: &Tensor,
-    eps: f32,
-) -> Result<Tensor> {
+pub fn fused_adaln_layernorm_packed_bf16(x: &Tensor, mod_sum: &Tensor, eps: f32) -> Result<Tensor> {
     #[cfg(feature = "cuda")]
     {
         cuda_impl::fused_adaln_layernorm_packed_bf16(x, mod_sum, eps)
@@ -431,11 +410,7 @@ pub fn fused_residual_gate_bf16(x: &Tensor, y: &Tensor, gate: &Tensor) -> Result
     }
 }
 
-pub fn fused_residual_gate_packed_bf16(
-    x: &Tensor,
-    y: &Tensor,
-    mod_sum: &Tensor,
-) -> Result<Tensor> {
+pub fn fused_residual_gate_packed_bf16(x: &Tensor, y: &Tensor, mod_sum: &Tensor) -> Result<Tensor> {
     #[cfg(feature = "cuda")]
     {
         cuda_impl::fused_residual_gate_packed_bf16(x, y, mod_sum)
@@ -586,7 +561,16 @@ pub fn adaln_nvfp4_linear(
     }
     #[cfg(not(feature = "cuda"))]
     {
-        let _ = (x, scale, shift, w_fp4, w_scale_blocked, w_scale_2, eps, leading_dims);
+        let _ = (
+            x,
+            scale,
+            shift,
+            w_fp4,
+            w_scale_blocked,
+            w_scale_2,
+            eps,
+            leading_dims,
+        );
         candle_core::bail!("anima-cuda-ops compiled without `cuda` feature")
     }
 }
@@ -615,7 +599,15 @@ pub fn adaln_nvfp4_linear_packed(
     }
     #[cfg(not(feature = "cuda"))]
     {
-        let _ = (x, mod_sum, w_fp4, w_scale_blocked, w_scale_2, eps, leading_dims);
+        let _ = (
+            x,
+            mod_sum,
+            w_fp4,
+            w_scale_blocked,
+            w_scale_2,
+            eps,
+            leading_dims,
+        );
         candle_core::bail!("anima-cuda-ops compiled without `cuda` feature")
     }
 }
@@ -646,7 +638,9 @@ pub fn adaln_nvfp4_qkv(
     }
     #[cfg(not(feature = "cuda"))]
     {
-        let _ = (x, scale, shift, wq, wqs, s2q, wk, wks, s2k, wv, wvs, s2v, eps, b, sq);
+        let _ = (
+            x, scale, shift, wq, wqs, s2q, wk, wks, s2k, wv, wvs, s2v, eps, b, sq,
+        );
         candle_core::bail!("anima-cuda-ops compiled without `cuda` feature")
     }
 }
@@ -676,8 +670,9 @@ pub fn adaln_nvfp4_qkv_packed(
     }
     #[cfg(not(feature = "cuda"))]
     {
-        let _ = (x, mod_sum, wq, wqs, s2q, wk, wks, s2k, wv, wvs, s2v, eps, b, sq);
+        let _ = (
+            x, mod_sum, wq, wqs, s2q, wk, wks, s2k, wv, wvs, s2v, eps, b, sq,
+        );
         candle_core::bail!("anima-cuda-ops compiled without `cuda` feature")
     }
 }
-

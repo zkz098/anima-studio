@@ -186,7 +186,11 @@ pub(super) fn st_dtype_to_candle(dt: StDtype) -> Option<DType> {
     }
 }
 
-pub(super) fn view_to_tensor(view: &safetensors::tensor::TensorView<'_>, device: &Device, target_dtype: DType) -> Result<Tensor> {
+pub(super) fn view_to_tensor(
+    view: &safetensors::tensor::TensorView<'_>,
+    device: &Device,
+    target_dtype: DType,
+) -> Result<Tensor> {
     let dt = st_dtype_to_candle(view.dtype())
         .with_context(|| format!("unsupported safetensors dtype {:?}", view.dtype()))?;
     let t = Tensor::from_raw_buffer(view.data(), dt, view.shape(), device)?;

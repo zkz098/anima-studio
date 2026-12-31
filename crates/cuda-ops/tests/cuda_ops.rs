@@ -105,7 +105,10 @@ fn wmma_flash_attn_matches_sdpa_and_bench_4096() -> Result<()> {
         .to_vec1::<f32>()?;
     let cos_fa2_wmma = cosine_sim(&fa2_out, &wmma_out);
     println!("Official FA2 vs WMMA [2, 16, 4096, 128]: cos={cos_fa2_wmma:.6}");
-    assert!(cos_fa2_wmma > 0.9999, "FA2 vs WMMA mismatch: {cos_fa2_wmma}");
+    assert!(
+        cos_fa2_wmma > 0.9999,
+        "FA2 vs WMMA mismatch: {cos_fa2_wmma}"
+    );
 
     // Warmup Official FA2
     let _ = flash_attn_fa2(&q, &k, &v, scale, false)?;
@@ -155,7 +158,10 @@ fn wmma_flash_attn_matches_sdpa_and_bench_4096() -> Result<()> {
         .to_vec1::<f32>()?;
     let cos_sage_fa2 = cosine_sim(&sage_out, &fa2_out);
     println!("Sage2++ vs Official FA2 [2, 16, 4096, 128]: cos={cos_sage_fa2:.6}");
-    assert!(cos_sage_fa2 > 0.99, "Sage2++ vs FA2 mismatch: {cos_sage_fa2}");
+    assert!(
+        cos_sage_fa2 > 0.99,
+        "Sage2++ vs FA2 mismatch: {cos_sage_fa2}"
+    );
 
     // Warmup SageAttention 2++
     let _ = sage2pp_bshd_bf16(&q_bshd, &k_bshd, &v_bshd, scale, false)?;
@@ -198,7 +204,10 @@ fn cuda_graph_capture_and_replay() -> Result<()> {
     launch_cuda_graph(&graph, &dev)?;
     dev.synchronize()?;
 
-    let got = y_out.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+    let got = y_out
+        .to_dtype(DType::F32)?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
     let expected = new_x
         .matmul(&w)?
         .to_dtype(DType::F32)?
@@ -213,9 +222,15 @@ fn cuda_graph_capture_and_replay() -> Result<()> {
 #[test]
 fn real_blackwell_mxfp8_and_nvfp4_linear_accuracy() -> Result<()> {
     let _nvfp4_guard = lock_nvfp4_test();
-    let bf_path = Path::new("/home/zkz098/ComfyUI/models/diffusion_models/MiaoMiao RealSkin _Anima2.9b_v1_n.safetensors");
-    let mx_path = Path::new("/home/zkz098/ComfyUI/models/diffusion_models/MiaoMiao_RealSkin_Anima_mxfp8.safetensors");
-    let fp4_path = Path::new("/home/zkz098/ComfyUI/models/diffusion_models/MiaoMiao RealSkin _Anima2.9b_v1_n_nvfp4.safetensors");
+    let bf_path = Path::new(
+        "/home/zkz098/ComfyUI/models/diffusion_models/MiaoMiao RealSkin _Anima2.9b_v1_n.safetensors",
+    );
+    let mx_path = Path::new(
+        "/home/zkz098/ComfyUI/models/diffusion_models/MiaoMiao_RealSkin_Anima_mxfp8.safetensors",
+    );
+    let fp4_path = Path::new(
+        "/home/zkz098/ComfyUI/models/diffusion_models/MiaoMiao RealSkin _Anima2.9b_v1_n_nvfp4.safetensors",
+    );
     if !bf_path.exists() || !mx_path.exists() || !fp4_path.exists() {
         return Ok(());
     }
@@ -427,7 +442,9 @@ fn fused_bf16_ops_and_adaln_nvfp4_prequant_accuracy() -> Result<()> {
     }
 
     // 6. adaln_quantize_nvfp4_bf16 + nvfp4_linear_prequant vs fused_adaln + nvfp4_linear
-    let fp4_path = Path::new("/home/zkz098/ComfyUI/models/diffusion_models/MiaoMiao RealSkin _Anima2.9b_v1_n_nvfp4.safetensors");
+    let fp4_path = Path::new(
+        "/home/zkz098/ComfyUI/models/diffusion_models/MiaoMiao RealSkin _Anima2.9b_v1_n_nvfp4.safetensors",
+    );
     if fp4_path.exists() {
         let key = "net.blocks.2.self_attn.q_proj.weight";
         let f4_file = File::open(fp4_path)?;
@@ -458,7 +475,9 @@ fn fused_bf16_ops_and_adaln_nvfp4_prequant_accuracy() -> Result<()> {
             .flatten_all()?
             .to_vec1::<f32>()?;
         let cos = cosine_sim(&got, &ref_out);
-        println!("adaln_quantize_nvfp4_bf16 + prequant vs fused_adaln + nvfp4_linear: cos={cos:.6}");
+        println!(
+            "adaln_quantize_nvfp4_bf16 + prequant vs fused_adaln + nvfp4_linear: cos={cos:.6}"
+        );
         assert!(cos > 0.999, "AdaLN NVFP4 prequant cos too low: {cos}");
     }
     Ok(())
@@ -485,32 +504,57 @@ fn fused_rmsnorm_rope_strided_v_and_gelu_adaln_nvfp4() -> Result<()> {
         // Q slice (offset=0, stride=3*inner)
         let q_packed =
             fused_rmsnorm_rope_3d_bshd_bf16(&qkv, &w, &cos_t, &sin_t, h, d, 3 * inner, 0, eps)?;
-        let q_slice = qkv.narrow(2, 0, inner)?.contiguous()?.reshape((b, s, h, d))?;
+        let q_slice = qkv
+            .narrow(2, 0, inner)?
+            .contiguous()?
+            .reshape((b, s, h, d))?;
         let q_contig =
             fused_rmsnorm_rope_3d_bshd_bf16(&q_slice, &w, &cos_t, &sin_t, h, d, inner, 0, eps)?;
-        let q_ref = fused_rope_3d_bshd_bf16(&fused_rmsnorm_bf16(&q_slice, &w, eps)?, &cos_t, &sin_t)?;
+        let q_ref =
+            fused_rope_3d_bshd_bf16(&fused_rmsnorm_bf16(&q_slice, &w, eps)?, &cos_t, &sin_t)?;
 
-        let gp = q_packed.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
-        let gc = q_contig.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
-        let rf = q_ref.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+        let gp = q_packed
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let gc = q_contig
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let rf = q_ref
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
         let cos_p = cosine_sim(&gp, &rf);
         let cos_c = cosine_sim(&gc, &rf);
-        let max_err = gp.iter().zip(rf.iter()).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-        println!("fused_rmsnorm_rope_3d Q: packed cos={cos_p:.6} contig cos={cos_c:.6} max_err={max_err:.5}");
+        let max_err = gp
+            .iter()
+            .zip(rf.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        println!(
+            "fused_rmsnorm_rope_3d Q: packed cos={cos_p:.6} contig cos={cos_c:.6} max_err={max_err:.5}"
+        );
         // Note: max_err=0.03125 is 1 BF16 ULP at |x|>=4.0 (fused skips intermediate BF16 rounding).
         assert!(cos_p > 0.99999 && cos_c > 0.99999 && max_err < 0.05);
 
         // K slice (offset=inner, stride=3*inner)
-        let k_packed = fused_rmsnorm_rope_3d_bshd_bf16(
-            &qkv, &w, &cos_t, &sin_t, h, d, 3 * inner, inner, eps,
-        )?;
+        let k_packed =
+            fused_rmsnorm_rope_3d_bshd_bf16(&qkv, &w, &cos_t, &sin_t, h, d, 3 * inner, inner, eps)?;
         let k_slice = qkv
             .narrow(2, inner, inner)?
             .contiguous()?
             .reshape((b, s, h, d))?;
-        let k_ref = fused_rope_3d_bshd_bf16(&fused_rmsnorm_bf16(&k_slice, &w, eps)?, &cos_t, &sin_t)?;
-        let kp = k_packed.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
-        let kr = k_ref.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+        let k_ref =
+            fused_rope_3d_bshd_bf16(&fused_rmsnorm_bf16(&k_slice, &w, eps)?, &cos_t, &sin_t)?;
+        let kp = k_packed
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let kr = k_ref
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
         let cos_k = cosine_sim(&kp, &kr);
         println!("fused_rmsnorm_rope_3d K packed: cos={cos_k:.6}");
         assert!(cos_k > 0.99999);
@@ -521,11 +565,18 @@ fn fused_rmsnorm_rope_strided_v_and_gelu_adaln_nvfp4() -> Result<()> {
             .contiguous()?
             .reshape((b, s, h, d))?;
         let scale = (d as f64).powf(-0.5) as f32;
-        let out_sv =
-            flash_attn_fa2_bshd_strided_v(&q_packed, &k_packed, &qkv, 3 * inner, 2 * inner, scale, false)?
-                .to_dtype(DType::F32)?
-                .flatten_all()?
-                .to_vec1::<f32>()?;
+        let out_sv = flash_attn_fa2_bshd_strided_v(
+            &q_packed,
+            &k_packed,
+            &qkv,
+            3 * inner,
+            2 * inner,
+            scale,
+            false,
+        )?
+        .to_dtype(DType::F32)?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
         let out_ref = flash_attn_fa2_bshd(&q_packed, &k_packed, &v_slice, scale, false)?
             .to_dtype(DType::F32)?
             .flatten_all()?
@@ -536,7 +587,9 @@ fn fused_rmsnorm_rope_strided_v_and_gelu_adaln_nvfp4() -> Result<()> {
     }
 
     // 3. gelu_nvfp4_linear, adaln_nvfp4_linear, adaln_nvfp4_qkv
-    let fp4_path = Path::new("/home/zkz098/ComfyUI/models/diffusion_models/MiaoMiao RealSkin _Anima2.9b_v1_n_nvfp4.safetensors");
+    let fp4_path = Path::new(
+        "/home/zkz098/ComfyUI/models/diffusion_models/MiaoMiao RealSkin _Anima2.9b_v1_n_nvfp4.safetensors",
+    );
     if fp4_path.exists() {
         let f4_file = File::open(fp4_path)?;
         // SAFETY: read-only memory mapping of local safetensors file for test verification.
@@ -573,7 +626,10 @@ fn fused_rmsnorm_rope_strided_v_and_gelu_adaln_nvfp4() -> Result<()> {
             .to_vec1::<f32>()?;
         let cos_gelu = cosine_sim(&y_gelu, &y_gelu_ref);
         println!("gelu_nvfp4_linear vs gelu_erf + nvfp4_linear: cos={cos_gelu:.6}");
-        assert!(cos_gelu > 0.999, "gelu_nvfp4_linear cos too low: {cos_gelu}");
+        assert!(
+            cos_gelu > 0.999,
+            "gelu_nvfp4_linear cos too low: {cos_gelu}"
+        );
 
         // adaln_nvfp4_linear & adaln_nvfp4_qkv
         let (g, s, d) = (2usize, 150usize, 2048usize);
@@ -605,9 +661,18 @@ fn fused_rmsnorm_rope_strided_v_and_gelu_adaln_nvfp4() -> Result<()> {
         let (qo, ko, vo) = adaln_nvfp4_qkv(
             &x, &scale, &shift, &wq, &wqs, s2q, &wk, &wks, s2k, &wv, &wvs, s2v, eps, g, s,
         )?;
-        let cq = cosine_sim(&qo.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?, &q_ref);
-        let ck = cosine_sim(&ko.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?, &k_ref);
-        let cv = cosine_sim(&vo.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?, &v_ref);
+        let cq = cosine_sim(
+            &qo.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?,
+            &q_ref,
+        );
+        let ck = cosine_sim(
+            &ko.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?,
+            &k_ref,
+        );
+        let cv = cosine_sim(
+            &vo.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?,
+            &v_ref,
+        );
         println!("adaln_nvfp4_qkv vs separate: cos_q={cq:.6} cos_k={ck:.6} cos_v={cv:.6}");
         assert!(cq > 0.999 && ck > 0.999 && cv > 0.999);
 
@@ -652,10 +717,7 @@ fn fused_rmsnorm_rope_strided_v_and_gelu_adaln_nvfp4() -> Result<()> {
             .to_dtype(DType::F32)?
             .flatten_all()?
             .to_vec1::<f32>()?;
-        let cos_lp = cosine_sim(
-            &l_pk,
-            &y_lin,
-        );
+        let cos_lp = cosine_sim(&l_pk, &y_lin);
         println!("packed adaln_nvfp4_linear vs unpacked: cos={cos_lp:.6}");
         assert!(cos_lp > 0.99999);
         // Also verify the single-pass delayed path on the second call.
@@ -682,7 +744,9 @@ fn fused_rmsnorm_rope_strided_v_and_gelu_adaln_nvfp4() -> Result<()> {
             &vp.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?,
             &vo.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?,
         );
-        println!("packed adaln_nvfp4_qkv vs unpacked: cos_q={cqp:.6} cos_k={ckp:.6} cos_v={cvp:.6}");
+        println!(
+            "packed adaln_nvfp4_qkv vs unpacked: cos_q={cqp:.6} cos_k={ckp:.6} cos_v={cvp:.6}"
+        );
         assert!(cqp > 0.99999 && ckp > 0.99999 && cvp > 0.99999);
     }
     dev.synchronize()?;
@@ -707,7 +771,11 @@ fn fused_channel_rmsnorm_bf16_accuracy() -> Result<()> {
             .to_vec1::<f32>()?;
 
         let xf = x.to_dtype(DType::F32)?;
-        let norm = xf.sqr()?.sum_keepdim(1)?.sqrt()?.clamp(1e-12f32, f32::MAX)?;
+        let norm = xf
+            .sqr()?
+            .sum_keepdim(1)?
+            .sqrt()?
+            .clamp(1e-12f32, f32::MAX)?;
         let mut ref_t = ((xf.broadcast_div(&norm)? * (c as f64).sqrt())?)
             .broadcast_mul(&gamma.to_dtype(DType::F32)?)?;
         if apply_silu {
@@ -720,7 +788,9 @@ fn fused_channel_rmsnorm_bf16_accuracy() -> Result<()> {
             .zip(ref_out.iter())
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
-        println!("fused_channel_rmsnorm_bf16 C={c} {h}x{w} silu={apply_silu}: cos={cos:.6} max_err={max_err:.5}");
+        println!(
+            "fused_channel_rmsnorm_bf16 C={c} {h}x{w} silu={apply_silu}: cos={cos:.6} max_err={max_err:.5}"
+        );
         assert!(cos > 0.9999 && max_err < 0.05);
     }
     Ok(())
@@ -742,17 +812,31 @@ fn residual_gate_adaln_and_vae_u8_accuracy() -> Result<()> {
     let (got_x, got_norm) =
         residual_gate_adaln_layernorm_packed_bf16(&x, &y, &mod_prev, &mod_next, eps)?;
     let cos_x = cosine_sim(
-        &got_x.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?,
-        &ref_x.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?,
+        &got_x
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?,
+        &ref_x
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?,
     );
     let cos_n = cosine_sim(
-        &got_norm.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?,
-        &ref_norm.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?,
+        &got_norm
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?,
+        &ref_norm
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?,
     );
     println!("residual_gate_adaln_layernorm_packed: cos_x={cos_x:.6} cos_norm={cos_n:.6}");
     assert!(cos_x > 0.99999 && cos_n > 0.99999);
 
-    let fp4_path = Path::new("/home/zkz098/ComfyUI/models/diffusion_models/MiaoMiao RealSkin _Anima2.9b_v1_n_nvfp4.safetensors");
+    let fp4_path = Path::new(
+        "/home/zkz098/ComfyUI/models/diffusion_models/MiaoMiao RealSkin _Anima2.9b_v1_n_nvfp4.safetensors",
+    );
     if fp4_path.exists() {
         let f4_file = File::open(fp4_path)?;
         // SAFETY: read-only memory mapping of local safetensors file for test verification.
@@ -770,15 +854,35 @@ fn residual_gate_adaln_and_vae_u8_accuracy() -> Result<()> {
         let _ = adaln_nvfp4_linear_packed(&ref_x, &mod_next, &w, &ws, s2, eps, &[g, s])?;
         let ref_lin = adaln_nvfp4_linear_packed(&ref_x, &mod_next, &w, &ws, s2, eps, &[g, s])?;
         let (got_x2, got_lin) = residual_gate_adaln_nvfp4_linear_packed(
-            &x, &y, &mod_prev, &mod_next, &w, &ws, s2, eps, &[g, s],
+            &x,
+            &y,
+            &mod_prev,
+            &mod_next,
+            &w,
+            &ws,
+            s2,
+            eps,
+            &[g, s],
         )?;
         let cos_x2 = cosine_sim(
-            &got_x2.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?,
-            &ref_x.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?,
+            &got_x2
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?,
+            &ref_x
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?,
         );
         let cos_l = cosine_sim(
-            &got_lin.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?,
-            &ref_lin.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?,
+            &got_lin
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?,
+            &ref_lin
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?,
         );
         println!("residual_gate_adaln_nvfp4_linear_packed: cos_x={cos_x2:.6} cos_lin={cos_l:.6}");
         assert!(cos_x2 > 0.99999 && cos_l > 0.99999);
@@ -788,7 +892,12 @@ fn residual_gate_adaln_and_vae_u8_accuracy() -> Result<()> {
     let img_nchw = Tensor::randn(0.0f32, 0.8, (1, 3, 64, 64), &dev)?.to_dtype(DType::BF16)?;
     let (rw, rh, u8_got) = vae_nchw_to_rgb_u8(&img_nchw)?;
     assert_eq!((rw, rh, u8_got.len()), (64, 64, 64 * 64 * 3));
-    let ref_f = ((img_nchw.to_dtype(DType::F32)?.permute([0, 2, 3, 1])?.contiguous()? + 1.0)? * 0.5)?
+    let ref_f = ((img_nchw
+        .to_dtype(DType::F32)?
+        .permute([0, 2, 3, 1])?
+        .contiguous()?
+        + 1.0)?
+        * 0.5)?
         .clamp(0.0f32, 1.0f32)?
         .flatten_all()?
         .to_vec1::<f32>()?;
@@ -828,7 +937,10 @@ fn residual_gate_adaln_and_vae_u8_accuracy() -> Result<()> {
         let err = (got_f - expected_f).abs();
         // Within half an FP8 E4M3FN ULP at expected_f magnitude
         let tol = expected_f.abs() * 0.08 + 0.001;
-        assert!(err <= tol, "byte={b:#x} expected={expected_f} got={got_f} err={err}");
+        assert!(
+            err <= tol,
+            "byte={b:#x} expected={expected_f} got={got_f} err={err}"
+        );
     }
     println!("rescale_fp8_e4m3_u8: all 256 byte values verified (ratio={ratio})");
     dev.synchronize()?;
@@ -874,9 +986,13 @@ fn fbcache_ops_accuracy() -> Result<()> {
 #[test]
 fn cudnn_nhwc_vae_ops_accuracy() -> Result<()> {
     let dev = Device::new_cuda(0)?;
-    assert!(cudnn_available(), "expected cuDNN 9 to be available via dlopen");
+    assert!(
+        cudnn_available(),
+        "expected cuDNN 9 to be available via dlopen"
+    );
 
-    let (b, h, w, cin, cout, kh, pad) = (1usize, 32usize, 32usize, 96usize, 192usize, 3usize, 1usize);
+    let (b, h, w, cin, cout, kh, pad) =
+        (1usize, 32usize, 32usize, 96usize, 192usize, 3usize, 1usize);
     let x_nchw = Tensor::randn(0.0f32, 0.5, (b, cin, h, w), &dev)?.to_dtype(DType::BF16)?;
     let w_nchw = Tensor::randn(0.0f32, 0.1, (cout, cin, kh, kh), &dev)?.to_dtype(DType::BF16)?;
     let bias = Tensor::randn(0.0f32, 0.1, (cout,), &dev)?.to_dtype(DType::BF16)?;
@@ -916,12 +1032,16 @@ fn cudnn_nhwc_vae_ops_accuracy() -> Result<()> {
         .flatten_all()?
         .to_vec1::<f32>()?;
     let xf = x_nhwc.to_dtype(DType::F32)?;
-    let norm = xf.sqr()?.sum_keepdim(3)?.sqrt()?.clamp(1e-12f32, f32::MAX)?;
+    let norm = xf
+        .sqr()?
+        .sum_keepdim(3)?
+        .sqrt()?
+        .clamp(1e-12f32, f32::MAX)?;
     let ref_rmsn = (((xf.broadcast_div(&norm)? * (cin as f64).sqrt())?)
         .broadcast_mul(&gamma.to_dtype(DType::F32)?.reshape((1, 1, 1, cin))?)?)
-        .silu()?
-        .flatten_all()?
-        .to_vec1::<f32>()?;
+    .silu()?
+    .flatten_all()?
+    .to_vec1::<f32>()?;
     let cos_r = cosine_sim(&got_rmsn, &ref_rmsn);
     let err_r = got_rmsn
         .iter()
@@ -965,7 +1085,9 @@ fn cudnn_nhwc_vae_ops_accuracy() -> Result<()> {
 #[test]
 fn fused_mxfp8_ops_accuracy() -> Result<()> {
     let dev = Device::new_cuda(0)?;
-    let mx_path = Path::new("/home/zkz098/ComfyUI/models/diffusion_models/MiaoMiao_RealSkin_Anima_mxfp8.safetensors");
+    let mx_path = Path::new(
+        "/home/zkz098/ComfyUI/models/diffusion_models/MiaoMiao_RealSkin_Anima_mxfp8.safetensors",
+    );
     if !mx_path.exists() {
         println!("skipping fused_mxfp8_ops_accuracy: model not found");
         return Ok(());
@@ -1014,14 +1136,30 @@ fn fused_mxfp8_ops_accuracy() -> Result<()> {
         .flatten_all()?
         .to_vec1::<f32>()?;
     let (got_x, got_lin2) = residual_gate_adaln_mxfp8_linear_packed(
-        &x, &y, &mod_prev, &mod_next, &wq, &wqs, eps, &[g, s],
+        &x,
+        &y,
+        &mod_prev,
+        &mod_next,
+        &wq,
+        &wqs,
+        eps,
+        &[g, s],
     )?;
     let cos_rx = cosine_sim(
-        &got_x.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?,
-        &ref_x.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?,
+        &got_x
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?,
+        &ref_x
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?,
     );
     let cos_rl = cosine_sim(
-        &got_lin2.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?,
+        &got_lin2
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?,
         &ref_lin2,
     );
     println!("residual_gate_adaln_mxfp8_linear_packed: cos_x={cos_rx:.6} cos_lin={cos_rl:.6}");
@@ -1059,7 +1197,9 @@ fn beta1_inplace_add_and_pinned_async_h2d() -> Result<()> {
     assert_eq!(got, data, "pinned async H2D bytes mismatch");
 
     // 2. beta=1.0 in-place add on MXFP8 (real checkpoint weights, cache-miss + cache-hit)
-    let mx_path = Path::new("/home/zkz098/ComfyUI/models/diffusion_models/MiaoMiao_RealSkin_Anima_mxfp8.safetensors");
+    let mx_path = Path::new(
+        "/home/zkz098/ComfyUI/models/diffusion_models/MiaoMiao_RealSkin_Anima_mxfp8.safetensors",
+    );
     if mx_path.exists() {
         let file = File::open(mx_path)?;
         // SAFETY: read-only memory mapping of local safetensors file for test verification.
@@ -1082,7 +1222,10 @@ fn beta1_inplace_add_and_pinned_async_h2d() -> Result<()> {
         for iter in 0..2 {
             let acc_mut = acc.copy()?;
             mxfp8_linear_add_inplace(&x, &wq, &wqs, &acc_mut)?;
-            let got_out = acc_mut.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+            let got_out = acc_mut
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
             let cos = cosine_sim(&got_out, &ref_out);
             println!("mxfp8_linear_add_inplace iter={iter}: cos={cos:.6}");
             assert!(cos > 0.9999, "mxfp8 beta=1.0 iter={iter} cos={cos}");
@@ -1090,7 +1233,9 @@ fn beta1_inplace_add_and_pinned_async_h2d() -> Result<()> {
     }
 
     // 3. beta=1.0 in-place add on NVFP4 (real checkpoint weights, cache-miss + cache-hit)
-    let nv_path = Path::new("/home/zkz098/ComfyUI/models/diffusion_models/MiaoMiao RealSkin _Anima2.9b_v1_n_nvfp4.safetensors");
+    let nv_path = Path::new(
+        "/home/zkz098/ComfyUI/models/diffusion_models/MiaoMiao RealSkin _Anima2.9b_v1_n_nvfp4.safetensors",
+    );
     if nv_path.exists() {
         let file = File::open(nv_path)?;
         // SAFETY: read-only memory mapping of local safetensors file for test verification.
@@ -1113,7 +1258,10 @@ fn beta1_inplace_add_and_pinned_async_h2d() -> Result<()> {
         for iter in 0..2 {
             let acc_mut = acc.copy()?;
             nvfp4_linear_add_inplace(&x, &w, &s, s2, &acc_mut)?;
-            let got_out = acc_mut.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+            let got_out = acc_mut
+                .to_dtype(DType::F32)?
+                .flatten_all()?
+                .to_vec1::<f32>()?;
             let cos = cosine_sim(&got_out, &ref_out);
             println!("nvfp4_linear_add_inplace iter={iter}: cos={cos:.6}");
             assert!(cos > 0.9999, "nvfp4 beta=1.0 iter={iter} cos={cos}");
@@ -1152,7 +1300,11 @@ fn parallel_upload_and_mempool() -> Result<()> {
     drop(t1);
     cuda_mempool_trim(0)?;
     let (free, total) = cuda_mem_info()?;
-    println!("parallel_upload_and_mempool ok: free={}/{} MiB", free / (1024 * 1024), total / (1024 * 1024));
+    println!(
+        "parallel_upload_and_mempool ok: free={}/{} MiB",
+        free / (1024 * 1024),
+        total / (1024 * 1024)
+    );
     assert!(total > 0 && free > 0);
     Ok(())
 }
@@ -1170,9 +1322,19 @@ fn vae_attn_d384_qkv_bf16_accuracy() -> Result<()> {
             .flatten_all()?
             .to_vec1::<f32>()?;
 
-        let q = qkv_bf16.to_dtype(DType::F32)?.narrow(2, 0, 384)?.contiguous()?;
-        let k = qkv_bf16.to_dtype(DType::F32)?.narrow(2, 384, 384)?.transpose(1, 2)?.contiguous()?;
-        let v = qkv_bf16.to_dtype(DType::F32)?.narrow(2, 768, 384)?.contiguous()?;
+        let q = qkv_bf16
+            .to_dtype(DType::F32)?
+            .narrow(2, 0, 384)?
+            .contiguous()?;
+        let k = qkv_bf16
+            .to_dtype(DType::F32)?
+            .narrow(2, 384, 384)?
+            .transpose(1, 2)?
+            .contiguous()?;
+        let v = qkv_bf16
+            .to_dtype(DType::F32)?
+            .narrow(2, 768, 384)?
+            .contiguous()?;
         let scores = (q.matmul(&k)? * (scale as f64))?;
         let max_s = scores.max_keepdim(2)?;
         let exps = scores.broadcast_sub(&max_s)?.exp()?;
@@ -1245,7 +1407,11 @@ fn vae_tile_scatter_add_accuracy() -> Result<()> {
             let v = ((ref_acc[px * 3 + c] * iw + 1.0) * 0.5).clamp(0.0, 1.0);
             let exp = (v * 255.0).round() as i32;
             let diff = (got_u8[px * 3 + c] as i32 - exp).abs();
-            assert!(diff <= 1, "px={px} c={c} got={} exp={exp}", got_u8[px * 3 + c]);
+            assert!(
+                diff <= 1,
+                "px={px} c={c} got={} exp={exp}",
+                got_u8[px * 3 + c]
+            );
         }
     }
     Ok(())

@@ -283,7 +283,10 @@ impl WanAttnBlock {
             let (b, h, w, c) = x.dims4()?;
             let hw = h * w;
             let normed = self.norm.forward(x)?;
-            let qkv = self.to_qkv.forward(&normed, None)?.reshape((b, hw, self.dim * 3))?;
+            let qkv = self
+                .to_qkv
+                .forward(&normed, None)?
+                .reshape((b, hw, self.dim * 3))?;
             let out = if self.dim == 384
                 && anima_cuda_ops::cuda_available()
                 && x.device().is_cuda()
@@ -293,7 +296,10 @@ impl WanAttnBlock {
                 anima_cuda_ops::vae_attn_d384_qkv_bf16(&qkv, scale as f32)?
             } else {
                 let q = qkv.narrow(2, 0, self.dim)?.contiguous()?;
-                let k = qkv.narrow(2, self.dim, self.dim)?.transpose(1, 2)?.contiguous()?;
+                let k = qkv
+                    .narrow(2, self.dim, self.dim)?
+                    .transpose(1, 2)?
+                    .contiguous()?;
                 let v = qkv.narrow(2, self.dim * 2, self.dim)?.contiguous()?;
 
                 if hw > 4096 {
@@ -358,10 +364,7 @@ impl WanAttnBlock {
             let attn = candle_nn::ops::softmax_last_dim(&attn)?;
             attn.matmul(&v)?
         };
-        let out = out
-            .transpose(1, 2)?
-            .contiguous()?
-            .reshape((b, c, h, w))?;
+        let out = out.transpose(1, 2)?.contiguous()?.reshape((b, c, h, w))?;
         self.proj.forward(&out, Some(x))
     }
 }
@@ -627,7 +630,11 @@ impl WanResBlock {
             + self.conv1.estimated_bytes()
             + self.norm2.estimated_bytes()
             + self.conv2.estimated_bytes()
-            + self.shortcut.as_ref().map(|c| c.estimated_bytes()).unwrap_or(0)
+            + self
+                .shortcut
+                .as_ref()
+                .map(|c| c.estimated_bytes())
+                .unwrap_or(0)
     }
 
     fn move_to_device(&mut self, device: &Device) -> candle_core::Result<()> {

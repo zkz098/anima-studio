@@ -38,7 +38,11 @@ pub(super) fn apply_linear_nd(layer: &Linear, x: &Tensor) -> Result<Tensor> {
 
 /// Sinusoidal timestep embedder matching `Timesteps` in `predict2.py`.
 #[allow(dead_code)]
-fn sinusoidal_timesteps(timesteps: &Tensor, num_channels: usize, out_dtype: DType) -> Result<Tensor> {
+fn sinusoidal_timesteps(
+    timesteps: &Tensor,
+    num_channels: usize,
+    out_dtype: DType,
+) -> Result<Tensor> {
     let (b, t) = timesteps.dims2()?;
     let device = timesteps.device();
     let flat = timesteps.flatten_all()?.to_dtype(DType::F32)?;
@@ -119,7 +123,6 @@ impl AdalnLoraModulation {
         self.forward_from_silu(&emb.silu()?)
     }
 }
-
 
 #[derive(Debug, Clone)]
 pub(super) struct GPT2FeedForward {
@@ -281,7 +284,10 @@ impl AdalnModSet {
         }
     }
 
-    pub(super) fn pin_cpu_tensors(&self, out: &mut Vec<std::sync::Arc<anima_cuda_ops::PinnedHostGuard>>) {
+    pub(super) fn pin_cpu_tensors(
+        &self,
+        out: &mut Vec<std::sync::Arc<anima_cuda_ops::PinnedHostGuard>>,
+    ) {
         match self {
             Self::FusedL1 {
                 l1,
@@ -401,7 +407,11 @@ impl DiTBlock {
         })
     }
 
-    pub(super) fn split_mod_2d(&self, raw: &Tensor, adaln_lora: &Tensor) -> Result<(Tensor, Tensor, Tensor)> {
+    pub(super) fn split_mod_2d(
+        &self,
+        raw: &Tensor,
+        adaln_lora: &Tensor,
+    ) -> Result<(Tensor, Tensor, Tensor)> {
         let sum = raw.broadcast_add(adaln_lora)?;
         let (b, t, _) = sum.dims3()?;
         let d = self.hidden_size;
@@ -411,7 +421,12 @@ impl DiTBlock {
         Ok((shift, scale, gate))
     }
 
-    pub(super) fn modulate(norm: &LayerNormNoAffine, x: &Tensor, scale: &Tensor, shift: &Tensor) -> Result<Tensor> {
+    pub(super) fn modulate(
+        norm: &LayerNormNoAffine,
+        x: &Tensor,
+        scale: &Tensor,
+        shift: &Tensor,
+    ) -> Result<Tensor> {
         let ones_plus_scale = (scale + 1.0)?;
         norm.forward(x)?
             .broadcast_mul(&ones_plus_scale)?
@@ -434,7 +449,15 @@ impl DiTBlock {
         {
             if let Some((wqkv, wqkvs, s2qkv)) = qkv_layer.nvfp4_parts() {
                 let (x_new, qkv) = anima_cuda_ops::residual_gate_adaln_nvfp4_linear_packed(
-                    x, prev_mlp_out, prev_mod_mlp, mod_sa, wqkv, wqkvs, s2qkv, 1e-6, &[b, sq],
+                    x,
+                    prev_mlp_out,
+                    prev_mod_mlp,
+                    mod_sa,
+                    wqkv,
+                    wqkvs,
+                    s2qkv,
+                    1e-6,
+                    &[b, sq],
                 )?;
                 let out = self
                     .self_attn
@@ -446,7 +469,14 @@ impl DiTBlock {
                 && let Some((wqkv, wqkvs)) = qkv_layer.mxfp8_parts()
             {
                 let (x_new, qkv) = anima_cuda_ops::residual_gate_adaln_mxfp8_linear_packed(
-                    x, prev_mlp_out, prev_mod_mlp, mod_sa, wqkv, wqkvs, 1e-6, &[b, sq],
+                    x,
+                    prev_mlp_out,
+                    prev_mod_mlp,
+                    mod_sa,
+                    wqkv,
+                    wqkvs,
+                    1e-6,
+                    &[b, sq],
                 )?;
                 let out = self
                     .self_attn
@@ -456,7 +486,11 @@ impl DiTBlock {
             }
         }
         let (x_new, sa_in) = anima_cuda_ops::residual_gate_adaln_layernorm_packed_bf16(
-            x, prev_mlp_out, prev_mod_mlp, mod_sa, 1e-6,
+            x,
+            prev_mlp_out,
+            prev_mod_mlp,
+            mod_sa,
+            1e-6,
         )?;
         let sa_in = sa_in.reshape((b, sq, d))?;
         let out = self.run_self_attn_fallback(&sa_in, rope, dims)?;
@@ -471,9 +505,9 @@ impl DiTBlock {
     ) -> Result<Tensor> {
         let (b, t, h, w, d) = dims;
         let sq = t * h * w;
-        if let Some(fused_out) = self
-            .self_attn
-            .forward_self_attn_fused_qkv_bshd(sa_in, rope, (b, sq))?
+        if let Some(fused_out) =
+            self.self_attn
+                .forward_self_attn_fused_qkv_bshd(sa_in, rope, (b, sq))?
         {
             return fused_out.reshape((b, t, h, w, d));
         }
@@ -492,7 +526,12 @@ impl DiTBlock {
     ) -> Result<(Tensor, Tensor)> {
         if let Some((prev_mlp_out, prev_mod_mlp)) = pending_prev {
             return self.run_pipelined_self_attn_with_prev(
-                &x, prev_mlp_out, prev_mod_mlp, mod_sa, rope, dims,
+                &x,
+                prev_mlp_out,
+                prev_mod_mlp,
+                mod_sa,
+                rope,
+                dims,
             );
         }
         let (b, t, h, w, d) = dims;
@@ -528,11 +567,26 @@ impl DiTBlock {
         let sq = t * h * w;
         if let Some((wq, wqs, s2q)) = self.cross_attn.q_nvfp4_parts() {
             let (x_new, q_pre) = anima_cuda_ops::residual_gate_adaln_nvfp4_linear_packed(
-                x, sa_out, mod_sa, mod_ca, wq, wqs, s2q, 1e-6, &[b, sq],
+                x,
+                sa_out,
+                mod_sa,
+                mod_ca,
+                wq,
+                wqs,
+                s2q,
+                1e-6,
+                &[b, sq],
             )?;
             let out = self
                 .cross_attn
-                .forward_with_prequant(&x_new, Some(q_pre), Some(crossattn_emb), cached_cross_kv, None, (b, sq))?
+                .forward_with_prequant(
+                    &x_new,
+                    Some(q_pre),
+                    Some(crossattn_emb),
+                    cached_cross_kv,
+                    None,
+                    (b, sq),
+                )?
                 .reshape((b, t, h, w, d))?;
             return Ok((x_new, out));
         }
@@ -540,11 +594,25 @@ impl DiTBlock {
             && d == 2048
         {
             let (x_new, q_pre) = anima_cuda_ops::residual_gate_adaln_mxfp8_linear_packed(
-                x, sa_out, mod_sa, mod_ca, wq, wqs, 1e-6, &[b, sq],
+                x,
+                sa_out,
+                mod_sa,
+                mod_ca,
+                wq,
+                wqs,
+                1e-6,
+                &[b, sq],
             )?;
             let out = self
                 .cross_attn
-                .forward_with_prequant(&x_new, Some(q_pre), Some(crossattn_emb), cached_cross_kv, None, (b, sq))?
+                .forward_with_prequant(
+                    &x_new,
+                    Some(q_pre),
+                    Some(crossattn_emb),
+                    cached_cross_kv,
+                    None,
+                    (b, sq),
+                )?
                 .reshape((b, t, h, w, d))?;
             return Ok((x_new, out));
         }
@@ -554,7 +622,14 @@ impl DiTBlock {
         let ca_in = ca_in.reshape((b, sq, d))?;
         let out = self
             .cross_attn
-            .forward_with_prequant(&ca_in, None, Some(crossattn_emb), cached_cross_kv, None, (b, sq))?
+            .forward_with_prequant(
+                &ca_in,
+                None,
+                Some(crossattn_emb),
+                cached_cross_kv,
+                None,
+                (b, sq),
+            )?
             .reshape((b, t, h, w, d))?;
         Ok((x_new, out))
     }
@@ -570,7 +645,15 @@ impl DiTBlock {
         let (b, t, h, w, d) = dims;
         if let Some((w1, w1s, s2_1)) = self.mlp.layer1.nvfp4_parts() {
             let (x_new, h_pre) = anima_cuda_ops::residual_gate_adaln_nvfp4_linear_packed(
-                x, ca_out, mod_ca, mod_mlp, w1, w1s, s2_1, 1e-6, &[b, t, h, w],
+                x,
+                ca_out,
+                mod_ca,
+                mod_mlp,
+                w1,
+                w1s,
+                s2_1,
+                1e-6,
+                &[b, t, h, w],
             )?;
             let out = self.mlp.layer2.forward_after_gelu(&h_pre)?;
             return Ok((x_new, out));
@@ -579,7 +662,14 @@ impl DiTBlock {
             && d == 2048
         {
             let (x_new, h_pre) = anima_cuda_ops::residual_gate_adaln_mxfp8_linear_packed(
-                x, ca_out, mod_ca, mod_mlp, w1, w1s, 1e-6, &[b, t, h, w],
+                x,
+                ca_out,
+                mod_ca,
+                mod_mlp,
+                w1,
+                w1s,
+                1e-6,
+                &[b, t, h, w],
             )?;
             let out = self.mlp.layer2.forward_after_gelu(&h_pre)?;
             return Ok((x_new, out));
@@ -607,17 +697,22 @@ impl DiTBlock {
     ) -> Result<(Tensor, Tensor, Tensor)> {
         let dims @ (b, t, _h, _w, d) = x.dims5()?;
         let (mod_sa, mod_ca, mod_mlp) =
-            self.adaln.forward_packed(emb_silu, adaln_lora, b * t, 3 * d)?;
+            self.adaln
+                .forward_packed(emb_silu, adaln_lora, b * t, 3 * d)?;
         let (x, sa_out) = self.run_pipelined_self_attn(x, pending_prev, &mod_sa, rope, dims)?;
         let (x_after_sa, ca_out) = self.run_pipelined_cross_attn(
-            &x, &sa_out, &mod_sa, &mod_ca, crossattn_emb, cached_cross_kv, dims,
+            &x,
+            &sa_out,
+            &mod_sa,
+            &mod_ca,
+            crossattn_emb,
+            cached_cross_kv,
+            dims,
         )?;
         let (x_after_ca, mlp_out) =
             self.run_pipelined_mlp(&x_after_sa, &ca_out, &mod_ca, &mod_mlp, dims)?;
         Ok((x_after_ca, mlp_out, mod_mlp))
     }
-
-
 
     pub(super) fn forward(
         &self,
@@ -648,7 +743,11 @@ impl DiTBlock {
                 cached_cross_kv,
                 rope,
             )?;
-            return anima_cuda_ops::fused_residual_gate_packed_bf16(&x_after_ca, &mlp_out, &mod_mlp);
+            return anima_cuda_ops::fused_residual_gate_packed_bf16(
+                &x_after_ca,
+                &mlp_out,
+                &mod_mlp,
+            );
         }
 
         // Non-CUDA fallback path
@@ -675,7 +774,14 @@ impl DiTBlock {
             .reshape((b, sq, d))?;
         let ca_out = self
             .cross_attn
-            .forward_with_prequant(&ca_in, None, Some(crossattn_emb), cached_cross_kv, None, (b, sq))?
+            .forward_with_prequant(
+                &ca_in,
+                None,
+                Some(crossattn_emb),
+                cached_cross_kv,
+                None,
+                (b, sq),
+            )?
             .reshape((b, t, h, w, d))?
             .to_dtype(residual_dtype)?;
         let g5 = gate_ca.reshape((b, t, 1, 1, d))?.to_dtype(residual_dtype)?;
@@ -686,71 +792,9 @@ impl DiTBlock {
         let c5 = scale_mlp.reshape((b, t, 1, 1, d))?;
         let mlp_in = Self::modulate(&self.norm_mlp, &x, &c5, &s5)?.to_dtype(compute_dtype)?;
         let mlp_out = self.mlp.forward(&mlp_in)?.to_dtype(residual_dtype)?;
-        let g5 = gate_mlp.reshape((b, t, 1, 1, d))?.to_dtype(residual_dtype)?;
+        let g5 = gate_mlp
+            .reshape((b, t, 1, 1, d))?
+            .to_dtype(residual_dtype)?;
         x.broadcast_add(&mlp_out.broadcast_mul(&g5)?)
-    }
-}
-
-#[derive(Debug, Clone)]
-pub(super) struct FinalLayer {
-    layer_norm: LayerNormNoAffine,
-    adaln_modulation: AdalnLoraModulation,
-    linear: Linear,
-    pub(super) hidden_size: usize,
-}
-
-impl FinalLayer {
-    pub(super) fn new(cfg: &AnimaConfig, vb: VarBuilder) -> Result<Self> {
-        let d = cfg.model_channels;
-        let out_dim = cfg.patch_spatial * cfg.patch_spatial * cfg.patch_temporal * cfg.out_channels;
-        Ok(Self {
-            layer_norm: LayerNormNoAffine::new(1e-6),
-            adaln_modulation: AdalnLoraModulation::new(
-                d,
-                cfg.adaln_lora_dim,
-                2,
-                vb.pp("adaln_modulation"),
-                None,
-                "",
-            )?,
-            linear: linear_no_bias(d, out_dim, vb.pp("linear"))?,
-            hidden_size: d,
-        })
-    }
-
-    pub(super) fn forward(&self, x: &Tensor, emb_silu: &Tensor, adaln_lora: &Tensor) -> Result<Tensor> {
-        let d = self.hidden_size;
-        let lora_2d = adaln_lora.narrow(2, 0, 2 * d)?;
-        let sum = self
-            .adaln_modulation
-            .forward_from_silu(emb_silu)?
-            .broadcast_add(&lora_2d)?;
-        let (b, t, _) = sum.dims3()?;
-        let modulated = if anima_cuda_ops::cuda_available()
-            && x.device().is_cuda()
-            && x.dtype() == DType::BF16
-        {
-            let mod_2d = sum.reshape((b * t, 2 * d))?;
-            anima_cuda_ops::fused_adaln_layernorm_packed_bf16(x, &mod_2d, 1e-6)?
-        } else {
-            let shift = sum.narrow(2, 0, d)?.unsqueeze(2)?.unsqueeze(3)?;
-            let scale = sum.narrow(2, d, d)?.unsqueeze(2)?.unsqueeze(3)?;
-            self.layer_norm
-                .forward(x)?
-                .broadcast_mul(&(scale + 1.0)?)?
-                .broadcast_add(&shift)?
-        };
-        apply_linear_nd(&self.linear, &modulated)
-    }
-
-    pub(super) fn estimated_bytes(&self) -> usize {
-        self.adaln_modulation.estimated_bytes()
-            + self.linear.weight().elem_count() * self.linear.weight().dtype().size_in_bytes()
-    }
-
-    pub(super) fn move_to_device(&mut self, device: &Device) -> Result<()> {
-        self.adaln_modulation.move_to_device(device)?;
-        self.linear = Linear::new(self.linear.weight().to_device(device)?, None);
-        Ok(())
     }
 }

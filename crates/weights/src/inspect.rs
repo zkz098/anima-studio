@@ -103,7 +103,10 @@ pub fn inspect_safetensors(path: &Path, category: &str) -> Result<ModelInfo> {
     })
 }
 
-fn find_prefix_ending_with<'a>(shapes: &HashMap<&'a str, &[usize]>, suffix: &str) -> Option<&'a str> {
+fn find_prefix_ending_with<'a>(
+    shapes: &HashMap<&'a str, &[usize]>,
+    suffix: &str,
+) -> Option<&'a str> {
     shapes.keys().find_map(|k| k.strip_suffix(suffix))
 }
 
@@ -201,7 +204,10 @@ fn detect_architecture(
     }
 
     // 4. Flux MMDiT
-    if shapes.keys().any(|k| k.ends_with("double_blocks.0.img_attn.qkv.weight")) {
+    if shapes
+        .keys()
+        .any(|k| k.ends_with("double_blocks.0.img_attn.qkv.weight"))
+    {
         return (ModelArchitecture::FluxDiT, None);
     }
 

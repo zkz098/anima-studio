@@ -49,7 +49,10 @@ mod tests {
         assert_eq!(out.dims3()?, (1, 16, 32));
 
         let vals: Vec<f32> = out.flatten_all()?.to_vec1()?;
-        assert!(vals.iter().all(|v| v.is_finite()), "adapter output contains NaN/Inf");
+        assert!(
+            vals.iter().all(|v| v.is_finite()),
+            "adapter output contains NaN/Inf"
+        );
         Ok(())
     }
 
@@ -98,7 +101,10 @@ mod tests {
         assert_eq!(out.dims5()?, (1, 16, 1, 8, 8));
 
         let vals: Vec<f32> = out.flatten_all()?.to_vec1()?;
-        assert!(vals.iter().all(|v| v.is_finite()), "DiT output contains NaN/Inf");
+        assert!(
+            vals.iter().all(|v| v.is_finite()),
+            "DiT output contains NaN/Inf"
+        );
         Ok(())
     }
 
@@ -111,7 +117,8 @@ mod tests {
         let diff = (roundtrip - latent)?.abs()?.max_all()?.to_scalar::<f32>()?;
         assert!(diff < 1e-5, "latent roundtrip error too high: {diff}");
 
-        let preview = fmt.latent_to_rgb_preview(&Tensor::zeros((1, 16, 1, 4, 4), DType::F32, &device)?)?;
+        let preview =
+            fmt.latent_to_rgb_preview(&Tensor::zeros((1, 16, 1, 4, 4), DType::F32, &device)?)?;
         assert_eq!(preview.dims3()?, (4, 4, 3));
 
         let sched = FlowMatchingSchedule::default();
@@ -119,13 +126,18 @@ mod tests {
         assert_eq!(ts.len(), 11);
         assert!((ts[0] - 1.0).abs() < 1e-6);
         assert!((ts[10] - 0.0).abs() < 1e-6);
-        assert!(ts[5] > 0.5, "shift=3.0 should bias midpoint sigma above 0.5");
+        assert!(
+            ts[5] > 0.5,
+            "shift=3.0 should bias midpoint sigma above 0.5"
+        );
         Ok(())
     }
 
     #[test]
     fn inspect_real_comfyui_anima_checkpoint() -> anyhow::Result<()> {
-        let path = Path::new("/home/zkz098/ComfyUI/models/diffusion_models/miaomiaoRealskin_anima13.safetensors");
+        let path = Path::new(
+            "/home/zkz098/ComfyUI/models/diffusion_models/miaomiaoRealskin_anima13.safetensors",
+        );
         if !path.exists() {
             return Ok(());
         }

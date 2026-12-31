@@ -9,8 +9,8 @@ use anima_weights::ModelInfo;
 use candle_core::{DType, Device};
 
 use self::nodes::{
-    EmptyLatentImageNode, KSamplerNode, LoadDiffusionModelNode, LoadLoraNode,
-    LoadTextEncoderNode, LoadVaeNode, PreviewImageNode, TextEncodeNode, VaeDecodeNode,
+    EmptyLatentImageNode, KSamplerNode, LoadDiffusionModelNode, LoadLoraNode, LoadTextEncoderNode,
+    LoadVaeNode, PreviewImageNode, TextEncodeNode, VaeDecodeNode,
 };
 pub use self::pool::ModelPool;
 use crate::registry::NodeRegistry;
@@ -57,7 +57,8 @@ pub fn build_default_registry(models: &[ModelInfo], models_dir: PathBuf) -> Node
             id: "anima.LoadDiffusionModel".into(),
             display_name: "Load Diffusion Model".into(),
             category: "loaders".into(),
-            description: "Load an Anima / Cosmos-Predict2 DiT checkpoint (BF16/F16/MXFP8/NVFP4).".into(),
+            description: "Load an Anima / Cosmos-Predict2 DiT checkpoint (BF16/F16/MXFP8/NVFP4)."
+                .into(),
             inputs: vec![PortSchema {
                 name: "model_name".into(),
                 port_type: PortType::String,
@@ -186,7 +187,8 @@ pub fn build_default_registry(models: &[ModelInfo], models_dir: PathBuf) -> Node
             id: "anima.TextEncode".into(),
             display_name: "Anima Text Encode".into(),
             category: "conditioning".into(),
-            description: "Encode Danbooru tags and natural language prompt via Qwen3 + T5XXL IDs.".into(),
+            description: "Encode Danbooru tags and natural language prompt via Qwen3 + T5XXL IDs."
+                .into(),
             inputs: vec![
                 PortSchema {
                     name: "text_encoder".into(),
@@ -374,7 +376,8 @@ pub fn build_default_registry(models: &[ModelInfo], models_dir: PathBuf) -> Node
             id: "anima.VAEDecode".into(),
             display_name: "VAE Decode".into(),
             category: "latent".into(),
-            description: "Decode 16-channel latent into RGB image with optional spatial tiling.".into(),
+            description: "Decode 16-channel latent into RGB image with optional spatial tiling."
+                .into(),
             inputs: vec![
                 PortSchema {
                     name: "latent".into(),

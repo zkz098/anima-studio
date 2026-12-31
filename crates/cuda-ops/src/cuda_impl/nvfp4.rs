@@ -3,8 +3,8 @@ use std::ffi::c_void;
 use candle_core::cuda_backend::CudaStorageSlice;
 use candle_core::cuda_backend::cudarc::driver::DevicePtr;
 use candle_core::{
-    CpuStorage, CudaStorage, CustomOp2, CustomOp3, DType, Layout, Result,
-    Shape, Storage, Tensor, bail,
+    CpuStorage, CudaStorage, CustomOp2, CustomOp3, DType, Layout, Result, Shape, Storage, Tensor,
+    bail,
 };
 use half::bf16;
 
@@ -204,7 +204,6 @@ pub fn nvfp4_linear_prequant(
     out_dims.push(n);
     y2.reshape(out_dims)
 }
-
 
 struct GeluNvfp4LinearOp {
     scale_2: f32,
@@ -549,7 +548,6 @@ pub fn adaln_nvfp4_linear_packed(
     y2.reshape(out_dims)
 }
 
-
 struct ResidualGateAdalnNvfp4LinearPackedOp<'a> {
     mod_next: &'a Tensor,
     w_fp4: &'a Tensor,
@@ -593,8 +591,7 @@ impl CustomOp3 for ResidualGateAdalnNvfp4LinearPackedOp<'_> {
         let (mn_s, mn_l) = self.mod_next.storage_and_layout();
         let (ws_s, ws_l) = self.w_fp4.storage_and_layout();
         let (wss_s, wss_l) = self.w_scale.storage_and_layout();
-        let (Storage::Cuda(mnc), Storage::Cuda(wc), Storage::Cuda(wsc)) =
-            (&*mn_s, &*ws_s, &*wss_s)
+        let (Storage::Cuda(mnc), Storage::Cuda(wc), Storage::Cuda(wsc)) = (&*mn_s, &*ws_s, &*wss_s)
         else {
             bail!("residual_gate_adaln_nvfp4_linear_packed requires CUDA tensors");
         };
@@ -637,9 +634,7 @@ impl CustomOp3 for ResidualGateAdalnNvfp4LinearPackedOp<'_> {
             }
         };
         if rc != 0 {
-            bail!(
-                "anima_residual_gate_adaln_nvfp4_linear_packed_bf16 failed with error code {rc}"
-            );
+            bail!("anima_residual_gate_adaln_nvfp4_linear_packed_bf16 failed with error code {rc}");
         }
         let out_storage = CudaStorage {
             slice: CudaStorageSlice::BF16(out_slice),
@@ -712,4 +707,3 @@ pub fn residual_gate_adaln_nvfp4_linear_packed(
     let out_lin = packed.narrow(0, m * k, m * n)?.reshape(out_dims)?;
     Ok((out_x, out_lin))
 }
-

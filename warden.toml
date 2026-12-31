@@ -70,7 +70,7 @@ enforce_workspace_deps = true
 forbid_git_deps = true
 
 [check]
-fmt = false
+fmt = true
 clippy = false
 doc = false
 parallel = true

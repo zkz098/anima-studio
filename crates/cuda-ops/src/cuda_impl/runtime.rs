@@ -55,10 +55,9 @@ impl FbCacheCondGraph {
         let mut raw_ctx: *mut c_void = std::ptr::null_mut();
         let mut head_g: *mut c_void = std::ptr::null_mut();
         let mut tail_g: *mut c_void = std::ptr::null_mut();
+        let (r, h, t) = (&mut raw_ctx, &mut head_g, &mut tail_g);
         // SAFETY: Valid stack output pointers are passed to initialize a fresh conditional graph root.
-        let rc = unsafe {
-            anima_fbcache_cond_graph_create_root(&mut raw_ctx, &mut head_g, &mut tail_g)
-        };
+        let rc = unsafe { anima_fbcache_cond_graph_create_root(r, h, t) };
         if rc != 0 || raw_ctx.is_null() {
             bail!("anima_fbcache_cond_graph_create_root failed: {rc}");
         }
@@ -84,10 +83,14 @@ impl FbCacheCondGraph {
         capture_into(tail_g, Box::new(f_tail))?;
 
         let (r0_s, r0_l) = s_r0.storage_and_layout();
-        let Storage::Cuda(r0_cs) = &*r0_s else { bail!("s_r0 must be CUDA") };
+        let Storage::Cuda(r0_cs) = &*r0_s else {
+            bail!("s_r0 must be CUDA")
+        };
         let (r0_ptr, _g0) = bf16_ptr(r0_cs, r0_l, &stream)?;
         let (pr0_s, pr0_l) = prev_r0.storage_and_layout();
-        let Storage::Cuda(pr0_cs) = &*pr0_s else { bail!("prev_r0 must be CUDA") };
+        let Storage::Cuda(pr0_cs) = &*pr0_s else {
+            bail!("prev_r0 must be CUDA")
+        };
         let (pr0_ptr, _g1) = bf16_ptr(pr0_cs, pr0_l, &stream)?;
         let r0_elems = s_r0.elem_count();
 
@@ -153,10 +156,9 @@ impl FbCacheCondGraph {
     pub fn launch(&self, device: &Device) -> Result<()> {
         let cuda_dev = device.as_cuda_device()?;
         let stream = cuda_dev.cuda_stream();
+        let stream_ptr = stream.cu_stream() as *mut c_void;
         // SAFETY: `self.raw` is an instantiated conditional graph handle launched on the valid owning CUDA stream.
-        let rc = unsafe {
-            anima_fbcache_cond_graph_launch(self.raw, stream.cu_stream() as *mut c_void)
-        };
+        let rc = unsafe { anima_fbcache_cond_graph_launch(self.raw, stream_ptr) };
         if rc != 0 {
             bail!("anima_fbcache_cond_graph_launch failed: {rc}");
         }
@@ -324,7 +326,11 @@ impl ParallelUploadPool {
         self.n_workers
     }
 
-    pub fn alloc_uninit_tensor(dtype: DType, shape: &[usize], gpu: &Device) -> Result<(Tensor, u64)> {
+    pub fn alloc_uninit_tensor(
+        dtype: DType,
+        shape: &[usize],
+        gpu: &Device,
+    ) -> Result<(Tensor, u64)> {
         let cuda_dev = gpu.as_cuda_device()?;
         let stream = cuda_dev.cuda_stream();
         let elems: usize = shape.iter().product();
@@ -383,10 +389,9 @@ impl ParallelUploadPool {
     pub fn mark_allocs(&self, gpu: &Device) -> Result<()> {
         let cuda_dev = gpu.as_cuda_device()?;
         let stream = cuda_dev.cuda_stream();
+        let stream_ptr = stream.cu_stream() as *mut c_void;
         // SAFETY: `self.raw` is a live upload pool handle and stream pointer is valid for the owning `CudaDevice`.
-        let rc = unsafe {
-            anima_upload_pool_mark_allocs(self.raw, stream.cu_stream() as *mut c_void)
-        };
+        let rc = unsafe { anima_upload_pool_mark_allocs(self.raw, stream_ptr) };
         if rc != 0 {
             bail!("anima_upload_pool_mark_allocs failed with error code {rc}");
         }
@@ -614,9 +619,7 @@ pub fn slot_mark_done(slot: usize, gpu: &Device) -> Result<()> {
     let cuda_dev = gpu.as_cuda_device()?;
     let stream = cuda_dev.cuda_stream();
     // SAFETY: Synchronizes the global H2D copy stream/slot event with a valid CUDA stream handle.
-    let rc = unsafe {
-        anima_cuda_slot_mark_done(slot as i32, stream.cu_stream() as *mut c_void)
-    };
+    let rc = unsafe { anima_cuda_slot_mark_done(slot as i32, stream.cu_stream() as *mut c_void) };
     if rc != 0 {
         bail!("anima_cuda_slot_mark_done failed with error code {rc}");
     }
@@ -660,4 +663,3 @@ pub fn copy_h2d_slot_async_into(
     }
     Ok(())
 }
-

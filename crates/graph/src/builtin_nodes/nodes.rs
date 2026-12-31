@@ -33,8 +33,7 @@ fn tensor_to_rgb_image(img: &Tensor) -> Result<RgbImage> {
     }
     if img.dtype() == DType::U8 {
         let bytes = img.flatten_all()?.to_vec1::<u8>()?;
-        return RgbImage::from_raw(w as u32, h as u32, bytes)
-            .context("invalid RGB u8 buffer size");
+        return RgbImage::from_raw(w as u32, h as u32, bytes).context("invalid RGB u8 buffer size");
     }
     let data = img.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
     let mut rgb = RgbImage::new(w as u32, h as u32);
@@ -53,7 +52,10 @@ fn tensor_to_rgb_image(img: &Tensor) -> Result<RgbImage> {
 fn encode_data_url(rgb: &RgbImage, format: ImageFormat, mime: &str) -> Result<String> {
     let mut buf = Cursor::new(Vec::new());
     rgb.write_to(&mut buf, format)?;
-    Ok(format!("data:{mime};base64,{}", BASE64.encode(buf.into_inner())))
+    Ok(format!(
+        "data:{mime};base64,{}",
+        BASE64.encode(buf.into_inner())
+    ))
 }
 
 pub(super) struct LoadDiffusionModelNode {
@@ -118,7 +120,10 @@ impl NodeExecutor for LoadLoraNode {
             .and_then(|v| v.as_f64())
             .unwrap_or(1.0) as f32;
         if name.is_empty() {
-            return Ok(HashMap::from([("model".into(), Value::Model(Arc::clone(model_handle)))]));
+            return Ok(HashMap::from([(
+                "model".into(),
+                Value::Model(Arc::clone(model_handle)),
+            )]));
         }
         let path = self.models_dir.join("loras").join(name);
         if !path.exists() {
@@ -130,7 +135,10 @@ impl NodeExecutor for LoadLoraNode {
             strength_clip: strength,
             timestep_range: None,
         });
-        Ok(HashMap::from([("model".into(), Value::Model(Arc::new(updated)))]))
+        Ok(HashMap::from([(
+            "model".into(),
+            Value::Model(Arc::new(updated)),
+        )]))
     }
 }
 
@@ -167,7 +175,10 @@ impl NodeExecutor for LoadTextEncoderNode {
             inner,
             device: self.device.clone(),
         });
-        Ok(HashMap::from([("text_encoder".into(), Value::TextEncoder(te))]))
+        Ok(HashMap::from([(
+            "text_encoder".into(),
+            Value::TextEncoder(te),
+        )]))
     }
 }
 
@@ -253,7 +264,10 @@ impl NodeExecutor for EmptyLatentImageNode {
         params: &HashMap<String, serde_json::Value>,
     ) -> Result<HashMap<String, Value>> {
         let width = params.get("width").and_then(|v| v.as_u64()).unwrap_or(1024) as usize;
-        let height = params.get("height").and_then(|v| v.as_u64()).unwrap_or(1024) as usize;
+        let height = params
+            .get("height")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1024) as usize;
         let lh = (height / 8).max(2);
         let lw = (width / 8).max(2);
         let tensor = Tensor::zeros((1, 16, 1, lh, lw), DType::F32, &Device::Cpu)?;
@@ -295,9 +309,9 @@ impl NodeExecutor for KSamplerNode {
             .map(|p| p.patches.as_slice())
             .unwrap_or(&[]);
         let positive: &ConditioningEntry = match inputs.get("positive") {
-            Some(Value::Conditioning(c)) => c
-                .first()
-                .context("positive conditioning list is empty")?,
+            Some(Value::Conditioning(c)) => {
+                c.first().context("positive conditioning list is empty")?
+            }
             _ => bail!("KSampler requires a positive Conditioning input"),
         };
         let negative: Option<&ConditioningEntry> = match inputs.get("negative") {
@@ -474,9 +488,13 @@ impl NodeExecutor for VaeDecodeNode {
 
         let latent_fmt = anima_models::common::Wan21LatentFormat::default();
         let unscaled = latent_fmt.process_out(&latent.tensor)?;
-        let (img_w, img_h, rgb_bytes) = AutoEncoder::decode_rgb_u8(vae.as_ref(), &unscaled, tiling)?;
+        let (img_w, img_h, rgb_bytes) =
+            AutoEncoder::decode_rgb_u8(vae.as_ref(), &unscaled, tiling)?;
         let image = Tensor::from_vec(rgb_bytes, (1, img_h, img_w, 3), &Device::Cpu)?;
-        Ok(HashMap::from([("image".into(), Value::Image(Arc::new(image)))]))
+        Ok(HashMap::from([(
+            "image".into(),
+            Value::Image(Arc::new(image)),
+        )]))
     }
 }
 

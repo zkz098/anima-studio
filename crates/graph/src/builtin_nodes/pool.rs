@@ -147,7 +147,10 @@ impl ModelPool {
         if !device.is_cuda() {
             return Ok(());
         }
-        let need = inner.read().unwrap_or_else(|e| e.into_inner()).estimated_bytes();
+        let need = inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .estimated_bytes();
         if self.strategy != VramStrategy::HighVram
             && let Some(free) = Self::free_vram_bytes()
             && free < need + VRAM_HEADROOM_BYTES
@@ -170,7 +173,10 @@ impl ModelPool {
         if !device.is_cuda() {
             return Ok(());
         }
-        let need = inner.read().unwrap_or_else(|e| e.into_inner()).estimated_bytes();
+        let need = inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .estimated_bytes();
         if self.strategy != VramStrategy::HighVram
             && let Some(free) = Self::free_vram_bytes()
             && free < need + VRAM_HEADROOM_BYTES
@@ -185,11 +191,18 @@ impl ModelPool {
         Ok(())
     }
 
-    pub(super) fn ensure_dit_ready(&self, inner: &Arc<RwLock<AnimaDiT>>, device: &Device) -> Result<()> {
+    pub(super) fn ensure_dit_ready(
+        &self,
+        inner: &Arc<RwLock<AnimaDiT>>,
+        device: &Device,
+    ) -> Result<()> {
         if !device.is_cuda() {
             return Ok(());
         }
-        let need = inner.read().unwrap_or_else(|e| e.into_inner()).estimated_bytes();
+        let need = inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .estimated_bytes();
         if self.strategy != VramStrategy::HighVram
             && let Some(free) = Self::free_vram_bytes()
             && free < need + VRAM_HEADROOM_BYTES

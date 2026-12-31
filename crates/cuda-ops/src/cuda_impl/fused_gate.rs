@@ -3,13 +3,13 @@ use std::ffi::c_void;
 use candle_core::cuda_backend::CudaStorageSlice;
 use candle_core::cuda_backend::cudarc::driver::DevicePtr;
 use candle_core::{
-    CpuStorage, CudaStorage, CustomOp2, CustomOp3, DType, Layout, Result,
-    Shape, Storage, Tensor, bail,
+    CpuStorage, CudaStorage, CustomOp2, CustomOp3, DType, Layout, Result, Shape, Storage, Tensor,
+    bail,
 };
 use half::bf16;
 
-use super::ffi::*;
 use super::bf16_ptr;
+use super::ffi::*;
 
 struct FusedRmsNormRope3dOp<'a> {
     weight: &'a Tensor,
@@ -88,7 +88,10 @@ impl CustomOp3 for FusedRmsNormRope3dOp<'_> {
             slice: CudaStorageSlice::BF16(out_slice),
             device: dev,
         };
-        Ok((out_storage, Shape::from_dims(&[self.b, self.s, self.h, self.d])))
+        Ok((
+            out_storage,
+            Shape::from_dims(&[self.b, self.s, self.h, self.d]),
+        ))
     }
 }
 
@@ -125,7 +128,6 @@ pub fn fused_rmsnorm_rope_3d_bshd_bf16(
         },
     )
 }
-
 
 struct FusedChannelRmsNormOp {
     b: usize,
@@ -189,11 +191,7 @@ impl CustomOp2 for FusedChannelRmsNormOp {
     }
 }
 
-pub fn fused_channel_rmsnorm_bf16(
-    x: &Tensor,
-    gamma: &Tensor,
-    apply_silu: bool,
-) -> Result<Tensor> {
+pub fn fused_channel_rmsnorm_bf16(x: &Tensor, gamma: &Tensor, apply_silu: bool) -> Result<Tensor> {
     let (b, c, h, w) = x.dims4()?;
     let hw = h * w;
     if gamma.elem_count() != c {
@@ -205,7 +203,15 @@ pub fn fused_channel_rmsnorm_bf16(
     }
     let x = x.contiguous()?;
     let g = gamma.reshape((c,))?.contiguous()?;
-    x.apply_op2_no_bwd(&g, &FusedChannelRmsNormOp { b, c, hw, apply_silu })
+    x.apply_op2_no_bwd(
+        &g,
+        &FusedChannelRmsNormOp {
+            b,
+            c,
+            hw,
+            apply_silu,
+        },
+    )
 }
 
 struct ResidualGateAdalnPackedOp<'a> {
@@ -342,7 +348,6 @@ pub fn residual_gate_adaln_layernorm_packed_bf16(
     Ok((out_x, out_norm))
 }
 
-
 pub fn rel_l1_diff_bf16(a: &Tensor, b: &Tensor) -> Result<f32> {
     if a.shape() != b.shape() || a.dtype() != DType::BF16 || b.dtype() != DType::BF16 {
         bail!(
@@ -406,8 +411,7 @@ fn elemwise_into_bf16(a: &Tensor, b: &Tensor, out: &Tensor, is_add: bool) -> Res
     if !a_l.is_contiguous() || !b_l.is_contiguous() || !o_l.is_contiguous() {
         bail!("elemwise_into_bf16 requires contiguous tensors");
     }
-    let (Storage::Cuda(a_cs), Storage::Cuda(b_cs), Storage::Cuda(o_cs)) =
-        (&*a_s, &*b_s, &*o_s)
+    let (Storage::Cuda(a_cs), Storage::Cuda(b_cs), Storage::Cuda(o_cs)) = (&*a_s, &*b_s, &*o_s)
     else {
         bail!("elemwise_into_bf16 CUDA path requires CUDA tensors");
     };
@@ -436,7 +440,10 @@ fn elemwise_into_bf16(a: &Tensor, b: &Tensor, out: &Tensor, is_add: bool) -> Res
         }
     };
     if rc != 0 {
-        bail!("anima_{}_into_bf16 failed with error code {rc}", if is_add { "add" } else { "sub" });
+        bail!(
+            "anima_{}_into_bf16 failed with error code {rc}",
+            if is_add { "add" } else { "sub" }
+        );
     }
     Ok(())
 }
@@ -448,4 +455,3 @@ pub fn sub_into_bf16(a: &Tensor, b: &Tensor, out: &Tensor) -> Result<()> {
 pub fn add_into_bf16(a: &Tensor, b: &Tensor, out: &Tensor) -> Result<()> {
     elemwise_into_bf16(a, b, out, true)
 }
-

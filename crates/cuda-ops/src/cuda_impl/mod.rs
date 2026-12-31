@@ -30,7 +30,10 @@ pub(super) fn bf16_ptr<'a>(
     s: &'a CudaStorage,
     l: &Layout,
     stream: &'a candle_core::cuda_backend::cudarc::driver::CudaStream,
-) -> Result<(u64, candle_core::cuda_backend::cudarc::driver::SyncOnDrop<'a>)> {
+) -> Result<(
+    u64,
+    candle_core::cuda_backend::cudarc::driver::SyncOnDrop<'a>,
+)> {
     let slice = s.as_cuda_slice::<bf16>()?;
     let offset = l.start_offset();
     let (_, guard) = slice.device_ptr(stream);
@@ -42,7 +45,10 @@ pub(super) fn u8_ptr<'a>(
     s: &'a CudaStorage,
     l: &Layout,
     stream: &'a candle_core::cuda_backend::cudarc::driver::CudaStream,
-) -> Result<(u64, candle_core::cuda_backend::cudarc::driver::SyncOnDrop<'a>)> {
+) -> Result<(
+    u64,
+    candle_core::cuda_backend::cudarc::driver::SyncOnDrop<'a>,
+)> {
     let slice = s.as_cuda_slice::<u8>()?;
     let offset = l.start_offset();
     let (_, guard) = slice.device_ptr(stream);
@@ -54,11 +60,13 @@ pub(super) fn f32_ptr<'a>(
     s: &'a CudaStorage,
     l: &Layout,
     stream: &'a candle_core::cuda_backend::cudarc::driver::CudaStream,
-) -> Result<(u64, candle_core::cuda_backend::cudarc::driver::SyncOnDrop<'a>)> {
+) -> Result<(
+    u64,
+    candle_core::cuda_backend::cudarc::driver::SyncOnDrop<'a>,
+)> {
     let slice = s.as_cuda_slice::<f32>()?;
     let offset = l.start_offset();
     let (_, guard) = slice.device_ptr(stream);
     let (ptr, _) = slice.slice(offset..).device_ptr(stream);
     Ok((ptr, guard))
 }
-
