@@ -57,34 +57,6 @@
       "message": "crates/cuda-ops/csrc/blackwell_ops.cu:1179 - `run_block_scaled_matmul()` score: 73 (> 25)",
       "max_value": 73
     },
-    "complexity:crates/models/src/anima/dit.rs:forward_cuda_pipelined": {
-      "rule_id": "warden/complexity",
-      "check": "complexity",
-      "file": "crates/models/src/anima/dit.rs",
-      "message": "crates/models/src/anima/dit.rs:1076 - `forward_cuda_pipelined()` score: 29 (> 25)",
-      "max_value": 29
-    },
-    "complexity:crates/models/src/anima/dit.rs:forward_video_body_cached": {
-      "rule_id": "warden/complexity",
-      "check": "complexity",
-      "file": "crates/models/src/anima/dit.rs",
-      "message": "crates/models/src/anima/dit.rs:2367 - `forward_video_body_cached()` score: 59 (> 25)",
-      "max_value": 59
-    },
-    "complexity:crates/models/src/anima/dit.rs:forward_with_prequant": {
-      "rule_id": "warden/complexity",
-      "check": "complexity",
-      "file": "crates/models/src/anima/dit.rs",
-      "message": "crates/models/src/anima/dit.rs:607 - `forward_with_prequant()` score: 31 (> 25)",
-      "max_value": 31
-    },
-    "complexity:crates/models/src/anima/dit.rs:from_safetensors_with_options": {
-      "rule_id": "warden/complexity",
-      "check": "complexity",
-      "file": "crates/models/src/anima/dit.rs",
-      "message": "crates/models/src/anima/dit.rs:2096 - `from_safetensors_with_options()` score: 31 (> 25)",
-      "max_value": 31
-    },
     "file-length:crates/cuda-ops/csrc/blackwell_ops.cu": {
       "rule_id": "warden/file-length",
       "check": "file-length",
@@ -98,13 +70,6 @@
       "file": "crates/cuda-ops/src/lib.rs",
       "message": "crates/cuda-ops/src/lib.rs has 6140 effective lines (> 800)",
       "max_value": 6140
-    },
-    "file-length:crates/models/src/anima/dit.rs": {
-      "rule_id": "warden/file-length",
-      "check": "file-length",
-      "file": "crates/models/src/anima/dit.rs",
-      "message": "crates/models/src/anima/dit.rs has 2635 effective lines (> 800)",
-      "max_value": 2635
     }
   }
 }
