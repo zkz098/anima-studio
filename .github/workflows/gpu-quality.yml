@@ -1,0 +1,43 @@
+name: GPU Quality
+
+on:
+  workflow_dispatch:
+    inputs:
+      run_bench:
+        description: Run E2E generate_anima benchmark
+        required: false
+        type: boolean
+        default: false
+      require_sanitizer:
+        description: Fail if compute-sanitizer is unavailable
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  gpu-quality:
+    name: CUDA Clippy & GPU Quality Gate
+    runs-on: [self-hosted, linux, gpu]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run CUDA Clippy
+        run: cargo clippy -p anima-cuda-ops -p anima-models --features cuda --all-targets -- -D warnings
+
+      - name: Run GPU quality gate
+        env:
+          RUN_BENCH: ${{ inputs.run_bench }}
+          REQUIRE_SANITIZER: ${{ inputs.require_sanitizer }}
+        run: |
+          args=()
+          if [[ "$RUN_BENCH" == "true" ]]; then
+            args+=(--bench)
+          fi
+          if [[ "$REQUIRE_SANITIZER" == "true" ]]; then
+            args+=(--require-sanitizer)
+          fi
+          ./scripts/check_gpu_quality.sh "${args[@]}"
