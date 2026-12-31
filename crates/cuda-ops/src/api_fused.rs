@@ -7,7 +7,7 @@ use crate::cuda_impl;
 pub fn fused_rmsnorm_bf16(x: &Tensor, weight: &Tensor, eps: f32) -> Result<Tensor> {
     #[cfg(feature = "cuda")]
     {
-        return cuda_impl::fused_rmsnorm_bf16(x, weight, eps);
+        cuda_impl::fused_rmsnorm_bf16(x, weight, eps)
     }
     #[cfg(not(feature = "cuda"))]
     {
@@ -23,7 +23,7 @@ pub fn fused_channel_rmsnorm_bf16(
 ) -> Result<Tensor> {
     #[cfg(feature = "cuda")]
     {
-        return cuda_impl::fused_channel_rmsnorm_bf16(x, gamma, apply_silu);
+        cuda_impl::fused_channel_rmsnorm_bf16(x, gamma, apply_silu)
     }
     #[cfg(not(feature = "cuda"))]
     {
@@ -41,9 +41,9 @@ pub fn residual_gate_adaln_layernorm_packed_bf16(
 ) -> Result<(Tensor, Tensor)> {
     #[cfg(feature = "cuda")]
     {
-        return cuda_impl::residual_gate_adaln_layernorm_packed_bf16(
+        cuda_impl::residual_gate_adaln_layernorm_packed_bf16(
             x, y, mod_prev, mod_next, eps,
-        );
+        )
     }
     #[cfg(not(feature = "cuda"))]
     {
@@ -66,7 +66,7 @@ pub fn residual_gate_adaln_nvfp4_linear_packed(
 ) -> Result<(Tensor, Tensor)> {
     #[cfg(feature = "cuda")]
     {
-        return cuda_impl::residual_gate_adaln_nvfp4_linear_packed(
+        cuda_impl::residual_gate_adaln_nvfp4_linear_packed(
             x,
             y,
             mod_prev,
@@ -76,7 +76,7 @@ pub fn residual_gate_adaln_nvfp4_linear_packed(
             w_scale_2,
             eps,
             leading_dims,
-        );
+        )
     }
     #[cfg(not(feature = "cuda"))]
     {
@@ -98,7 +98,7 @@ pub fn residual_gate_adaln_nvfp4_linear_packed(
 pub fn vae_nchw_to_rgb_u8(x_nchw_bf16: &Tensor) -> Result<(usize, usize, Vec<u8>)> {
     #[cfg(feature = "cuda")]
     {
-        return cuda_impl::vae_nchw_to_rgb_u8(x_nchw_bf16);
+        cuda_impl::vae_nchw_to_rgb_u8(x_nchw_bf16)
     }
     #[cfg(not(feature = "cuda"))]
     {
@@ -110,7 +110,7 @@ pub fn vae_nchw_to_rgb_u8(x_nchw_bf16: &Tensor) -> Result<(usize, usize, Vec<u8>
 pub fn rescale_fp8_e4m3_u8(x: &Tensor, ratio: f32) -> Result<Tensor> {
     #[cfg(feature = "cuda")]
     {
-        return cuda_impl::rescale_fp8_e4m3_u8(x, ratio);
+        cuda_impl::rescale_fp8_e4m3_u8(x, ratio)
     }
     #[cfg(not(feature = "cuda"))]
     {
@@ -134,7 +134,7 @@ pub fn rel_l1_diff_bf16(a: &Tensor, b: &Tensor) -> Result<f32> {
 pub fn sub_into_bf16(a: &Tensor, b: &Tensor, out: &Tensor) -> Result<()> {
     #[cfg(feature = "cuda")]
     {
-        return cuda_impl::sub_into_bf16(a, b, out);
+        cuda_impl::sub_into_bf16(a, b, out)
     }
     #[cfg(not(feature = "cuda"))]
     {
@@ -146,7 +146,7 @@ pub fn sub_into_bf16(a: &Tensor, b: &Tensor, out: &Tensor) -> Result<()> {
 pub fn add_into_bf16(a: &Tensor, b: &Tensor, out: &Tensor) -> Result<()> {
     #[cfg(feature = "cuda")]
     {
-        return cuda_impl::add_into_bf16(a, b, out);
+        cuda_impl::add_into_bf16(a, b, out)
     }
     #[cfg(not(feature = "cuda"))]
     {
@@ -158,7 +158,7 @@ pub fn add_into_bf16(a: &Tensor, b: &Tensor, out: &Tensor) -> Result<()> {
 pub fn cudnn_available() -> bool {
     #[cfg(feature = "cuda")]
     {
-        return cuda_impl::cudnn_available();
+        cuda_impl::cudnn_available()
     }
     #[cfg(not(feature = "cuda"))]
     {
@@ -175,7 +175,7 @@ pub fn cudnn_conv2d_nhwc_bf16(
 ) -> Result<Tensor> {
     #[cfg(feature = "cuda")]
     {
-        return cuda_impl::cudnn_conv2d_nhwc_bf16(x, w_nhwc, bias, skip, pad);
+        cuda_impl::cudnn_conv2d_nhwc_bf16(x, w_nhwc, bias, skip, pad)
     }
     #[cfg(not(feature = "cuda"))]
     {
@@ -187,7 +187,7 @@ pub fn cudnn_conv2d_nhwc_bf16(
 pub fn fused_nhwc_rmsnorm_bf16(x: &Tensor, gamma: &Tensor, apply_silu: bool) -> Result<Tensor> {
     #[cfg(feature = "cuda")]
     {
-        return cuda_impl::fused_nhwc_rmsnorm_bf16(x, gamma, apply_silu);
+        cuda_impl::fused_nhwc_rmsnorm_bf16(x, gamma, apply_silu)
     }
     #[cfg(not(feature = "cuda"))]
     {
@@ -199,7 +199,7 @@ pub fn fused_nhwc_rmsnorm_bf16(x: &Tensor, gamma: &Tensor, apply_silu: bool) -> 
 pub fn upsample_nearest2d_nhwc_bf16(x: &Tensor) -> Result<Tensor> {
     #[cfg(feature = "cuda")]
     {
-        return cuda_impl::upsample_nearest2d_nhwc_bf16(x);
+        cuda_impl::upsample_nearest2d_nhwc_bf16(x)
     }
     #[cfg(not(feature = "cuda"))]
     {
@@ -211,7 +211,7 @@ pub fn upsample_nearest2d_nhwc_bf16(x: &Tensor) -> Result<Tensor> {
 pub fn vae_nhwc_to_rgb_u8(x_nhwc_bf16: &Tensor) -> Result<(usize, usize, Vec<u8>)> {
     #[cfg(feature = "cuda")]
     {
-        return cuda_impl::vae_nhwc_to_rgb_u8(x_nhwc_bf16);
+        cuda_impl::vae_nhwc_to_rgb_u8(x_nhwc_bf16)
     }
     #[cfg(not(feature = "cuda"))]
     {
@@ -235,10 +235,10 @@ pub fn vae_tile_scatter_add_nhwc_bf16(
 ) -> Result<()> {
     #[cfg(feature = "cuda")]
     {
-        return cuda_impl::vae_tile_scatter_add_nhwc_bf16(
+        cuda_impl::vae_tile_scatter_add_nhwc_bf16(
             tile_nhwc, accum_nhwc, weight_sum, gy, gx, feather, has_top, has_bottom, has_left,
             has_right,
-        );
+        )
     }
     #[cfg(not(feature = "cuda"))]
     {
@@ -256,7 +256,7 @@ pub fn vae_accum_nhwc_f32_to_rgb_u8(
 ) -> Result<(usize, usize, Vec<u8>)> {
     #[cfg(feature = "cuda")]
     {
-        return cuda_impl::vae_accum_nhwc_f32_to_rgb_u8(accum_nhwc, weight_sum);
+        cuda_impl::vae_accum_nhwc_f32_to_rgb_u8(accum_nhwc, weight_sum)
     }
     #[cfg(not(feature = "cuda"))]
     {
@@ -271,7 +271,7 @@ pub fn vae_accum_nhwc_f32_to_image_f32_inplace(
 ) -> Result<()> {
     #[cfg(feature = "cuda")]
     {
-        return cuda_impl::vae_accum_nhwc_f32_to_image_f32_inplace(accum_nhwc, weight_sum);
+        cuda_impl::vae_accum_nhwc_f32_to_image_f32_inplace(accum_nhwc, weight_sum)
     }
     #[cfg(not(feature = "cuda"))]
     {
@@ -283,7 +283,7 @@ pub fn vae_accum_nhwc_f32_to_image_f32_inplace(
 pub fn vae_attn_d384_qkv_bf16(qkv: &Tensor, scale: f32) -> Result<Tensor> {
     #[cfg(feature = "cuda")]
     {
-        return cuda_impl::vae_attn_d384_qkv_bf16(qkv, scale);
+        cuda_impl::vae_attn_d384_qkv_bf16(qkv, scale)
     }
     #[cfg(not(feature = "cuda"))]
     {
@@ -299,7 +299,7 @@ pub fn gelu_mxfp8_linear(
 ) -> Result<Tensor> {
     #[cfg(feature = "cuda")]
     {
-        return cuda_impl::gelu_mxfp8_linear(x, w_fp8, w_scale_blocked);
+        cuda_impl::gelu_mxfp8_linear(x, w_fp8, w_scale_blocked)
     }
     #[cfg(not(feature = "cuda"))]
     {
@@ -318,14 +318,14 @@ pub fn adaln_mxfp8_linear_packed(
 ) -> Result<Tensor> {
     #[cfg(feature = "cuda")]
     {
-        return cuda_impl::adaln_mxfp8_linear_packed(
+        cuda_impl::adaln_mxfp8_linear_packed(
             x,
             mod_sum,
             w_fp8,
             w_scale_blocked,
             eps,
             leading_dims,
-        );
+        )
     }
     #[cfg(not(feature = "cuda"))]
     {
@@ -347,7 +347,7 @@ pub fn residual_gate_adaln_mxfp8_linear_packed(
 ) -> Result<(Tensor, Tensor)> {
     #[cfg(feature = "cuda")]
     {
-        return cuda_impl::residual_gate_adaln_mxfp8_linear_packed(
+        cuda_impl::residual_gate_adaln_mxfp8_linear_packed(
             x,
             y,
             mod_prev,
@@ -356,7 +356,7 @@ pub fn residual_gate_adaln_mxfp8_linear_packed(
             w_scale_blocked,
             eps,
             leading_dims,
-        );
+        )
     }
     #[cfg(not(feature = "cuda"))]
     {
@@ -382,7 +382,7 @@ pub fn fused_adaln_layernorm_bf16(
 ) -> Result<Tensor> {
     #[cfg(feature = "cuda")]
     {
-        return cuda_impl::fused_adaln_layernorm_bf16(x, scale, shift, eps);
+        cuda_impl::fused_adaln_layernorm_bf16(x, scale, shift, eps)
     }
     #[cfg(not(feature = "cuda"))]
     {
@@ -398,7 +398,7 @@ pub fn fused_adaln_layernorm_packed_bf16(
 ) -> Result<Tensor> {
     #[cfg(feature = "cuda")]
     {
-        return cuda_impl::fused_adaln_layernorm_packed_bf16(x, mod_sum, eps);
+        cuda_impl::fused_adaln_layernorm_packed_bf16(x, mod_sum, eps)
     }
     #[cfg(not(feature = "cuda"))]
     {
@@ -410,7 +410,7 @@ pub fn fused_adaln_layernorm_packed_bf16(
 pub fn fused_rope_3d_bshd_bf16(x: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
     #[cfg(feature = "cuda")]
     {
-        return cuda_impl::fused_rope_3d_bshd_bf16(x, cos, sin);
+        cuda_impl::fused_rope_3d_bshd_bf16(x, cos, sin)
     }
     #[cfg(not(feature = "cuda"))]
     {
@@ -422,7 +422,7 @@ pub fn fused_rope_3d_bshd_bf16(x: &Tensor, cos: &Tensor, sin: &Tensor) -> Result
 pub fn fused_residual_gate_bf16(x: &Tensor, y: &Tensor, gate: &Tensor) -> Result<Tensor> {
     #[cfg(feature = "cuda")]
     {
-        return cuda_impl::fused_residual_gate_bf16(x, y, gate);
+        cuda_impl::fused_residual_gate_bf16(x, y, gate)
     }
     #[cfg(not(feature = "cuda"))]
     {
@@ -438,7 +438,7 @@ pub fn fused_residual_gate_packed_bf16(
 ) -> Result<Tensor> {
     #[cfg(feature = "cuda")]
     {
-        return cuda_impl::fused_residual_gate_packed_bf16(x, y, mod_sum);
+        cuda_impl::fused_residual_gate_packed_bf16(x, y, mod_sum)
     }
     #[cfg(not(feature = "cuda"))]
     {
@@ -455,7 +455,7 @@ pub fn adaln_quantize_nvfp4_bf16(
 ) -> Result<Nvfp4Quantized> {
     #[cfg(feature = "cuda")]
     {
-        return cuda_impl::adaln_quantize_nvfp4_bf16(x, scale, shift, eps);
+        cuda_impl::adaln_quantize_nvfp4_bf16(x, scale, shift, eps)
     }
     #[cfg(not(feature = "cuda"))]
     {
@@ -473,7 +473,7 @@ pub fn nvfp4_linear_prequant(
 ) -> Result<Tensor> {
     #[cfg(feature = "cuda")]
     {
-        return cuda_impl::nvfp4_linear_prequant(xq, w_fp4, w_scale_blocked, w_scale_2, leading_dims);
+        cuda_impl::nvfp4_linear_prequant(xq, w_fp4, w_scale_blocked, w_scale_2, leading_dims)
     }
     #[cfg(not(feature = "cuda"))]
     {
@@ -493,7 +493,7 @@ pub fn flash_attn_fa2_bshd_strided_v(
 ) -> Result<Tensor> {
     #[cfg(feature = "cuda")]
     {
-        return cuda_impl::flash_attn_fa2_bshd_strided_v(
+        cuda_impl::flash_attn_fa2_bshd_strided_v(
             q,
             k,
             v_packed,
@@ -501,7 +501,7 @@ pub fn flash_attn_fa2_bshd_strided_v(
             v_col_offset,
             scale,
             is_causal,
-        );
+        )
     }
     #[cfg(not(feature = "cuda"))]
     {
@@ -524,7 +524,7 @@ pub fn fused_rmsnorm_rope_3d_bshd_bf16(
 ) -> Result<Tensor> {
     #[cfg(feature = "cuda")]
     {
-        return cuda_impl::fused_rmsnorm_rope_3d_bshd_bf16(
+        cuda_impl::fused_rmsnorm_rope_3d_bshd_bf16(
             x,
             weight,
             cos,
@@ -534,7 +534,7 @@ pub fn fused_rmsnorm_rope_3d_bshd_bf16(
             x_row_stride,
             x_col_offset,
             eps,
-        );
+        )
     }
     #[cfg(not(feature = "cuda"))]
     {
@@ -551,7 +551,7 @@ pub fn gelu_nvfp4_linear(
 ) -> Result<Tensor> {
     #[cfg(feature = "cuda")]
     {
-        return cuda_impl::gelu_nvfp4_linear(x, w_fp4, w_scale_blocked, w_scale_2);
+        cuda_impl::gelu_nvfp4_linear(x, w_fp4, w_scale_blocked, w_scale_2)
     }
     #[cfg(not(feature = "cuda"))]
     {
@@ -573,7 +573,7 @@ pub fn adaln_nvfp4_linear(
 ) -> Result<Tensor> {
     #[cfg(feature = "cuda")]
     {
-        return cuda_impl::adaln_nvfp4_linear(
+        cuda_impl::adaln_nvfp4_linear(
             x,
             scale,
             shift,
@@ -582,7 +582,7 @@ pub fn adaln_nvfp4_linear(
             w_scale_2,
             eps,
             leading_dims,
-        );
+        )
     }
     #[cfg(not(feature = "cuda"))]
     {
@@ -603,7 +603,7 @@ pub fn adaln_nvfp4_linear_packed(
 ) -> Result<Tensor> {
     #[cfg(feature = "cuda")]
     {
-        return cuda_impl::adaln_nvfp4_linear_packed(
+        cuda_impl::adaln_nvfp4_linear_packed(
             x,
             mod_sum,
             w_fp4,
@@ -611,7 +611,7 @@ pub fn adaln_nvfp4_linear_packed(
             w_scale_2,
             eps,
             leading_dims,
-        );
+        )
     }
     #[cfg(not(feature = "cuda"))]
     {
@@ -640,9 +640,9 @@ pub fn adaln_nvfp4_qkv(
 ) -> Result<(Tensor, Tensor, Tensor)> {
     #[cfg(feature = "cuda")]
     {
-        return cuda_impl::adaln_nvfp4_qkv(
+        cuda_impl::adaln_nvfp4_qkv(
             x, scale, shift, wq, wqs, s2q, wk, wks, s2k, wv, wvs, s2v, eps, b, sq,
-        );
+        )
     }
     #[cfg(not(feature = "cuda"))]
     {
@@ -670,9 +670,9 @@ pub fn adaln_nvfp4_qkv_packed(
 ) -> Result<(Tensor, Tensor, Tensor)> {
     #[cfg(feature = "cuda")]
     {
-        return cuda_impl::adaln_nvfp4_qkv_packed(
+        cuda_impl::adaln_nvfp4_qkv_packed(
             x, mod_sum, wq, wqs, s2q, wk, wks, s2k, wv, wvs, s2v, eps, b, sq,
-        );
+        )
     }
     #[cfg(not(feature = "cuda"))]
     {

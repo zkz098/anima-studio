@@ -308,7 +308,7 @@ pub fn residual_gate_adaln_layernorm_packed_bf16(
         || d == 0
         || mod_prev_stride < 3 * d
         || mod_next_stride < 2 * d
-        || total % (g * d) != 0
+        || !total.is_multiple_of(g * d)
         || y.shape() != x.shape()
     {
         bail!(

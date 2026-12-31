@@ -154,7 +154,7 @@ impl DiTAttention {
                 anima_cuda_ops::AttnBackend::Sage | anima_cuda_ops::AttnBackend::Fa2
             )
             && matches!(self.head_dim, 64 | 128)
-            && (self.n_heads * self.head_dim) % 8 == 0
+            && (self.n_heads * self.head_dim).is_multiple_of(8)
     }
 
     pub(super) fn run_fused_qkv_attn_bshd(

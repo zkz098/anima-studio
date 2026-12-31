@@ -140,11 +140,9 @@ impl LoraBypass {
                 *up_t = up_t.to_device(device)?;
             }
             Self::BlockDiag3 { parts, .. } => {
-                for slot in parts.iter_mut() {
-                    if let Some((dt, ut)) = slot {
-                        *dt = dt.to_device(device)?;
-                        *ut = ut.to_device(device)?;
-                    }
+                for (dt, ut) in parts.iter_mut().flatten() {
+                    *dt = dt.to_device(device)?;
+                    *ut = ut.to_device(device)?;
                 }
             }
         }
@@ -773,7 +771,10 @@ fn fuse_three_mxfp8(
     wc: &Tensor,
     sc: &Tensor,
 ) -> candle_core::Result<Option<LinearLayer>> {
-    if wa.dims()[0] % 128 != 0 || wb.dims()[0] % 128 != 0 || wc.dims()[0] % 128 != 0 {
+    if !wa.dims()[0].is_multiple_of(128)
+        || !wb.dims()[0].is_multiple_of(128)
+        || !wc.dims()[0].is_multiple_of(128)
+    {
         return Ok(None);
     }
     let w = Tensor::cat(&[wa, wb, wc], 0)?.contiguous()?;
@@ -817,7 +818,10 @@ fn fuse_three_nvfp4(
     sc: &Tensor,
     s2c: f32,
 ) -> candle_core::Result<Option<LinearLayer>> {
-    if wa.dims()[0] % 128 != 0 || wb.dims()[0] % 128 != 0 || wc.dims()[0] % 128 != 0 {
+    if !wa.dims()[0].is_multiple_of(128)
+        || !wb.dims()[0].is_multiple_of(128)
+        || !wc.dims()[0].is_multiple_of(128)
+    {
         return Ok(None);
     }
     let s2_fused = s2a.max(s2b).max(s2c);

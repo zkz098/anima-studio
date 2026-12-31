@@ -15,7 +15,7 @@ pub use cuda_impl::{
 pub fn cuda_mempool_set_threshold(threshold: u64) -> Result<()> {
     #[cfg(feature = "cuda")]
     {
-        return cuda_impl::cuda_mempool_set_threshold(threshold);
+        cuda_impl::cuda_mempool_set_threshold(threshold)
     }
     #[cfg(not(feature = "cuda"))]
     {
@@ -27,7 +27,7 @@ pub fn cuda_mempool_set_threshold(threshold: u64) -> Result<()> {
 pub fn cuda_mempool_trim(min_bytes_to_keep: usize) -> Result<()> {
     #[cfg(feature = "cuda")]
     {
-        return cuda_impl::cuda_mempool_trim(min_bytes_to_keep);
+        cuda_impl::cuda_mempool_trim(min_bytes_to_keep)
     }
     #[cfg(not(feature = "cuda"))]
     {
@@ -54,7 +54,7 @@ pub struct PinnedHostGuard;
 pub fn pin_cpu_tensor(t: &Tensor) -> Option<PinnedHostGuard> {
     #[cfg(feature = "cuda")]
     {
-        return cuda_impl::pin_cpu_tensor(t);
+        cuda_impl::pin_cpu_tensor(t)
     }
     #[cfg(not(feature = "cuda"))]
     {
@@ -66,7 +66,7 @@ pub fn pin_cpu_tensor(t: &Tensor) -> Option<PinnedHostGuard> {
 pub fn copy_h2d_async_tensor(t: &Tensor, gpu: &candle_core::Device) -> Result<Tensor> {
     #[cfg(feature = "cuda")]
     {
-        return cuda_impl::copy_h2d_async_tensor(t, gpu);
+        cuda_impl::copy_h2d_async_tensor(t, gpu)
     }
     #[cfg(not(feature = "cuda"))]
     {
@@ -77,7 +77,7 @@ pub fn copy_h2d_async_tensor(t: &Tensor, gpu: &candle_core::Device) -> Result<Te
 pub fn copy_stream_commit() -> Result<()> {
     #[cfg(feature = "cuda")]
     {
-        return cuda_impl::copy_stream_commit();
+        cuda_impl::copy_stream_commit()
     }
     #[cfg(not(feature = "cuda"))]
     {
@@ -88,7 +88,7 @@ pub fn copy_stream_commit() -> Result<()> {
 pub fn copy_stream_wait(gpu: &candle_core::Device) -> Result<()> {
     #[cfg(feature = "cuda")]
     {
-        return cuda_impl::copy_stream_wait(gpu);
+        cuda_impl::copy_stream_wait(gpu)
     }
     #[cfg(not(feature = "cuda"))]
     {
@@ -100,7 +100,7 @@ pub fn copy_stream_wait(gpu: &candle_core::Device) -> Result<()> {
 pub fn slot_mark_done(slot: usize, gpu: &candle_core::Device) -> Result<()> {
     #[cfg(feature = "cuda")]
     {
-        return cuda_impl::slot_mark_done(slot, gpu);
+        cuda_impl::slot_mark_done(slot, gpu)
     }
     #[cfg(not(feature = "cuda"))]
     {
@@ -117,7 +117,7 @@ pub fn copy_h2d_slot_async_into(
 ) -> Result<()> {
     #[cfg(feature = "cuda")]
     {
-        return cuda_impl::copy_h2d_slot_async_into(slot, wait_slot_event, dst_gpu, src_cpu);
+        cuda_impl::copy_h2d_slot_async_into(slot, wait_slot_event, dst_gpu, src_cpu)
     }
     #[cfg(not(feature = "cuda"))]
     {
@@ -129,7 +129,7 @@ pub fn copy_h2d_slot_async_into(
 pub fn copy_broadcast_b2_bf16(dst_b2: &Tensor, src_b1: &Tensor) -> Result<()> {
     #[cfg(feature = "cuda")]
     {
-        return cuda_impl::copy_broadcast_b2_bf16(dst_b2, src_b1);
+        cuda_impl::copy_broadcast_b2_bf16(dst_b2, src_b1)
     }
     #[cfg(not(feature = "cuda"))]
     {
@@ -141,7 +141,7 @@ pub fn copy_broadcast_b2_bf16(dst_b2: &Tensor, src_b1: &Tensor) -> Result<()> {
 pub fn fill_scalar_bf16(dst: &Tensor, val: f32) -> Result<()> {
     #[cfg(feature = "cuda")]
     {
-        return cuda_impl::fill_scalar_bf16(dst, val);
+        cuda_impl::fill_scalar_bf16(dst, val)
     }
     #[cfg(not(feature = "cuda"))]
     {
@@ -159,7 +159,7 @@ pub fn cfg_euler_step_bf16(
 ) -> Result<()> {
     #[cfg(feature = "cuda")]
     {
-        return cuda_impl::cfg_euler_step_bf16(x_inout, v_b, batch, cfg, dt);
+        cuda_impl::cfg_euler_step_bf16(x_inout, v_b, batch, cfg, dt)
     }
     #[cfg(not(feature = "cuda"))]
     {
@@ -182,9 +182,9 @@ pub fn cfg_dpmpp2m_step_bf16(
 ) -> Result<()> {
     #[cfg(feature = "cuda")]
     {
-        return cuda_impl::cfg_dpmpp2m_step_bf16(
+        cuda_impl::cfg_dpmpp2m_step_bf16(
             x_inout, v_b, prev_x0_inout, has_prev, batch, cfg, sigma, ratio, corr_coeff,
-        );
+        )
     }
     #[cfg(not(feature = "cuda"))]
     {
@@ -209,9 +209,9 @@ pub fn sage2pp_qkv_rope_bshd_bf16(
 ) -> Result<Tensor> {
     #[cfg(feature = "cuda")]
     {
-        return cuda_impl::sage2pp_qkv_rope_bshd_bf16(
+        cuda_impl::sage2pp_qkv_rope_bshd_bf16(
             qkv, q_norm_w, k_norm_w, cos, sin, b, s, h, d, eps, sm_scale,
-        );
+        )
     }
     #[cfg(not(feature = "cuda"))]
     {
@@ -228,7 +228,7 @@ pub fn mxfp8_linear_add_inplace(
 ) -> Result<()> {
     #[cfg(feature = "cuda")]
     {
-        return cuda_impl::mxfp8_linear_add_inplace(x, w_fp8, w_scale_blocked, y_inout);
+        cuda_impl::mxfp8_linear_add_inplace(x, w_fp8, w_scale_blocked, y_inout)
     }
     #[cfg(not(feature = "cuda"))]
     {
@@ -246,7 +246,7 @@ pub fn nvfp4_linear_add_inplace(
 ) -> Result<()> {
     #[cfg(feature = "cuda")]
     {
-        return cuda_impl::nvfp4_linear_add_inplace(x, w_fp4, w_scale_blocked, w_scale_2, y_inout);
+        cuda_impl::nvfp4_linear_add_inplace(x, w_fp4, w_scale_blocked, w_scale_2, y_inout)
     }
     #[cfg(not(feature = "cuda"))]
     {
@@ -262,7 +262,7 @@ pub fn cuda_available() -> bool {
 pub fn cuda_mem_info() -> Result<(usize, usize)> {
     #[cfg(feature = "cuda")]
     {
-        return cuda_impl::cuda_mem_info();
+        cuda_impl::cuda_mem_info()
     }
     #[cfg(not(feature = "cuda"))]
     {
@@ -273,7 +273,7 @@ pub fn cuda_mem_info() -> Result<(usize, usize)> {
 pub fn mxfp8_linear(x: &Tensor, w_fp8: &Tensor, w_scale_blocked: &Tensor) -> Result<Tensor> {
     #[cfg(feature = "cuda")]
     {
-        return cuda_impl::mxfp8_linear(x, w_fp8, w_scale_blocked);
+        cuda_impl::mxfp8_linear(x, w_fp8, w_scale_blocked)
     }
     #[cfg(not(feature = "cuda"))]
     {
@@ -290,7 +290,7 @@ pub fn nvfp4_linear(
 ) -> Result<Tensor> {
     #[cfg(feature = "cuda")]
     {
-        return cuda_impl::nvfp4_linear(x, w_fp4, w_scale_blocked, w_scale_2);
+        cuda_impl::nvfp4_linear(x, w_fp4, w_scale_blocked, w_scale_2)
     }
     #[cfg(not(feature = "cuda"))]
     {
@@ -335,7 +335,7 @@ pub fn flash_attn_wmma_bf16(
 ) -> Result<Tensor> {
     #[cfg(feature = "cuda")]
     {
-        return cuda_impl::flash_attn_bf16(q, k, v, scale, is_causal);
+        cuda_impl::flash_attn_bf16(q, k, v, scale, is_causal)
     }
     #[cfg(not(feature = "cuda"))]
     {
@@ -355,7 +355,7 @@ pub fn flash_attn_fa2(
 ) -> Result<Tensor> {
     #[cfg(feature = "cuda")]
     {
-        return cuda_impl::flash_attn_fa2_bf16(q, k, v, scale, is_causal);
+        cuda_impl::flash_attn_fa2_bf16(q, k, v, scale, is_causal)
     }
     #[cfg(not(feature = "cuda"))]
     {
@@ -409,7 +409,7 @@ pub fn sage2pp_bshd_bf16(
 ) -> Result<Tensor> {
     #[cfg(feature = "cuda")]
     {
-        return cuda_impl::sage2pp_bshd_bf16(q, k, v, scale, is_causal);
+        cuda_impl::sage2pp_bshd_bf16(q, k, v, scale, is_causal)
     }
     #[cfg(not(feature = "cuda"))]
     {
@@ -429,7 +429,7 @@ pub fn sage2pp_bshd_strided_v_bf16(
 ) -> Result<Tensor> {
     #[cfg(feature = "cuda")]
     {
-        return cuda_impl::sage2pp_bshd_strided_v_bf16(
+        cuda_impl::sage2pp_bshd_strided_v_bf16(
             q,
             k,
             v_packed,
@@ -437,7 +437,7 @@ pub fn sage2pp_bshd_strided_v_bf16(
             v_col_offset,
             scale,
             is_causal,
-        );
+        )
     }
     #[cfg(not(feature = "cuda"))]
     {
@@ -504,7 +504,7 @@ pub fn flash_attn_fa2_bshd(
 ) -> Result<Tensor> {
     #[cfg(feature = "cuda")]
     {
-        return cuda_impl::flash_attn_fa2_bshd(q, k, v, scale, is_causal);
+        cuda_impl::flash_attn_fa2_bshd(q, k, v, scale, is_causal)
     }
     #[cfg(not(feature = "cuda"))]
     {

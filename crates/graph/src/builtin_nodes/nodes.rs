@@ -407,10 +407,10 @@ impl NodeExecutor for KSamplerNode {
                     });
                 }
 
-                if step % 2 == 0 || step == total {
-                    if let Ok(rgb_t) = latent_fmt.latent_to_rgb_preview(x) {
-                        let _ = preview_tx.try_send(rgb_t);
-                    }
+                if (step % 2 == 0 || step == total)
+                    && let Ok(rgb_t) = latent_fmt.latent_to_rgb_preview(x)
+                {
+                    let _ = preview_tx.try_send(rgb_t);
                 }
                 !ctx.is_cancelled()
             },

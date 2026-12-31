@@ -68,6 +68,12 @@ pub fn load_native_blackwell_weights(
     Ok((dense_gpu, quant_store))
 }
 
+pub type LoadedBlackwellWeights = (
+    HashMap<String, Tensor>,
+    HashMap<String, Tensor>,
+    NativeQuantWeights,
+);
+
 /// Parallelized, Direct-to-CPU-aware Blackwell checkpoint loader.
 /// When `resident_blocks = Some(keep)` and `device` is CUDA, all tensors belonging to
 /// `blocks.<idx>.*` with `idx >= keep` are loaded directly from mmap into CPU RAM
@@ -77,11 +83,7 @@ pub fn load_native_blackwell_weights_ex(
     device: &Device,
     dtype: DType,
     resident_blocks: Option<usize>,
-) -> Result<(
-    HashMap<String, Tensor>,
-    HashMap<String, Tensor>,
-    NativeQuantWeights,
-)> {
+) -> Result<LoadedBlackwellWeights> {
     let file = File::open(path)
         .with_context(|| format!("failed to open checkpoint {}", path.display()))?;
     // SAFETY: read-only memory mapping of local safetensors file.
@@ -111,11 +113,7 @@ fn load_native_blackwell_sequential(
     device: &Device,
     dtype: DType,
     resident_blocks: Option<usize>,
-) -> Result<(
-    HashMap<String, Tensor>,
-    HashMap<String, Tensor>,
-    NativeQuantWeights,
-)> {
+) -> Result<LoadedBlackwellWeights> {
     let mut dense_gpu: HashMap<String, Tensor> = HashMap::with_capacity(names.len());
     let mut dense_cpu: HashMap<String, Tensor> = HashMap::new();
     let mut quant_store = NativeQuantWeights::default();
@@ -165,7 +163,7 @@ mod cuda_loader {
     use candle_core::{DType, Device, Tensor};
     use safetensors::SafeTensors;
 
-    use super::{is_cpu_target, is_quant_meta_key, parse_quant_format};
+    use super::{LoadedBlackwellWeights, is_cpu_target, is_quant_meta_key, parse_quant_format};
     use crate::common::quant::dequant::{st_dtype_to_candle, view_to_tensor};
     use crate::common::quant::linear::{LinearLayer, NativeQuantWeights};
 
@@ -421,11 +419,7 @@ mod cuda_loader {
         device: &Device,
         dtype: DType,
         resident_blocks: Option<usize>,
-    ) -> Result<(
-        HashMap<String, Tensor>,
-        HashMap<String, Tensor>,
-        NativeQuantWeights,
-    )> {
+    ) -> Result<LoadedBlackwellWeights> {
         let n_workers = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)

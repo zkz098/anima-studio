@@ -495,6 +495,7 @@ impl CudaGraphSlots {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn ensure_b1_slot(
         &mut self,
         dit: &AnimaDiT,
@@ -604,11 +605,7 @@ impl FusedStepState {
                 } else {
                     0.0
                 };
-                let ratio = if sigma > 1e-6 {
-                    (sigma_next / sigma) as f32
-                } else {
-                    0.0
-                };
+                let ratio = if sigma > 1e-6 { sigma_next / sigma } else { 0.0 };
                 anima_cuda_ops::cfg_dpmpp2m_step_bf16(
                     x, v, prev_x0, use_corr, batch, cfg, sigma, ratio, corr,
                 )?;

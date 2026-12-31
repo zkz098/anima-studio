@@ -23,6 +23,8 @@
 #include <tuple>
 #include <vector>
 
+#include "../anima_ops_api.h"
+
 static constexpr size_t WORKSPACE_BYTES = 32ULL * 1024 * 1024;
 static constexpr float FP8_E4M3_MAX = 448.0f;
 static constexpr float FP4_E2M1_MAX = 6.0f;

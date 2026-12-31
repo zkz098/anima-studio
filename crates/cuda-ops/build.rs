@@ -16,7 +16,7 @@ const BW_SOURCES: [&str; 10] = [
     "csrc/bw/bw_runtime.cu",
     "csrc/bw/bw_vae.cu",
 ];
-const BW_HEADERS: [&str; 1] = ["csrc/bw/bw_common.cuh"];
+const BW_HEADERS: [&str; 2] = ["csrc/bw/bw_common.cuh", "csrc/anima_ops_api.h"];
 
 const FA2_SOURCES: [&str; 5] = [
     "csrc/fa2/flash_api_bf16.cu",
@@ -71,6 +71,7 @@ struct BuildConfig {
     fa2_arch: String,
     cutlass_include: String,
     werror: bool,
+    ptxas_v: bool,
     force_all: bool,
 }
 
@@ -113,11 +114,16 @@ impl BuildConfig {
             env::var("ANIMA_NVCC_WERROR").as_deref(),
             Ok("1" | "true" | "yes")
         );
+        let ptxas_v = matches!(
+            env::var("ANIMA_NVCC_PTXAS_V").as_deref(),
+            Ok("1" | "true" | "yes")
+        );
 
         // Track build configuration changes in a stamp file to force rebuild only when flags change.
         let stamp_path = out_dir.join("build_stamp.txt");
-        let stamp_val =
-            format!("v2|{arch}|{bw_arch}|{fa2_arch}|{ccbin:?}|{cutlass_include}|{werror}");
+        let stamp_val = format!(
+            "v2|{arch}|{bw_arch}|{fa2_arch}|{ccbin:?}|{cutlass_include}|{werror}|{ptxas_v}"
+        );
         let prev_stamp = fs::read_to_string(&stamp_path).ok();
         let force_all = prev_stamp.as_deref() != Some(stamp_val.as_str());
         if force_all {
@@ -134,6 +140,7 @@ impl BuildConfig {
             fa2_arch,
             cutlass_include,
             werror,
+            ptxas_v,
             force_all,
         }
     }
@@ -181,6 +188,7 @@ fn emit_rerun_directives() {
         "ANIMA_FA2_ARCH",
         "ANIMA_CUTLASS_DIR",
         "ANIMA_NVCC_WERROR",
+        "ANIMA_NVCC_PTXAS_V",
     ] {
         println!("cargo:rerun-if-env-changed={var}");
     }
@@ -223,6 +231,9 @@ fn compile_single_bw(cfg: &BuildConfig, src: &str, obj_path: &Path) {
     if cfg.werror {
         cmd.arg("-Werror")
             .arg("default-stream-launch,ext-lambda-captures-this");
+    }
+    if cfg.ptxas_v {
+        cmd.arg("-Xptxas=-v");
     }
     run_nvcc(cfg, cmd, src);
 }
@@ -391,6 +402,24 @@ fn emit_link_directives(out_dir: &Path, cuda_home: &str) {
     println!("cargo:rustc-link-lib=stdc++");
 }
 
+fn generate_ffi_bindings(out_dir: &Path) {
+    let bindings = bindgen::Builder::default()
+        .header("csrc/anima_ops_api.h")
+        .allowlist_function("anima_.*")
+        .layout_tests(false)
+        .generate_comments(false)
+        .rust_target(
+            bindgen::RustTarget::stable(85, 0).unwrap_or_else(|_| panic!("invalid rust target")),
+        )
+        .rust_edition(bindgen::RustEdition::Edition2024)
+        .parse_callbacks(Box::new(bindgen::CargoCallbacks::new()))
+        .generate()
+        .expect("failed to generate bindgen FFI bindings from csrc/anima_ops_api.h");
+    bindings
+        .write_to_file(out_dir.join("anima_ops_bindings.rs"))
+        .expect("failed to write anima_ops_bindings.rs");
+}
+
 fn main() {
     emit_rerun_directives();
     if env::var_os("CARGO_FEATURE_CUDA").is_none() {
@@ -398,6 +427,7 @@ fn main() {
     }
 
     let cfg = BuildConfig::from_env();
+    generate_ffi_bindings(&cfg.out_dir);
     let (bw_objs, bw_rebuilt) = compile_blackwell_ops(&cfg);
     let (fa2_objs, fa2_rebuilt) = compile_fa2_sources(&cfg);
     let (sage_obj, sage_rebuilt) = compile_sage_source(&cfg);

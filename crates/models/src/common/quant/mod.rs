@@ -106,6 +106,12 @@ impl BlockSlabBuilder {
     }
 }
 
+impl Default for BlockSlabBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub fn slab_view(slab: &Tensor, desc: &SlabSliceDesc) -> candle_core::Result<Tensor> {
     slab.narrow(0, desc.elem_offset, desc.elem_count)?
         .reshape(desc.shape.as_slice())

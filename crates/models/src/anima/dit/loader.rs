@@ -110,11 +110,9 @@ impl AnimaDiT {
         let per_blk = file_bytes / (num_blocks + 2);
         let overhead = per_blk * 4;
         let avail = max_vram_bytes.saturating_sub(overhead);
-        let keep = if per_blk == 0 {
-            num_blocks
-        } else {
-            (avail / per_blk).max(1).min(num_blocks)
-        };
+        let keep = avail
+            .checked_div(per_blk)
+            .map_or(num_blocks, |q| q.max(1).min(num_blocks));
         Ok(keep)
     }
 

@@ -155,7 +155,7 @@ pub fn fused_adaln_layernorm_bf16(
     let orig_shape = x.shape().clone();
     let (g, d) = scale.dims2()?;
     let total = x.elem_count();
-    if g == 0 || d == 0 || total % (g * d) != 0 {
+    if g == 0 || d == 0 || !total.is_multiple_of(g * d) {
         bail!(
             "fused_adaln_layernorm_bf16 shape mismatch: x={:?}, scale={:?}",
             x.shape(),
@@ -248,7 +248,7 @@ pub fn fused_adaln_layernorm_packed_bf16(
     let d = x_dims[x_dims.len() - 1];
     let (g, mod_stride) = mod_sum.dims2()?;
     let total = x.elem_count();
-    if g == 0 || d == 0 || mod_stride < 2 * d || total % (g * d) != 0 {
+    if g == 0 || d == 0 || mod_stride < 2 * d || !total.is_multiple_of(g * d) {
         bail!(
             "fused_adaln_layernorm_packed_bf16 shape mismatch: x={:?}, mod_sum={:?}",
             x.shape(),
@@ -416,7 +416,7 @@ impl CustomOp3 for FusedResidualGateOp {
 pub fn fused_residual_gate_bf16(x: &Tensor, y: &Tensor, gate: &Tensor) -> Result<Tensor> {
     let (g, d) = gate.dims2()?;
     let total = x.elem_count();
-    if g == 0 || d == 0 || total % (g * d) != 0 || y.shape() != x.shape() {
+    if g == 0 || d == 0 || !total.is_multiple_of(g * d) || y.shape() != x.shape() {
         bail!(
             "fused_residual_gate_bf16 shape mismatch: x={:?}, y={:?}, gate={:?}",
             x.shape(),
@@ -508,7 +508,7 @@ pub fn fused_residual_gate_packed_bf16(
     let d = x_dims[x_dims.len() - 1];
     let (g, mod_stride) = mod_sum.dims2()?;
     let total = x.elem_count();
-    if g == 0 || d == 0 || mod_stride < 3 * d || total % (g * d) != 0 || y.shape() != x.shape()
+    if g == 0 || d == 0 || mod_stride < 3 * d || !total.is_multiple_of(g * d) || y.shape() != x.shape()
     {
         bail!(
             "fused_residual_gate_packed_bf16 shape mismatch: x={:?}, y={:?}, mod_sum={:?}",

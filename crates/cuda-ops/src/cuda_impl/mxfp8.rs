@@ -184,7 +184,7 @@ pub fn adaln_mxfp8_linear_packed(
     let k = x_dims[x_dims.len() - 1];
     let (g, mod_stride) = mod_sum.dims2()?;
     let total = x.elem_count();
-    if g == 0 || k == 0 || mod_stride < 2 * k || total % (g * k) != 0 {
+    if g == 0 || k == 0 || mod_stride < 2 * k || !total.is_multiple_of(g * k) {
         bail!(
             "adaln_mxfp8_linear_packed shape mismatch: x={:?}, mod_sum={:?}",
             x.shape(),
@@ -331,7 +331,7 @@ pub fn residual_gate_adaln_mxfp8_linear_packed(
         || k == 0
         || mod_prev_stride < 3 * k
         || mod_next_stride < 2 * k
-        || total % (g * k) != 0
+        || !total.is_multiple_of(g * k)
         || y.shape() != x.shape()
     {
         bail!(

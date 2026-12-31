@@ -1,6 +1,6 @@
 #include "bw_common.cuh"
 
-DeviceState& anima_bw_anima_bw_get_state() {
+DeviceState& anima_bw_get_state() {
     static DeviceState s;
     return s;
 }

@@ -8,6 +8,7 @@
 
 #include "sage_quant.cuh"
 #include "qk_int_sv_f8_cuda_sm89.cuh"
+#include "../anima_ops_api.h"
 
 namespace {
 

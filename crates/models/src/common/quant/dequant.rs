@@ -135,6 +135,7 @@ pub fn dequantize_mxfp8(
 }
 
 /// Dequantize a ComfyUI NVFP4 linear weight (packed `U8` high-nibble-even + swizzled `F8_E4M3` block scales + `F32` tensor scale, group size 16).
+#[allow(clippy::too_many_arguments)]
 pub fn dequantize_nvfp4(
     weight_bytes: &[u8],
     scale_bytes: &[u8],

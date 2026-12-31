@@ -16,3 +16,9 @@ half.workspace = true
 [dev-dependencies]
 safetensors.workspace = true
 memmap2.workspace = true
+
+[build-dependencies]
+bindgen.workspace = true
+
+[lints]
+workspace = true

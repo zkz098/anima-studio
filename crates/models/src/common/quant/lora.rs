@@ -11,7 +11,9 @@ use safetensors::tensor::TensorView;
 
 use super::dequant::{dequantize_mxfp8, dequantize_nvfp4, view_to_tensor};
 use super::linear::{LinearLayer, LoraBypass, NativeQuantWeights};
-use super::loader::{is_quant_meta_key, load_native_blackwell_weights_ex, parse_quant_format};
+use super::loader::{
+    LoadedBlackwellWeights, is_quant_meta_key, load_native_blackwell_weights_ex, parse_quant_format,
+};
 
 /// Normalize a LoRA tensor key prefix (supporting Kohya `lora_unet_*` / `diffusion_model.*` / `net.*`)
 /// into the stripped module path matching `AnimaDiT` weights (e.g. `blocks.0.self_attn.q_proj`).
@@ -304,11 +306,7 @@ pub fn load_native_blackwell_weights_with_lora_ex(
     device: &Device,
     dtype: DType,
     resident_blocks: Option<usize>,
-) -> Result<(
-    HashMap<String, Tensor>,
-    HashMap<String, Tensor>,
-    NativeQuantWeights,
-)> {
+) -> Result<LoadedBlackwellWeights> {
     let (mut dense_gpu, mut dense_cpu, mut quant_store) =
         load_native_blackwell_weights_ex(path, device, dtype, resident_blocks)?;
     if patches.is_empty() {

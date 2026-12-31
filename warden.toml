@@ -86,6 +86,7 @@ program = "clang-format"
 args = [
     "--dry-run",
     "--Werror",
+    "crates/cuda-ops/csrc/anima_ops_api.h",
     "crates/cuda-ops/csrc/bw/bw_attn.cu",
     "crates/cuda-ops/csrc/bw/bw_common.cu",
     "crates/cuda-ops/csrc/bw/bw_common.cuh",
@@ -102,6 +103,7 @@ args = [
 ]
 fix_args = [
     "-i",
+    "crates/cuda-ops/csrc/anima_ops_api.h",
     "crates/cuda-ops/csrc/bw/bw_attn.cu",
     "crates/cuda-ops/csrc/bw/bw_common.cu",
     "crates/cuda-ops/csrc/bw/bw_common.cuh",

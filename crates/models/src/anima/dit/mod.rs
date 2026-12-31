@@ -71,9 +71,7 @@ impl AnimaConfig {
     }
 }
 
-/// Apply a `candle_nn::Linear` over any N-D tensor `[..., in_dim]` -> `[..., out_dim]`,
-/// flattening leading dimensions to avoid rank limits in `Tensor::matmul`.
-
+/// Precomputed per-run GPU constants reused across every denoising step
 /// (required for zero-allocation CUDA Graph capture & replay).
 #[derive(Debug, Clone)]
 pub struct DiTRunCache {
@@ -342,8 +340,6 @@ impl AnimaDiT {
         Ok((h0, r0, t_emb_silu, adaln_lora))
     }
 
-    /// FBCache stage 2: run blocks `1..num_blocks`.
-
     fn prefetch_offload_slot(
         &self,
         off_idx: usize,
@@ -536,6 +532,7 @@ impl AnimaDiT {
     }
 
     /// FBCache stage 3 (CUDA-Graph safe): final AdaLN projection + unpatchify.
+    #[allow(clippy::too_many_arguments)]
     pub fn forward_video_tail_cached(
         &self,
         h_last: &Tensor,

@@ -31,6 +31,7 @@ fn feather_weights_1d(len: usize, has_start: bool, has_end: bool, feather: usize
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn blend_tile_cpu(
     accum: &mut [f32],
     weight_sum: &mut [f32],

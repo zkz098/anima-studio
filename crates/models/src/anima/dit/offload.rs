@@ -462,6 +462,7 @@ impl DiTBlock {
 }
 
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub(super) enum OffloadBlock {
     Packed(PackedBlockCpu),
     /// Outlier unquantized BF16 block inside a quantized checkpoint — streamed directly

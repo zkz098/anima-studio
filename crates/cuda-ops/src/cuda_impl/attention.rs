@@ -389,7 +389,7 @@ impl CustomOp3 for Fa2BshdStridedVAttnOp {
                 l_v.shape()
             );
         }
-        if self.v_col_offset % 8 != 0 || self.v_row_stride % 8 != 0 {
+        if !self.v_col_offset.is_multiple_of(8) || !self.v_row_stride.is_multiple_of(8) {
             bail!(
                 "anima_fa2_bshd_strided_v_bf16 requires 16-byte aligned V offset/stride (offset={}, stride={})",
                 self.v_col_offset,

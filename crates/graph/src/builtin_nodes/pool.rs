@@ -190,13 +190,12 @@ impl ModelPool {
             return Ok(());
         }
         let need = inner.read().unwrap_or_else(|e| e.into_inner()).estimated_bytes();
-        if self.strategy != VramStrategy::HighVram {
-            if let Some(free) = Self::free_vram_bytes()
-                && free < need + VRAM_HEADROOM_BYTES
-            {
-                self.offload_te_if_gpu();
-                self.offload_vae_if_gpu();
-            }
+        if self.strategy != VramStrategy::HighVram
+            && let Some(free) = Self::free_vram_bytes()
+            && free < need + VRAM_HEADROOM_BYTES
+        {
+            self.offload_te_if_gpu();
+            self.offload_vae_if_gpu();
         }
         let mut guard = inner.write().unwrap_or_else(|e| e.into_inner());
         if self.strategy == VramStrategy::LowVram {

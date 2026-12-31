@@ -8,6 +8,7 @@
 
 #include "flash.h"
 #include "static_switch.h"
+#include "../anima_ops_api.h"
 
 namespace {
 

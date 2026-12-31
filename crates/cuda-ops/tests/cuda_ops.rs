@@ -220,6 +220,7 @@ fn real_blackwell_mxfp8_and_nvfp4_linear_accuracy() -> Result<()> {
     let key = "net.blocks.2.self_attn.q_proj.weight";
 
     let bf_file = File::open(bf_path)?;
+    // SAFETY: read-only memory mapping of local safetensors file for test verification.
     let bf_mmap = unsafe { MmapOptions::new().map(&bf_file)? };
     let bf_st = SafeTensors::deserialize(&bf_mmap).unwrap();
     let w_bf_v = bf_st.tensor(key).unwrap();
@@ -233,6 +234,7 @@ fn real_blackwell_mxfp8_and_nvfp4_linear_accuracy() -> Result<()> {
         .to_vec1::<f32>()?;
 
     let mx_file = File::open(mx_path)?;
+    // SAFETY: read-only memory mapping of local safetensors file for test verification.
     let mx_mmap = unsafe { MmapOptions::new().map(&mx_file)? };
     let mx_st = SafeTensors::deserialize(&mx_mmap).unwrap();
     let mx_wv = mx_st.tensor(key).unwrap();
@@ -248,6 +250,7 @@ fn real_blackwell_mxfp8_and_nvfp4_linear_accuracy() -> Result<()> {
     assert!(mx_cos > 0.995, "MXFP8 cos too low: {mx_cos}");
 
     let f4_file = File::open(fp4_path)?;
+    // SAFETY: read-only memory mapping of local safetensors file for test verification.
     let f4_mmap = unsafe { MmapOptions::new().map(&f4_file)? };
     let f4_st = SafeTensors::deserialize(&f4_mmap).unwrap();
     let f4_wv = f4_st.tensor(key).unwrap();
@@ -424,6 +427,7 @@ fn fused_bf16_ops_and_adaln_nvfp4_prequant_accuracy() -> Result<()> {
     if fp4_path.exists() {
         let key = "net.blocks.2.self_attn.q_proj.weight";
         let f4_file = File::open(fp4_path)?;
+        // SAFETY: read-only memory mapping of local safetensors file for test verification.
         let f4_mmap = unsafe { MmapOptions::new().map(&f4_file)? };
         let f4_st = SafeTensors::deserialize(&f4_mmap).unwrap();
         let f4_wv = f4_st.tensor(key).unwrap();
@@ -531,6 +535,7 @@ fn fused_rmsnorm_rope_strided_v_and_gelu_adaln_nvfp4() -> Result<()> {
     let fp4_path = Path::new("/home/zkz098/ComfyUI/models/diffusion_models/MiaoMiao RealSkin _Anima2.9b_v1_n_nvfp4.safetensors");
     if fp4_path.exists() {
         let f4_file = File::open(fp4_path)?;
+        // SAFETY: read-only memory mapping of local safetensors file for test verification.
         let f4_mmap = unsafe { MmapOptions::new().map(&f4_file)? };
         let f4_st = SafeTensors::deserialize(&f4_mmap).unwrap();
         let load_f4 = |base: &str| -> Result<(Tensor, Tensor, f32)> {
@@ -746,6 +751,7 @@ fn residual_gate_adaln_and_vae_u8_accuracy() -> Result<()> {
     let fp4_path = Path::new("/home/zkz098/ComfyUI/models/diffusion_models/MiaoMiao RealSkin _Anima2.9b_v1_n_nvfp4.safetensors");
     if fp4_path.exists() {
         let f4_file = File::open(fp4_path)?;
+        // SAFETY: read-only memory mapping of local safetensors file for test verification.
         let f4_mmap = unsafe { MmapOptions::new().map(&f4_file)? };
         let f4_st = SafeTensors::deserialize(&f4_mmap).unwrap();
         let base = "net.blocks.2.self_attn.q_proj";
@@ -961,6 +967,7 @@ fn fused_mxfp8_ops_accuracy() -> Result<()> {
         return Ok(());
     }
     let file = File::open(mx_path)?;
+    // SAFETY: read-only memory mapping of local safetensors file for test verification.
     let mmap = unsafe { MmapOptions::new().map(&file)? };
     let st = SafeTensors::deserialize(&mmap).unwrap();
     let eps = 1e-6f32;
@@ -1051,6 +1058,7 @@ fn beta1_inplace_add_and_pinned_async_h2d() -> Result<()> {
     let mx_path = Path::new("/home/zkz098/ComfyUI/models/diffusion_models/MiaoMiao_RealSkin_Anima_mxfp8.safetensors");
     if mx_path.exists() {
         let file = File::open(mx_path)?;
+        // SAFETY: read-only memory mapping of local safetensors file for test verification.
         let mmap = unsafe { MmapOptions::new().map(&file)? };
         let st = SafeTensors::deserialize(&mmap)?;
         let load_mx = |base: &str| -> Result<(Tensor, Tensor)> {
@@ -1081,6 +1089,7 @@ fn beta1_inplace_add_and_pinned_async_h2d() -> Result<()> {
     let nv_path = Path::new("/home/zkz098/ComfyUI/models/diffusion_models/MiaoMiao RealSkin _Anima2.9b_v1_n_nvfp4.safetensors");
     if nv_path.exists() {
         let file = File::open(nv_path)?;
+        // SAFETY: read-only memory mapping of local safetensors file for test verification.
         let mmap = unsafe { MmapOptions::new().map(&file)? };
         let st = SafeTensors::deserialize(&mmap)?;
         let wt = st.tensor("net.blocks.2.self_attn.q_proj.weight")?;

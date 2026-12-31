@@ -19,7 +19,7 @@ pub fn adaln_quantize_nvfp4_bf16(
 ) -> Result<crate::Nvfp4Quantized> {
     let (g, d) = scale.dims2()?;
     let total = x.elem_count();
-    if g == 0 || d == 0 || (d % 16) != 0 || total % (g * d) != 0 {
+    if g == 0 || d == 0 || (d % 16) != 0 || !total.is_multiple_of(g * d) {
         bail!(
             "adaln_quantize_nvfp4_bf16 shape mismatch: x={:?}, scale={:?}",
             x.shape(),
@@ -672,7 +672,7 @@ pub fn residual_gate_adaln_nvfp4_linear_packed(
         || k == 0
         || mod_prev_stride < 3 * k
         || mod_next_stride < 2 * k
-        || total % (g * k) != 0
+        || !total.is_multiple_of(g * k)
         || y.shape() != x.shape()
     {
         bail!(
