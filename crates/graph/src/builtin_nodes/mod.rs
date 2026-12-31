@@ -84,12 +84,19 @@ pub fn build_default_registry(models: &[ModelInfo], models_dir: PathBuf) -> Node
             id: "anima.LoadLoRA".into(),
             display_name: "Load LoRA".into(),
             category: "loaders".into(),
-            description: "Stack a lazy LoRA patch onto an Anima model handle.".into(),
+            description:
+                "Stack a lazy LoRA/LyCORIS patch onto an Anima DiT (and optional Qwen3 TE).".into(),
             inputs: vec![
                 PortSchema {
                     name: "model".into(),
                     port_type: PortType::Model,
                     optional: false,
+                    widget: None,
+                },
+                PortSchema {
+                    name: "text_encoder".into(),
+                    port_type: PortType::TextEncoder,
+                    optional: true,
                     widget: None,
                 },
                 PortSchema {
@@ -112,13 +119,54 @@ pub fn build_default_registry(models: &[ModelInfo], models_dir: PathBuf) -> Node
                         default: 1.0,
                     }),
                 },
+                PortSchema {
+                    name: "strength_clip".into(),
+                    port_type: PortType::Float,
+                    optional: true,
+                    widget: Some(WidgetConfig::FloatSlider {
+                        min: -2.0,
+                        max: 2.0,
+                        step: 0.05,
+                        default: 1.0,
+                    }),
+                },
+                PortSchema {
+                    name: "timestep_start".into(),
+                    port_type: PortType::Float,
+                    optional: true,
+                    widget: Some(WidgetConfig::FloatSlider {
+                        min: 0.0,
+                        max: 1.0,
+                        step: 0.05,
+                        default: 0.0,
+                    }),
+                },
+                PortSchema {
+                    name: "timestep_end".into(),
+                    port_type: PortType::Float,
+                    optional: true,
+                    widget: Some(WidgetConfig::FloatSlider {
+                        min: 0.0,
+                        max: 1.0,
+                        step: 0.05,
+                        default: 1.0,
+                    }),
+                },
             ],
-            outputs: vec![PortSchema {
-                name: "model".into(),
-                port_type: PortType::Model,
-                optional: false,
-                widget: None,
-            }],
+            outputs: vec![
+                PortSchema {
+                    name: "model".into(),
+                    port_type: PortType::Model,
+                    optional: false,
+                    widget: None,
+                },
+                PortSchema {
+                    name: "text_encoder".into(),
+                    port_type: PortType::TextEncoder,
+                    optional: true,
+                    widget: None,
+                },
+            ],
             custom_ui: None,
         },
     });
@@ -296,7 +344,28 @@ pub fn build_default_registry(models: &[ModelInfo], models_dir: PathBuf) -> Node
                     optional: false,
                     widget: Some(WidgetConfig::Combo {
                         default: "dpmpp_2m".into(),
-                        options: vec!["dpmpp_2m".into(), "euler".into(), "heun".into()],
+                        options: vec![
+                            "dpmpp_2m".into(),
+                            "euler".into(),
+                            "euler_a".into(),
+                            "heun".into(),
+                            "dpmpp_2m_sde".into(),
+                            "unipc".into(),
+                        ],
+                    }),
+                },
+                PortSchema {
+                    name: "scheduler".into(),
+                    port_type: PortType::String,
+                    optional: true,
+                    widget: Some(WidgetConfig::Combo {
+                        default: "simple".into(),
+                        options: vec![
+                            "simple".into(),
+                            "beta".into(),
+                            "karras".into(),
+                            "linear_quadratic".into(),
+                        ],
                     }),
                 },
                 PortSchema {

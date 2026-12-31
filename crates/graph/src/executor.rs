@@ -146,8 +146,14 @@ impl DagExecutor {
                 }
             }
 
+            let executor = self
+                .registry
+                .get(&node.node_type)
+                .expect("validated during compile_order");
+            let cacheable = executor.is_cacheable();
+
             let cache_key = CacheKey::compute(&node.node_type, &node.params, &upstream_keys);
-            if let Some(cached) = self.cache.get(&cache_key) {
+            if cacheable && let Some(cached) = self.cache.get(&cache_key) {
                 runtime_outputs.insert(idx, cached.clone());
                 node_cache_keys.insert(idx, cache_key);
                 cached_nodes += 1;
@@ -157,11 +163,6 @@ impl DagExecutor {
                 });
                 continue;
             }
-
-            let executor = self
-                .registry
-                .get(&node.node_type)
-                .expect("validated during compile_order");
 
             emit(ServerEvent::NodeStarted {
                 job_id: job_id.to_string(),
@@ -195,7 +196,9 @@ impl DagExecutor {
                 elapsed_ms: node_elapsed,
             });
 
-            self.cache.insert(cache_key.clone(), outputs.clone());
+            if cacheable {
+                self.cache.insert(cache_key.clone(), outputs.clone());
+            }
             runtime_outputs.insert(idx, outputs);
             node_cache_keys.insert(idx, cache_key);
             executed_nodes += 1;
@@ -391,6 +394,89 @@ mod tests {
         let r3 = exec.execute("job3", &wf, &cancel, &events_cb)?;
         assert_eq!(r3.executed_nodes, 1);
         assert_eq!(r3.cached_nodes, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn dag_always_executes_non_cacheable_sink_while_caching_upstream() -> Result<()> {
+        struct NonCacheableSink {
+            calls: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl NodeExecutor for NonCacheableSink {
+            fn schema(&self) -> NodeSchema {
+                NodeSchema {
+                    id: "test.Sink".into(),
+                    display_name: "Sink".into(),
+                    category: "test".into(),
+                    description: String::new(),
+                    inputs: vec![PortSchema {
+                        name: "in".into(),
+                        port_type: PortType::Int,
+                        optional: false,
+                        widget: None,
+                    }],
+                    outputs: vec![],
+                    custom_ui: None,
+                }
+            }
+            fn is_cacheable(&self) -> bool {
+                false
+            }
+            fn execute(
+                &self,
+                _ctx: &ExecutionContext<'_>,
+                _inputs: &HashMap<String, Value>,
+                _params: &HashMap<String, serde_json::Value>,
+            ) -> Result<HashMap<String, Value>> {
+                self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(HashMap::new())
+            }
+        }
+
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut reg = NodeRegistry::new();
+        reg.register(ConstNode);
+        reg.register(NonCacheableSink {
+            calls: Arc::clone(&calls),
+        });
+        let mut exec = DagExecutor::new(reg);
+        let cancel = CancellationToken::new();
+        let wf = WorkflowGraph {
+            nodes: vec![
+                NodeInstance {
+                    id: "c1".into(),
+                    node_type: "test.Const".into(),
+                    title: None,
+                    x: 0.0,
+                    y: 0.0,
+                    params: HashMap::from([("value".into(), serde_json::json!(7))]),
+                },
+                NodeInstance {
+                    id: "s1".into(),
+                    node_type: "test.Sink".into(),
+                    title: None,
+                    x: 200.0,
+                    y: 0.0,
+                    params: HashMap::new(),
+                },
+            ],
+            edges: vec![EdgeBinding {
+                id: "e1".into(),
+                from_node: "c1".into(),
+                from_port: "out".into(),
+                to_node: "s1".into(),
+                to_port: "in".into(),
+            }],
+        };
+
+        let r1 = exec.execute("j1", &wf, &cancel, &|_| {})?;
+        assert_eq!(r1.executed_nodes, 2);
+        assert_eq!(r1.cached_nodes, 0);
+
+        let r2 = exec.execute("j2", &wf, &cancel, &|_| {})?;
+        assert_eq!(r2.executed_nodes, 1);
+        assert_eq!(r2.cached_nodes, 1);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
         Ok(())
     }
 

@@ -245,10 +245,11 @@ extern "C" int anima_sage2pp_qkv_rope_bshd_bf16(const void* qkv_ptr, const void*
     const size_t n_k_scales = (static_cast<size_t>(S) + 63) / 64;
     const size_t n_km = static_cast<size_t>(B) * H * 128;
     const size_t n_tok = static_cast<size_t>(B) * S * H * 128;
+    const uint32_t n_k_tiles = (static_cast<uint32_t>(S) + 31) / 32;
 
     if (!sc.ensure_all(n_km, n_tok, static_cast<size_t>(B) * H * n_q_scales, n_tok,
                        static_cast<size_t>(B) * H * n_k_scales, static_cast<size_t>(B) * H * 128 * padded_k, n_km) ||
-        !sc.ensure_qkv_rope_extra(n_km, n_tok)) {
+        !sc.ensure_qkv_rope_extra(n_km * n_k_tiles, n_tok)) {
         return -2;
     }
 
@@ -269,10 +270,7 @@ extern "C" int anima_sage2pp_qkv_rope_bshd_bf16(const void* qkv_ptr, const void*
     const auto* sp = reinterpret_cast<const nv_bfloat16*>(sin_ptr);
     auto* op = reinterpret_cast<nv_bfloat16*>(o_ptr);
 
-    // 1. Zero km_f32 accumulator
-    cudaMemsetAsync(sc.km_f32, 0, n_km * sizeof(float), stream);
-
-    // 2. Fused RMSNorm + RoPE + Per-Warp INT8 Quantize for Q directly from packed QKV
+    // 1. Fused RMSNorm + RoPE + Per-Warp INT8 Quantize for Q directly from packed QKV
     {
         dim3 grid(static_cast<uint32_t>(n_q_scales), H, B);
         sage_quant::fused_rmsnorm_rope_quant_q_int8_d128_kernel<<<grid, 256, 0, stream>>>(
@@ -280,21 +278,20 @@ extern "C" int anima_sage2pp_qkv_rope_bshd_bf16(const void* qkv_ptr, const void*
             qkv_row_stride, static_cast<uint32_t>(n_q_scales), eps);
     }
 
-    // 3. Fused RMSNorm + RoPE + Partial K-mean reduction for K directly from packed QKV
+    // 2. Fused RMSNorm + RoPE + Deterministic per-CTA partial K-mean reduction for K directly from packed QKV
     {
-        uint32_t n_k_tiles = (static_cast<uint32_t>(S) + 31) / 32;
         dim3 grid(n_k_tiles, H, B);
         sage_quant::fused_rmsnorm_rope_k_and_mean_d128_kernel<<<grid, 256, 0, stream>>>(
-            qkvp, knw, cp, sp, sc.k_rot, sc.km_f32, static_cast<uint32_t>(S), static_cast<uint32_t>(H), qkv_row_stride,
-            inner, eps);
+            qkvp, knw, cp, sp, sc.k_rot, sc.km_f32, static_cast<uint32_t>(S), static_cast<uint32_t>(H), n_k_tiles,
+            qkv_row_stride, inner, eps);
     }
 
-    // 4. Finalize K mean -> sc.km BF16
+    // 3. Deterministically sum partial K means -> sc.km BF16
     {
         int n = static_cast<int>(n_km);
         int blocks = (n + 255) / 256;
-        sage_quant::finalize_k_mean_bf16_kernel<<<blocks, 256, 0, stream>>>(sc.km_f32, sc.km, n,
-                                                                            1.0f / static_cast<float>(S));
+        sage_quant::finalize_k_mean_bf16_kernel<<<blocks, 256, 0, stream>>>(
+            sc.km_f32, sc.km, n, static_cast<int>(n_k_tiles), 1.0f / static_cast<float>(S));
     }
 
     // 5. Quantize K from sc.k_rot using sc.km

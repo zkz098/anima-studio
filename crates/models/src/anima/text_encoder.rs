@@ -1,16 +1,25 @@
 use std::path::{Path, PathBuf};
 
 use anima_core::{ConditioningEntry, Offloadable, ParsedPrompt, TextEncoder};
+use anima_weights::LoraPatch;
 use anyhow::{Context, Result, bail};
 use candle_core::{DType, Device, IndexOp, Tensor};
 use candle_nn::{
     Embedding, Linear, Module, RmsNorm, VarBuilder, embedding, linear_no_bias, rms_norm,
 };
+use tokenizers::SplitDelimiterBehavior;
 use tokenizers::Tokenizer;
 use tokenizers::models::bpe::BPE;
+use tokenizers::normalizers::unicode::NFC;
 use tokenizers::pre_tokenizers::byte_level::ByteLevel;
+use tokenizers::pre_tokenizers::sequence::Sequence as PreTokSequence;
+use tokenizers::pre_tokenizers::split::{Split, SplitPattern};
 
 use crate::common::{RotaryEmbedding1D, apply_rotary_pos_emb};
+
+const QWEN_PRETOK_REGEX: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+const MAX_QWEN_TOKENS: usize = 1024;
+const MAX_T5_CONTENT_TOKENS: usize = 511;
 
 /// Configuration matching `Qwen3_06BConfig` in `/home/zkz098/ComfyUI/comfy/text_encoders/llama.py`.
 #[derive(Debug, Clone)]
@@ -49,7 +58,12 @@ fn flush_segment(buf: &mut String, weight_stack: &[f32], out: &mut Vec<(String, 
     }
 }
 
-fn find_matching_paren(chars: &[char], open_idx: usize) -> (usize, usize) {
+fn find_matching_delim(
+    chars: &[char],
+    open_idx: usize,
+    open_ch: char,
+    close_ch: char,
+) -> (usize, usize) {
     let mut depth = 1usize;
     let mut j = open_idx + 1;
     while j < chars.len() && depth > 0 {
@@ -57,9 +71,9 @@ fn find_matching_paren(chars: &[char], open_idx: usize) -> (usize, usize) {
             j += 2;
             continue;
         }
-        if chars[j] == '(' {
+        if chars[j] == open_ch {
             depth += 1;
-        } else if chars[j] == ')' {
+        } else if chars[j] == close_ch {
             depth -= 1;
         }
         j += 1;
@@ -89,25 +103,28 @@ fn split_top_level_weight(inner: &[char]) -> Option<(String, f32)> {
 
 /// Parse ComfyUI-style prompt emphasis syntax into `(text_segment, weight)` pairs:
 /// - `(foo)` -> `1.1`, `((foo))` -> `1.21`
+/// - `[foo]` -> `1.0 / 1.1`, `[[foo]]` -> `1.0 / 1.21`
 /// - `(foo:1.4)` -> `1.4`, `(foo:0.7)` -> `0.7`
-/// - `\(` and `\)` are preserved as literal parentheses.
+/// - `\(`, `\)`, `\[`, `\]`, and `\\` are preserved as literal characters.
 pub fn parse_prompt_emphasis(input: &str) -> Vec<(String, f32)> {
     let chars: Vec<char> = input.chars().collect();
     let mut out: Vec<(String, f32)> = Vec::new();
     let mut buf = String::new();
     let mut weight_stack: Vec<f32> = vec![1.0];
+    let mut delim_stack: Vec<char> = Vec::new();
     let mut i = 0;
 
     while i < chars.len() {
         let c = chars[i];
-        if c == '\\' && i + 1 < chars.len() && matches!(chars[i + 1], '(' | ')' | '\\') {
+        if c == '\\' && i + 1 < chars.len() && matches!(chars[i + 1], '(' | ')' | '[' | ']' | '\\')
+        {
             buf.push(chars[i + 1]);
             i += 2;
             continue;
         }
         if c == '(' {
             flush_segment(&mut buf, &weight_stack, &mut out);
-            let (inner_end, next_i) = find_matching_paren(&chars, i);
+            let (inner_end, next_i) = find_matching_delim(&chars, i, '(', ')');
             let cur_w = *weight_stack.last().unwrap_or(&1.0);
             if let Some((content, parsed_w)) = split_top_level_weight(&chars[i + 1..inner_end]) {
                 let combined = cur_w * parsed_w;
@@ -117,13 +134,26 @@ pub fn parse_prompt_emphasis(input: &str) -> Vec<(String, f32)> {
                 i = next_i;
             } else {
                 weight_stack.push(cur_w * 1.1);
+                delim_stack.push(')');
                 i += 1;
             }
             continue;
         }
-        if c == ')' && weight_stack.len() > 1 {
+        if c == '[' {
+            flush_segment(&mut buf, &weight_stack, &mut out);
+            let cur_w = *weight_stack.last().unwrap_or(&1.0);
+            weight_stack.push(cur_w / 1.1);
+            delim_stack.push(']');
+            i += 1;
+            continue;
+        }
+        if let Some(&expected_close) = delim_stack.last()
+            && c == expected_close
+            && weight_stack.len() > 1
+        {
             flush_segment(&mut buf, &weight_stack, &mut out);
             weight_stack.pop();
+            delim_stack.pop();
             i += 1;
             continue;
         }
@@ -144,17 +174,40 @@ pub struct AnimaTokenizer {
 impl AnimaTokenizer {
     pub fn from_comfy_dir(te_dir: &Path) -> Result<Self> {
         let qwen_dir = te_dir.join("qwen25_tokenizer");
-        let vocab = qwen_dir.join("vocab.json");
-        let merges = qwen_dir.join("merges.txt");
-        let bpe = BPE::from_file(
-            vocab.to_str().context("non-utf8 qwen vocab path")?,
-            merges.to_str().context("non-utf8 qwen merges path")?,
-        )
-        .build()
-        .map_err(|e| anyhow::anyhow!("failed to build Qwen BPE tokenizer: {e}"))?;
-        let mut qwen = Tokenizer::new(bpe);
-        qwen.with_pre_tokenizer(Some(ByteLevel::new(false, false, false)));
-        qwen.with_decoder(Some(ByteLevel::new(false, false, false)));
+        let qwen_json = qwen_dir.join("tokenizer.json");
+        let qwen = if qwen_json.exists() {
+            Tokenizer::from_file(&qwen_json).map_err(|e| {
+                anyhow::anyhow!(
+                    "failed to load Qwen tokenizer from {}: {e}",
+                    qwen_json.display()
+                )
+            })?
+        } else {
+            let vocab = qwen_dir.join("vocab.json");
+            let merges = qwen_dir.join("merges.txt");
+            let bpe = BPE::from_file(
+                vocab.to_str().context("non-utf8 qwen vocab path")?,
+                merges.to_str().context("non-utf8 qwen merges path")?,
+            )
+            .build()
+            .map_err(|e| anyhow::anyhow!("failed to build Qwen BPE tokenizer: {e}"))?;
+            let mut tok = Tokenizer::new(bpe);
+            tok.with_normalizer(Some(NFC))
+                .map_err(|e| anyhow::anyhow!("failed to set Qwen NFC normalizer: {e}"))?;
+            let regex_split = Split::new(
+                SplitPattern::Regex(QWEN_PRETOK_REGEX.to_string()),
+                SplitDelimiterBehavior::Isolated,
+                false,
+            )
+            .map_err(|e| anyhow::anyhow!("failed to compile Qwen pre-tokenizer regex: {e}"))?;
+            let pre_tok = PreTokSequence::new(vec![
+                regex_split.into(),
+                ByteLevel::new(false, false, false).into(),
+            ]);
+            tok.with_pre_tokenizer(Some(pre_tok));
+            tok.with_decoder(Some(ByteLevel::new(false, false, false)));
+            tok
+        };
 
         let t5_path = te_dir.join("t5_tokenizer").join("tokenizer.json");
         let t5 = Tokenizer::from_file(&t5_path).map_err(|e| {
@@ -197,6 +250,7 @@ impl AnimaTokenizer {
         if qwen_ids.is_empty() {
             qwen_ids.push(151643);
         }
+        qwen_ids.truncate(MAX_QWEN_TOKENS);
 
         let mut t5_ids: Vec<u32> = Vec::new();
         let mut t5_weights: Vec<f32> = Vec::new();
@@ -206,11 +260,17 @@ impl AnimaTokenizer {
                 .encode(seg_text.as_str(), false)
                 .map_err(|e| anyhow::anyhow!("t5 tokenize error: {e}"))?;
             for &id in t5_enc.get_ids() {
+                if t5_ids.len() >= MAX_T5_CONTENT_TOKENS {
+                    break;
+                }
                 t5_ids.push(id);
                 t5_weights.push(*weight);
             }
+            if t5_ids.len() >= MAX_T5_CONTENT_TOKENS {
+                break;
+            }
         }
-        // Append T5XXL EOS token (1) with neutral weight 1.0.
+        // Append T5XXL EOS token (1) with neutral weight 1.0 (total length always <= 512).
         t5_ids.push(1);
         t5_weights.push(1.0);
         Ok((qwen_ids, t5_ids, t5_weights))
@@ -433,8 +493,48 @@ impl Qwen3TextEncoder {
         let cfg = Qwen3Config::qwen3_06b();
         // SAFETY: read-only memory mapping of local safetensors weights.
         let vb = unsafe { VarBuilder::from_mmaped_safetensors(&[model_path], dtype, device)? };
-        let vb = vb.pp("model");
+        Self::build_from_vb(vb.pp("model"), cfg, tokenizer, dtype, device)
+    }
 
+    pub fn from_safetensors_with_patches(
+        model_path: &Path,
+        tokenizer_dir: &Path,
+        patches: &[LoraPatch],
+        device: &Device,
+        dtype: DType,
+    ) -> Result<Self> {
+        let has_clip_patch = patches.iter().any(|p| p.strength_clip.abs() >= 1e-6);
+        if !has_clip_patch {
+            return Self::from_safetensors(model_path, tokenizer_dir, device, dtype);
+        }
+        if !model_path.exists() {
+            bail!("Qwen3 text encoder not found: {}", model_path.display());
+        }
+        let tokenizer = AnimaTokenizer::from_comfy_dir(tokenizer_dir)?;
+        let cfg = Qwen3Config::qwen3_06b();
+        let mut tensors = crate::common::load_safetensors_with_quant_and_lora(
+            model_path,
+            "model",
+            &[],
+            device,
+            dtype,
+        )?;
+        let applied =
+            crate::common::apply_text_encoder_lora_patches(&mut tensors, patches, device, dtype)?;
+        if applied > 0 {
+            println!("applied {applied} LoRA/LyCORIS patches to Qwen3 text encoder");
+        }
+        let vb = VarBuilder::from_tensors(tensors, dtype, device);
+        Self::build_from_vb(vb.pp("model"), cfg, tokenizer, dtype, device)
+    }
+
+    fn build_from_vb(
+        vb: VarBuilder,
+        cfg: Qwen3Config,
+        tokenizer: AnimaTokenizer,
+        dtype: DType,
+        device: &Device,
+    ) -> Result<Self> {
         let embed_tokens = embedding(cfg.vocab_size, cfg.hidden_size, vb.pp("embed_tokens"))?;
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         for i in 0..cfg.num_hidden_layers {
@@ -626,5 +726,41 @@ mod tests {
         assert!((segs[3].1 - 1.21).abs() < 1e-5);
         assert_eq!(segs[4].0, ", (escaped)");
         assert!((segs[4].1 - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn prompt_deemphasis_brackets_and_escapes() {
+        let segs = parse_prompt_emphasis("[blurry], [[lowres]], \\[tag\\]");
+        assert_eq!(segs[0].0, "blurry");
+        assert!((segs[0].1 - (1.0 / 1.1)).abs() < 1e-5);
+        assert_eq!(segs[2].0, "lowres");
+        assert!((segs[2].1 - (1.0 / 1.21)).abs() < 1e-5);
+        assert_eq!(segs[3].0, ", [tag]");
+        assert!((segs[3].1 - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn real_tokenizer_splits_digits_and_truncates_t5() -> Result<()> {
+        let te_dir = AnimaTokenizer::default_comfy_dir();
+        if !te_dir.join("qwen25_tokenizer").join("vocab.json").exists()
+            || !te_dir.join("t5_tokenizer").join("tokenizer.json").exists()
+        {
+            return Ok(());
+        }
+        let tok = AnimaTokenizer::from_comfy_dir(&te_dir)?;
+        let (q_ids, _, _) = tok.encode("2026")?;
+        assert_eq!(
+            q_ids.len(),
+            4,
+            "Qwen regex pre-tokenizer must split digits individually, got {q_ids:?}"
+        );
+        let long_prompt = "anime girl ".repeat(700);
+        let (q_long, t5_long, t5_w) = tok.encode(&long_prompt)?;
+        assert!(q_long.len() <= MAX_QWEN_TOKENS);
+        assert_eq!(t5_long.len(), 512);
+        assert_eq!(t5_w.len(), 512);
+        assert_eq!(*t5_long.last().unwrap(), 1);
+        assert!((t5_w.last().unwrap() - 1.0).abs() < 1e-6);
+        Ok(())
     }
 }

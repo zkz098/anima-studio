@@ -92,6 +92,9 @@ pub trait Offloadable: Send + Sync {
 pub trait TextEncoder: Send + Sync {
     fn name(&self) -> &str;
     fn encode(&self, prompt: &ParsedPrompt, device: &Device) -> Result<Vec<ConditioningEntry>>;
+    fn as_any(&self) -> Option<&dyn Any> {
+        None
+    }
 }
 
 /// Architecture-agnostic denoising backbone (Anima DiT, Cosmos, Flux, SDXL, ...).

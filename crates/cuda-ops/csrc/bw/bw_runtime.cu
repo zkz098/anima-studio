@@ -355,6 +355,116 @@ extern "C" int anima_cfg_dpmpp2m_step_bf16(void* x_inout, const void* v_b, void*
     return static_cast<int>(cudaGetLastError());
 }
 
+__global__ void fill_scalar_f32_kernel(float* __restrict__ dst, float val, int count) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < count) {
+        dst[i] = val;
+    }
+}
+
+extern "C" int anima_fill_scalar_f32(void* dst, float val, int count, void* stream_ptr) {
+    if (count <= 0) return 0;
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    fill_scalar_f32_kernel<<<(count + 31) / 32, 32, 0, stream>>>(reinterpret_cast<float*>(dst), val, count);
+    return static_cast<int>(cudaGetLastError());
+}
+
+__global__ void copy_f32_to_bf16_kernel(__nv_bfloat16* __restrict__ dst_bf16, const float* __restrict__ src_f32,
+                                        size_t n_elems) {
+    size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n_elems) {
+        dst_bf16[i] = __float2bfloat16_rn(src_f32[i]);
+    }
+}
+
+extern "C" int anima_copy_f32_to_bf16(void* dst_bf16, const void* src_f32, size_t n_elems, void* stream_ptr) {
+    if (n_elems == 0) return 0;
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    int threads = 256;
+    int blocks = static_cast<int>((n_elems + threads - 1) / threads);
+    copy_f32_to_bf16_kernel<<<blocks, threads, 0, stream>>>(reinterpret_cast<__nv_bfloat16*>(dst_bf16),
+                                                            reinterpret_cast<const float*>(src_f32), n_elems);
+    return static_cast<int>(cudaGetLastError());
+}
+
+__global__ void copy_f32_to_b2_bf16_kernel(__nv_bfloat16* __restrict__ dst_b2_bf16,
+                                           const float* __restrict__ src_b1_f32, size_t n_elems) {
+    size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n_elems) {
+        __nv_bfloat16 val = __float2bfloat16_rn(src_b1_f32[i]);
+        dst_b2_bf16[i] = val;
+        dst_b2_bf16[i + n_elems] = val;
+    }
+}
+
+extern "C" int anima_copy_f32_to_b2_bf16(void* dst_b2_bf16, const void* src_b1_f32, size_t n_elems, void* stream_ptr) {
+    if (n_elems == 0) return 0;
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    int threads = 256;
+    int blocks = static_cast<int>((n_elems + threads - 1) / threads);
+    copy_f32_to_b2_bf16_kernel<<<blocks, threads, 0, stream>>>(reinterpret_cast<__nv_bfloat16*>(dst_b2_bf16),
+                                                               reinterpret_cast<const float*>(src_b1_f32), n_elems);
+    return static_cast<int>(cudaGetLastError());
+}
+
+__global__ void cfg_euler_step_f32_kernel(float* __restrict__ x_f32_inout, const __nv_bfloat16* __restrict__ v_b_bf16,
+                                          int batch, float cfg, float dt, size_t n_elems) {
+    size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n_elems) return;
+    float v = __bfloat162float(v_b_bf16[i]);
+    if (batch == 2) {
+        float vu = __bfloat162float(v_b_bf16[i + n_elems]);
+        v = vu + (v - vu) * cfg;
+    }
+    x_f32_inout[i] += v * dt;
+}
+
+extern "C" int anima_cfg_euler_step_f32(void* x_f32_inout, const void* v_b_bf16, int batch, float cfg, float dt,
+                                        size_t n_elems, void* stream_ptr) {
+    if (n_elems == 0) return 0;
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    int threads = 256;
+    int blocks = static_cast<int>((n_elems + threads - 1) / threads);
+    cfg_euler_step_f32_kernel<<<blocks, threads, 0, stream>>>(reinterpret_cast<float*>(x_f32_inout),
+                                                              reinterpret_cast<const __nv_bfloat16*>(v_b_bf16), batch,
+                                                              cfg, dt, n_elems);
+    return static_cast<int>(cudaGetLastError());
+}
+
+__global__ void cfg_dpmpp2m_step_f32_kernel(float* __restrict__ x_f32_inout, const __nv_bfloat16* __restrict__ v_b_bf16,
+                                            float* __restrict__ prev_x0_f32_inout, int has_prev, int batch, float cfg,
+                                            float sigma, float ratio, float corr_coeff, size_t n_elems) {
+    size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n_elems) return;
+    float v = __bfloat162float(v_b_bf16[i]);
+    if (batch == 2) {
+        float vu = __bfloat162float(v_b_bf16[i + n_elems]);
+        v = vu + (v - vu) * cfg;
+    }
+    float x = x_f32_inout[i];
+    float x0 = x - sigma * v;
+    float d_eff = x0;
+    if (has_prev) {
+        float last_x0 = prev_x0_f32_inout[i];
+        d_eff = x0 + (x0 - last_x0) * corr_coeff;
+    }
+    prev_x0_f32_inout[i] = x0;
+    x_f32_inout[i] = x * ratio + d_eff * (1.0f - ratio);
+}
+
+extern "C" int anima_cfg_dpmpp2m_step_f32(void* x_f32_inout, const void* v_b_bf16, void* prev_x0_f32_inout,
+                                          int has_prev, int batch, float cfg, float sigma, float ratio,
+                                          float corr_coeff, size_t n_elems, void* stream_ptr) {
+    if (n_elems == 0) return 0;
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    int threads = 256;
+    int blocks = static_cast<int>((n_elems + threads - 1) / threads);
+    cfg_dpmpp2m_step_f32_kernel<<<blocks, threads, 0, stream>>>(
+        reinterpret_cast<float*>(x_f32_inout), reinterpret_cast<const __nv_bfloat16*>(v_b_bf16),
+        reinterpret_cast<float*>(prev_x0_f32_inout), has_prev, batch, cfg, sigma, ratio, corr_coeff, n_elems);
+    return static_cast<int>(cudaGetLastError());
+}
+
 // ============================================================================
 // Phase 2.2: CUDA 12.4+/13.1 Conditional Graph Node for Zero-Sync FBCache
 // ============================================================================

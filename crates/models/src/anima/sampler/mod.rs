@@ -2,16 +2,18 @@
 mod cuda_graph;
 #[cfg(feature = "cuda")]
 mod fbcache_graph;
+mod solvers;
 mod teacache;
 #[cfg(feature = "cuda")]
 mod teacache_graph;
 
+pub use solvers::{
+    SamplerKind, integrate_flow_matching, integrate_flow_matching_indexed,
+    integrate_flow_matching_with_seed,
+};
 pub use teacache::{ANIMA_2B_TEACACHE_COEFFS, ANIMA_29B_TEACACHE_COEFFS, TeaCacheConfig};
 
-use std::str::FromStr;
-use std::time::Instant;
-
-use anima_core::{ConditioningEntry, NoiseSchedule};
+use anima_core::ConditioningEntry;
 use anyhow::{Result, bail};
 use candle_core::{DType, Device, Tensor};
 use rand::SeedableRng;
@@ -19,29 +21,7 @@ use rand::rngs::StdRng;
 use rand_distr::{Distribution, StandardNormal};
 
 use crate::anima::{AnimaDiT, DiTRunCache};
-use crate::common::FlowMatchingSchedule;
-
-/// Supported flow-matching ODE/SDE-free samplers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SamplerKind {
-    Euler,
-    Heun,
-    #[default]
-    DpmPlusPlus2M,
-}
-
-impl FromStr for SamplerKind {
-    type Err = anyhow::Error;
-
-    fn from_str(s: &str) -> Result<Self> {
-        match s.to_ascii_lowercase().replace('-', "_").as_str() {
-            "euler" => Ok(Self::Euler),
-            "heun" => Ok(Self::Heun),
-            "dpmpp_2m" | "dpmpp2m" | "dpm++" | "dpm_2m" => Ok(Self::DpmPlusPlus2M),
-            other => bail!("unknown sampler `{other}` (expected euler, heun, or dpmpp_2m)"),
-        }
-    }
-}
+use crate::common::{FlowMatchingSchedule, SchedulerKind, set_active_lora_sigma};
 
 /// Configuration for First-Block Cache (FBCache) acceleration.
 #[derive(Debug, Clone, Copy)]
@@ -77,6 +57,7 @@ pub struct SamplerOptions {
     pub shift: f32,
     pub seed: u64,
     pub sampler: SamplerKind,
+    pub scheduler: SchedulerKind,
     pub batched_cfg: bool,
     pub use_cuda_graph: bool,
     /// Normalized progress `[0.0, 1.0]` at which CFG turns on (default `0.0`).
@@ -99,6 +80,7 @@ impl Default for SamplerOptions {
             shift: 3.0,
             seed: 42,
             sampler: SamplerKind::DpmPlusPlus2M,
+            scheduler: SchedulerKind::Simple,
             batched_cfg: true,
             use_cuda_graph: true,
             cfg_start_percent: 0.0,
@@ -128,13 +110,18 @@ pub fn seeded_gaussian_latent(
 }
 
 pub(super) fn apply_cfg(v_b: &Tensor, cfg: f32) -> Result<Tensor> {
-    let v_cond = v_b.narrow(0, 0, 1)?;
-    let v_uncond = v_b.narrow(0, 1, 1)?;
+    let v_f32 = if v_b.dtype() == DType::F32 {
+        v_b.clone()
+    } else {
+        v_b.to_dtype(DType::F32)?
+    };
+    let v_cond = v_f32.narrow(0, 0, 1)?;
+    let v_uncond = v_f32.narrow(0, 1, 1)?;
     let delta = (v_cond - &v_uncond)?;
     Ok((&v_uncond + (delta * cfg as f64)?)?)
 }
 
-/// Evaluate CFG-guided velocity `v(x, sigma)` using batched `B=2` forward when enabled.
+/// Evaluate CFG-guided velocity `v(x, sigma)` in FP32 using batched `B=2` forward when enabled.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn eval_velocity(
     dit: &AnimaDiT,
@@ -147,133 +134,38 @@ pub(super) fn eval_velocity(
     device: &Device,
     dtype: DType,
 ) -> Result<Tensor> {
+    let _sigma_guard = set_active_lora_sigma(Some(sigma));
+    let x_dit = if x.dtype() == dtype {
+        x.clone()
+    } else {
+        x.to_dtype(dtype)?
+    };
     if let Some(neg_c) = neg_ctx
         && (cfg - 1.0).abs() > 1e-4
     {
         if batched_cfg && pos_ctx.dims() == neg_c.dims() {
-            let x_b = Tensor::cat(&[x, x], 0)?;
-            let t_b = Tensor::from_vec(vec![sigma, sigma], (2,), device)?.to_dtype(dtype)?;
+            let x_b = Tensor::cat(&[&x_dit, &x_dit], 0)?;
+            let t_b = Tensor::from_vec(vec![sigma, sigma], (2,), device)?;
             let ctx_b = Tensor::cat(&[pos_ctx, neg_c], 0)?;
             let v_b = dit.forward_video(&x_b, &t_b, &ctx_b, None, None, None)?;
             return apply_cfg(&v_b, cfg);
         }
 
-        let t_tensor = Tensor::from_vec(vec![sigma], (1,), device)?.to_dtype(dtype)?;
-        let v_cond = dit.forward_video(x, &t_tensor, pos_ctx, None, None, None)?;
-        let v_uncond = dit.forward_video(x, &t_tensor, neg_c, None, None, None)?;
+        let t_tensor = Tensor::from_vec(vec![sigma], (1,), device)?;
+        let v_cond = dit
+            .forward_video(&x_dit, &t_tensor, pos_ctx, None, None, None)?
+            .to_dtype(DType::F32)?;
+        let v_uncond = dit
+            .forward_video(&x_dit, &t_tensor, neg_c, None, None, None)?
+            .to_dtype(DType::F32)?;
         let delta = (v_cond - &v_uncond)?;
         return Ok((&v_uncond + (delta * cfg as f64)?)?);
     }
 
-    let t_tensor = Tensor::from_vec(vec![sigma], (1,), device)?.to_dtype(dtype)?;
-    Ok(dit.forward_video(x, &t_tensor, pos_ctx, None, None, None)?)
-}
-
-/// Core generic flow-matching solver passing `step_idx` to `eval_v`.
-pub fn integrate_flow_matching_indexed<V, F>(
-    mut x: Tensor,
-    sigmas: &[f32],
-    sampler: SamplerKind,
-    mut eval_v: V,
-    mut on_step: F,
-) -> Result<Tensor>
-where
-    V: FnMut(&Tensor, f32, usize) -> Result<Tensor>,
-    F: FnMut(usize, usize, f32, &Tensor) -> bool,
-{
-    let total_steps = sigmas.len().saturating_sub(1);
-    let mut prev_x0: Option<Tensor> = None;
-    let mut prev_dt: f64 = 0.0;
-
-    for i in 0..total_steps {
-        let step_start = Instant::now();
-        let sigma = sigmas[i];
-        let sigma_next = sigmas[i + 1];
-        let dt = (sigma_next - sigma) as f64;
-        let v = eval_v(&x, sigma, i)?;
-
-        x = match sampler {
-            SamplerKind::Euler => (&x + (&v * dt)?)?,
-            SamplerKind::Heun => step_heun(&x, &v, sigma_next, dt, i, &mut eval_v)?,
-            SamplerKind::DpmPlusPlus2M => {
-                step_dpmpp2m(&x, &v, sigma, sigma_next, dt, &mut prev_x0, &mut prev_dt)?
-            }
-        };
-
-        let elapsed = step_start.elapsed().as_secs_f32().max(1e-6);
-        if !on_step(i + 1, total_steps, 1.0 / elapsed, &x) {
-            break;
-        }
-    }
-
-    Ok(x)
-}
-
-fn step_heun<V>(
-    x: &Tensor,
-    v: &Tensor,
-    sigma_next: f32,
-    dt: f64,
-    step_idx: usize,
-    eval_v: &mut V,
-) -> Result<Tensor>
-where
-    V: FnMut(&Tensor, f32, usize) -> Result<Tensor>,
-{
-    let x_pred = (x + (v * dt)?)?;
-    if sigma_next > 1e-6 {
-        let v2 = eval_v(&x_pred, sigma_next, step_idx)?;
-        let v_avg = ((v + &v2)? * 0.5)?;
-        Ok((x + (v_avg * dt)?)?)
-    } else {
-        Ok(x_pred)
-    }
-}
-
-fn step_dpmpp2m(
-    x: &Tensor,
-    v: &Tensor,
-    sigma: f32,
-    sigma_next: f32,
-    dt: f64,
-    prev_x0: &mut Option<Tensor>,
-    prev_dt: &mut f64,
-) -> Result<Tensor> {
-    // Flow-matching denoised estimate: x0 = x - sigma * v.
-    let x0 = (x - (v * sigma as f64)?)?;
-    let d_eff = if let Some(ref last_x0) = *prev_x0
-        && prev_dt.abs() > 1e-9
-        && sigma_next > 1e-6
-    {
-        let r = dt / *prev_dt;
-        (&x0 + (((&x0 - last_x0)? * (0.5 * r))?))?
-    } else {
-        x0.clone()
-    };
-    let ratio = if sigma > 1e-6 {
-        (sigma_next / sigma) as f64
-    } else {
-        0.0
-    };
-    *prev_x0 = Some(x0);
-    *prev_dt = dt;
-    Ok(((x * ratio)? + (&d_eff * (1.0 - ratio))?)?)
-}
-
-/// Core generic flow-matching solver supporting `Euler`, `Heun`, and `DPM++ 2M`.
-/// Decoupled from `AnimaDiT` so samplers can be unit-tested on analytic velocity fields.
-pub fn integrate_flow_matching<V, F>(
-    x: Tensor,
-    sigmas: &[f32],
-    sampler: SamplerKind,
-    mut eval_v: V,
-    on_step: F,
-) -> Result<Tensor>
-where
-    V: FnMut(&Tensor, f32) -> Result<Tensor>,
-    F: FnMut(usize, usize, f32, &Tensor) -> bool,
-{
-    integrate_flow_matching_indexed(x, sigmas, sampler, |x, s, _| eval_v(x, s), on_step)
+    let t_tensor = Tensor::from_vec(vec![sigma], (1,), device)?;
+    Ok(dit
+        .forward_video(&x_dit, &t_tensor, pos_ctx, None, None, None)?
+        .to_dtype(DType::F32)?)
 }
 
 struct BatchedRunState {
@@ -339,7 +231,8 @@ impl<'a> SamplerRunState<'a> {
             _ => None,
         };
 
-        let x0 = seeded_gaussian_latent(opts.width, opts.height, opts.seed, device, dtype)?;
+        // Keep ODE solver latent in FP32 to prevent BF16 rounding drift across steps.
+        let x0 = seeded_gaussian_latent(opts.width, opts.height, opts.seed, device, DType::F32)?;
         let (_b, _c, orig_t, orig_h, orig_w) = x0.dims5()?;
         let orig_dims = (orig_t, orig_h, orig_w);
 
@@ -506,17 +399,23 @@ impl<'a> SamplerRunState<'a> {
             tc.tracker.on_batch_switch();
         }
 
-        let x_b = if cur_batch == 2 {
-            Tensor::cat(&[x, x], 0)?
-        } else {
+        let _sigma_guard = set_active_lora_sigma(Some(sigma));
+        let x_dit = if x.dtype() == self.dtype {
             x.clone()
+        } else {
+            x.to_dtype(self.dtype)?
+        };
+        let x_b = if cur_batch == 2 {
+            Tensor::cat(&[&x_dit, &x_dit], 0)?
+        } else {
+            x_dit
         };
         let t_vec = if cur_batch == 2 {
             vec![sigma, sigma]
         } else {
             vec![sigma]
         };
-        let t_b = Tensor::from_vec(t_vec, (cur_batch,), self.device)?.to_dtype(self.dtype)?;
+        let t_b = Tensor::from_vec(t_vec, (cur_batch,), self.device)?;
 
         let (ctx_b, rc) = if cur_batch == 2 {
             let Some(ref batched) = self.batched else {
@@ -569,7 +468,11 @@ impl<'a> SamplerRunState<'a> {
         if cur_batch == 2 {
             apply_cfg(&v_b, self.opts.cfg)
         } else {
-            Ok(v_b)
+            Ok(if v_b.dtype() == DType::F32 {
+                v_b
+            } else {
+                v_b.to_dtype(DType::F32)?
+            })
         }
     }
 
@@ -577,10 +480,14 @@ impl<'a> SamplerRunState<'a> {
         let (use_cfg, cur_batch, switched_b2_to_b1, fb_eligible) = self.prepare_step(step_idx);
 
         #[cfg(feature = "cuda")]
-        if self.opts.use_cuda_graph
+        let use_cuda_graph_step = self.opts.use_cuda_graph
             && self.device.is_cuda()
             && (!use_cfg || self.use_batched)
-            && (!self.streaming_offload || self.need_fbcache || self.need_teacache_graph)
+            && !self.dit.has_timestep_gated_lora()
+            && (!self.streaming_offload || self.need_fbcache || self.need_teacache_graph);
+
+        #[cfg(feature = "cuda")]
+        if use_cuda_graph_step
             && let Some(v) = cuda_graph::try_eval_cuda_graph_step(
                 self,
                 x,
@@ -668,8 +575,9 @@ pub fn sample_flow_matching<F>(
 where
     F: FnMut(usize, usize, f32, &Tensor) -> bool,
 {
+    anima_cuda_ops::clear_nvfp4_delayed_amax_cache();
     let schedule = FlowMatchingSchedule::new(1.0, opts.shift);
-    let sigmas = schedule.timesteps(opts.steps);
+    let sigmas = schedule.timesteps_with_scheduler(opts.steps, opts.scheduler);
     let total_steps = sigmas.len().saturating_sub(1);
 
     let (mut state, x0) =
@@ -680,20 +588,22 @@ where
     #[cfg(feature = "cuda")]
     let result = match fused_result? {
         cuda_graph::FusedOutcome::Completed(res) => res,
-        cuda_graph::FusedOutcome::Skipped(on_step) => integrate_flow_matching_indexed(
+        cuda_graph::FusedOutcome::Skipped(on_step) => integrate_flow_matching_with_seed(
             x0,
             &sigmas,
             opts.sampler,
+            opts.seed,
             |x, sigma, step_idx| state.eval_step(x, sigma, step_idx),
             on_step,
         )?,
     };
 
     #[cfg(not(feature = "cuda"))]
-    let result = integrate_flow_matching_indexed(
+    let result = integrate_flow_matching_with_seed(
         x0,
         &sigmas,
         opts.sampler,
+        opts.seed,
         |x, sigma, step_idx| state.eval_step(x, sigma, step_idx),
         on_step,
     )?;
@@ -731,6 +641,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anima_core::NoiseSchedule;
 
     #[test]
     fn all_samplers_converge_on_linear_flow() -> Result<()> {

@@ -140,11 +140,19 @@ int anima_upload_pool_copy_h2d(void* pool_ptr, int worker_id, void* dst_dev, con
 int anima_upload_pool_sync(void* pool_ptr);
 void anima_upload_pool_destroy(void* pool_ptr);
 int anima_copy_broadcast_b2_bf16(void* dst_b2, const void* src_b1, size_t n_elems, void* stream_ptr);
+int anima_copy_f32_to_bf16(void* dst_bf16, const void* src_f32, size_t n_elems, void* stream_ptr);
+int anima_copy_f32_to_b2_bf16(void* dst_b2_bf16, const void* src_b1_f32, size_t n_elems, void* stream_ptr);
 int anima_fill_scalar_bf16(void* dst, float val, int count, void* stream_ptr);
+int anima_fill_scalar_f32(void* dst, float val, int count, void* stream_ptr);
 int anima_cfg_euler_step_bf16(void* x_inout, const void* v_b, int batch, float cfg, float dt, size_t n_elems,
                               void* stream_ptr);
 int anima_cfg_dpmpp2m_step_bf16(void* x_inout, const void* v_b, void* prev_x0_inout, int has_prev, int batch, float cfg,
                                 float sigma, float ratio, float corr_coeff, size_t n_elems, void* stream_ptr);
+int anima_cfg_euler_step_f32(void* x_f32_inout, const void* v_b_bf16, int batch, float cfg, float dt, size_t n_elems,
+                             void* stream_ptr);
+int anima_cfg_dpmpp2m_step_f32(void* x_f32_inout, const void* v_b_bf16, void* prev_x0_f32_inout, int has_prev,
+                               int batch, float cfg, float sigma, float ratio, float corr_coeff, size_t n_elems,
+                               void* stream_ptr);
 
 /* bw_vae.cu */
 int anima_vae_tile_scatter_add_nhwc_bf16(const void* tile_nhwc, void* accum_nhwc, void* weight_sum, int B, int oh,

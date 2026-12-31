@@ -9,8 +9,15 @@ pub use self::api_fused::*;
 #[cfg(feature = "cuda")]
 pub use cuda_impl::{
     CudaGraphExec, FbCacheCondGraph, ParallelUploadPool, PinnedHostGuard, capture_cuda_graph,
-    clear_nvfp4_delayed_amax_cache, copy_tensor_inplace, launch_cuda_graph,
+    copy_tensor_inplace, launch_cuda_graph,
 };
+
+pub fn clear_nvfp4_delayed_amax_cache() {
+    #[cfg(feature = "cuda")]
+    {
+        cuda_impl::clear_nvfp4_delayed_amax_cache();
+    }
+}
 
 pub fn cuda_mempool_set_threshold(threshold: u64) -> Result<()> {
     #[cfg(feature = "cuda")]
@@ -200,6 +207,103 @@ pub fn cfg_dpmpp2m_step_bf16(
             x_inout,
             v_b,
             prev_x0_inout,
+            has_prev,
+            batch,
+            cfg,
+            sigma,
+            ratio,
+            corr_coeff,
+        );
+        candle_core::bail!("anima-cuda-ops compiled without `cuda` feature")
+    }
+}
+
+pub fn fill_scalar_f32(dst: &Tensor, val: f32) -> Result<()> {
+    #[cfg(feature = "cuda")]
+    {
+        cuda_impl::fill_scalar_f32(dst, val)
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (dst, val);
+        candle_core::bail!("anima-cuda-ops compiled without `cuda` feature")
+    }
+}
+
+pub fn copy_f32_to_bf16(dst_bf16: &Tensor, src_f32: &Tensor) -> Result<()> {
+    #[cfg(feature = "cuda")]
+    {
+        cuda_impl::copy_f32_to_bf16(dst_bf16, src_f32)
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (dst_bf16, src_f32);
+        candle_core::bail!("anima-cuda-ops compiled without `cuda` feature")
+    }
+}
+
+pub fn copy_f32_to_b2_bf16(dst_b2_bf16: &Tensor, src_b1_f32: &Tensor) -> Result<()> {
+    #[cfg(feature = "cuda")]
+    {
+        cuda_impl::copy_f32_to_b2_bf16(dst_b2_bf16, src_b1_f32)
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (dst_b2_bf16, src_b1_f32);
+        candle_core::bail!("anima-cuda-ops compiled without `cuda` feature")
+    }
+}
+
+pub fn cfg_euler_step_f32(
+    x_f32_inout: &Tensor,
+    v_b_bf16: &Tensor,
+    batch: usize,
+    cfg: f32,
+    dt: f32,
+) -> Result<()> {
+    #[cfg(feature = "cuda")]
+    {
+        cuda_impl::cfg_euler_step_f32(x_f32_inout, v_b_bf16, batch, cfg, dt)
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (x_f32_inout, v_b_bf16, batch, cfg, dt);
+        candle_core::bail!("anima-cuda-ops compiled without `cuda` feature")
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cfg_dpmpp2m_step_f32(
+    x_f32_inout: &Tensor,
+    v_b_bf16: &Tensor,
+    prev_x0_f32_inout: &Tensor,
+    has_prev: bool,
+    batch: usize,
+    cfg: f32,
+    sigma: f32,
+    ratio: f32,
+    corr_coeff: f32,
+) -> Result<()> {
+    #[cfg(feature = "cuda")]
+    {
+        cuda_impl::cfg_dpmpp2m_step_f32(
+            x_f32_inout,
+            v_b_bf16,
+            prev_x0_f32_inout,
+            has_prev,
+            batch,
+            cfg,
+            sigma,
+            ratio,
+            corr_coeff,
+        )
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (
+            x_f32_inout,
+            v_b_bf16,
+            prev_x0_f32_inout,
             has_prev,
             batch,
             cfg,

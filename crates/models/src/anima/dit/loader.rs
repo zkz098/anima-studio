@@ -281,6 +281,24 @@ impl AnimaDiT {
         self.blocks.len()
     }
 
+    /// Returns `true` if any attached LoRA bypass adapter has a `timestep_range` gate.
+    pub fn has_timestep_gated_lora(&self) -> bool {
+        self.blocks.iter().any(DiTBlock::has_timestep_gated_lora)
+    }
+
+    /// Update LoRA bypass strengths in-place without reloading base quantized weights.
+    /// Returns `Ok(false)` when streaming offload slabs are active (caller should reload).
+    pub fn update_lora_strengths(&mut self, strengths: &[f32]) -> anyhow::Result<bool> {
+        if self.is_streaming_offload() || !self.offload_blocks.is_empty() {
+            return Ok(false);
+        }
+        let mut ok = true;
+        for blk in &mut self.blocks {
+            ok &= blk.update_lora_strengths(strengths)?;
+        }
+        Ok(ok)
+    }
+
     pub fn estimated_bytes(&self) -> usize {
         let mut total = self.x_embedder.weight().elem_count()
             * self.x_embedder.weight().dtype().size_in_bytes();

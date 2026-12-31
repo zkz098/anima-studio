@@ -3,6 +3,7 @@ mod linear;
 mod loader;
 mod lora;
 mod lora_bypass;
+mod lycoris;
 
 use candle_core::{DType, Device, Tensor};
 
@@ -15,10 +16,10 @@ pub use self::loader::{
     load_native_blackwell_weights, load_native_blackwell_weights_ex, tensor_block_index,
 };
 pub use self::lora::{
-    apply_lora_patches, load_native_blackwell_weights_with_lora,
+    apply_lora_patches, apply_text_encoder_lora_patches, load_native_blackwell_weights_with_lora,
     load_native_blackwell_weights_with_lora_ex, load_safetensors_with_quant_and_lora,
 };
-pub use self::lora_bypass::LoraBypass;
+pub use self::lora_bypass::{LoraAdapterEntry, LoraBypass, LoraSigmaGuard, set_active_lora_sigma};
 
 /// Slab layout metadata for zero-copy typed GPU ping-pong streaming of offloaded DiT blocks.
 #[derive(Debug, Clone)]
@@ -236,7 +237,11 @@ mod tests {
             let up_t = ((&up * scale)?).transpose(0, 1)?.contiguous()?;
             let layer = LinearLayer::Bypass {
                 base: Box::new(LinearLayer::Dense(Linear::new(w.clone(), None))),
-                lora: LoraBypass::Dense { down_t, up_t },
+                lora: LoraBypass::Dense {
+                    down_t,
+                    up_t,
+                    entries: Vec::new(),
+                },
             };
             Ok((layer, w, down, up, scale))
         };

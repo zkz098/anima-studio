@@ -144,6 +144,31 @@ impl DiTAttention {
         }
     }
 
+    pub(super) fn has_timestep_gated_lora(&self) -> bool {
+        let qkv_g = match &self.qkv {
+            QkvProj::Fused(l) => l.has_timestep_gated_lora(),
+            QkvProj::Separate { q, k, v } => {
+                q.has_timestep_gated_lora()
+                    || k.has_timestep_gated_lora()
+                    || v.has_timestep_gated_lora()
+            }
+        };
+        qkv_g || self.output_proj.has_timestep_gated_lora()
+    }
+
+    pub(super) fn update_lora_strengths(&mut self, strengths: &[f32]) -> Result<bool> {
+        let mut ok = match &mut self.qkv {
+            QkvProj::Fused(l) => l.update_lora_strengths(strengths)?,
+            QkvProj::Separate { q, k, v } => {
+                q.update_lora_strengths(strengths)?
+                    && k.update_lora_strengths(strengths)?
+                    && v.update_lora_strengths(strengths)?
+            }
+        };
+        ok &= self.output_proj.update_lora_strengths(strengths)?;
+        Ok(ok)
+    }
+
     pub(super) fn can_use_fused_qkv_bshd(&self, x: &Tensor) -> bool {
         anima_cuda_ops::cuda_available()
             && x.device().is_cuda()

@@ -232,6 +232,20 @@ impl LinearLayer {
         matches!(self, LinearLayer::Mxfp8 { .. })
     }
 
+    pub fn has_timestep_gated_lora(&self) -> bool {
+        match self {
+            LinearLayer::Bypass { lora, .. } => lora.has_timestep_range(),
+            _ => false,
+        }
+    }
+
+    pub fn update_lora_strengths(&mut self, strengths: &[f32]) -> candle_core::Result<bool> {
+        match self {
+            LinearLayer::Bypass { lora, .. } => lora.set_strengths(strengths),
+            _ => Ok(true),
+        }
+    }
+
     pub fn nvfp4_parts(&self) -> Option<(&Tensor, &Tensor, f32)> {
         match self {
             LinearLayer::Nvfp4 {

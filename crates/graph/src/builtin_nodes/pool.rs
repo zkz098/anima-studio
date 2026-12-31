@@ -24,14 +24,22 @@ fn default_vram_strategy() -> VramStrategy {
     }
 }
 
+struct CachedDitEntry {
+    base_path: PathBuf,
+    lora_paths: Vec<PathBuf>,
+    timestep_ranges: Vec<Option<(f32, f32)>>,
+    nonzero_mask: Vec<bool>,
+    model: Arc<RwLock<AnimaDiT>>,
+}
+
 /// ComfyUI-style smart model pool with 1-slot-per-family warm CPU RAM cache,
 /// `cudaMemGetInfo` budget checks, automatic idle model offloading, and `LowVram`
 /// block-level streaming for `AnimaDiT`.
 pub struct ModelPool {
     strategy: VramStrategy,
-    te: Mutex<Option<(PathBuf, Arc<RwLock<Qwen3TextEncoder>>)>>,
+    te: Mutex<Option<(String, Arc<RwLock<Qwen3TextEncoder>>)>>,
     vae: Mutex<Option<(PathBuf, Arc<RwLock<Wan21VaeDecoder>>)>>,
-    dit: Mutex<Option<(String, Arc<RwLock<AnimaDiT>>)>>,
+    dit: Mutex<Option<CachedDitEntry>>,
 }
 
 impl Default for ModelPool {
@@ -47,6 +55,10 @@ impl Default for ModelPool {
 
 pub(super) struct ManagedTe {
     pub(super) pool: Arc<ModelPool>,
+    pub(super) path: PathBuf,
+    pub(super) tok_dir: PathBuf,
+    pub(super) patches: Vec<LoraPatch>,
+    pub(super) dtype: DType,
     pub(super) inner: Arc<RwLock<Qwen3TextEncoder>>,
     pub(super) device: Device,
 }
@@ -60,6 +72,10 @@ impl TextEncoder for ManagedTe {
         self.pool.ensure_te_on_gpu(&self.inner, &self.device)?;
         let te = self.inner.read().unwrap_or_else(|e| e.into_inner());
         te.encode(prompt, device)
+    }
+
+    fn as_any(&self) -> Option<&dyn std::any::Any> {
+        Some(self)
     }
 }
 
@@ -130,9 +146,10 @@ impl ModelPool {
     }
 
     fn offload_dit_if_gpu(&self) {
-        if let Some((_, dit)) = self.dit.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            let mut guard = dit.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = self.dit.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+            let mut guard = entry.model.write().unwrap_or_else(|e| e.into_inner());
             if guard.is_on_gpu() || guard.is_streaming_offload() {
+                anima_models::clear_nvfp4_delayed_amax_cache();
                 let _ = guard.move_to_device(&Device::Cpu);
                 let _ = anima_models::cuda_mempool_trim(0);
             }
@@ -236,9 +253,29 @@ impl ModelPool {
         device: &Device,
         dtype: DType,
     ) -> Result<Arc<RwLock<Qwen3TextEncoder>>> {
+        self.get_or_load_te_with_patches(path, tok_dir, &[], device, dtype)
+    }
+
+    pub fn get_or_load_te_with_patches(
+        &self,
+        path: &std::path::Path,
+        tok_dir: &std::path::Path,
+        patches: &[LoraPatch],
+        device: &Device,
+        dtype: DType,
+    ) -> Result<Arc<RwLock<Qwen3TextEncoder>>> {
+        let mut fp = path.to_string_lossy().into_owned();
+        for p in patches {
+            if p.strength_clip.abs() >= 1e-6 {
+                fp.push('|');
+                fp.push_str(&p.path.to_string_lossy());
+                fp.push(':');
+                fp.push_str(&format!("{:.4}", p.strength_clip));
+            }
+        }
         let mut slot = self.te.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((cached_path, cached)) = slot.as_ref()
-            && cached_path == path
+        if let Some((cached_fp, cached)) = slot.as_ref()
+            && cached_fp == &fp
         {
             return Ok(Arc::clone(cached));
         }
@@ -247,10 +284,10 @@ impl ModelPool {
             self.offload_vae_if_gpu();
             self.offload_dit_if_gpu();
         }
-        let te = Arc::new(RwLock::new(Qwen3TextEncoder::from_safetensors(
-            path, tok_dir, device, dtype,
-        )?));
-        *slot = Some((path.to_path_buf(), Arc::clone(&te)));
+        let te = Arc::new(RwLock::new(
+            Qwen3TextEncoder::from_safetensors_with_patches(path, tok_dir, patches, device, dtype)?,
+        ));
+        *slot = Some((fp, Arc::clone(&te)));
         Ok(te)
     }
 
@@ -285,21 +322,38 @@ impl ModelPool {
         device: &Device,
         dtype: DType,
     ) -> Result<Arc<RwLock<AnimaDiT>>> {
-        let mut fp = path.to_string_lossy().into_owned();
-        for p in patches {
-            fp.push('|');
-            fp.push_str(&p.path.to_string_lossy());
-            fp.push(':');
-            fp.push_str(&format!("{:.4}", p.strength_model));
-        }
+        let lora_paths: Vec<PathBuf> = patches.iter().map(|p| p.path.clone()).collect();
+        let timestep_ranges: Vec<Option<(f32, f32)>> =
+            patches.iter().map(|p| p.timestep_range).collect();
+        let nonzero_mask: Vec<bool> = patches
+            .iter()
+            .map(|p| p.strength_model.abs() >= 1e-6 || p.timestep_range.is_some())
+            .collect();
+        let strengths: Vec<f32> = patches.iter().map(|p| p.strength_model).collect();
+
         let mut slot = self.dit.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((cached_fp, cached)) = slot.as_ref()
-            && cached_fp == &fp
+        if let Some(entry) = slot.as_ref()
+            && entry.base_path == path
+            && entry.lora_paths == lora_paths
+            && entry.timestep_ranges == timestep_ranges
+            && entry.nonzero_mask == nonzero_mask
         {
-            return Ok(Arc::clone(cached));
+            if patches.is_empty() {
+                return Ok(Arc::clone(&entry.model));
+            }
+            let updated = entry
+                .model
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .update_lora_strengths(&strengths)?;
+            if updated {
+                anima_models::clear_nvfp4_delayed_amax_cache();
+                return Ok(Arc::clone(&entry.model));
+            }
         }
-        // Drop previous DiT and offload idle TE/VAE before loading the new DiT.
+        // Drop previous DiT, clear NVFP4 delayed amax cache, and offload idle TE/VAE before loading.
         *slot = None;
+        anima_models::clear_nvfp4_delayed_amax_cache();
         if self.strategy != VramStrategy::HighVram && device.is_cuda() {
             self.offload_te_if_gpu();
             self.offload_vae_if_gpu();
@@ -331,7 +385,13 @@ impl ModelPool {
             dtype,
             resident_blocks,
         )?));
-        *slot = Some((fp, Arc::clone(&dit)));
+        *slot = Some(CachedDitEntry {
+            base_path: path.to_path_buf(),
+            lora_paths,
+            timestep_ranges,
+            nonzero_mask,
+            model: Arc::clone(&dit),
+        });
         Ok(dit)
     }
 }

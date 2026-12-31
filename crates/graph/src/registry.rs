@@ -27,6 +27,12 @@ impl<'a> ExecutionContext<'a> {
 pub trait NodeExecutor: Send + Sync {
     fn schema(&self) -> NodeSchema;
 
+    /// Whether outputs from this node may be reused from `ExecutionCache`.
+    /// Side-effect nodes (e.g. `PreviewImage`) should override this to return `false`.
+    fn is_cacheable(&self) -> bool {
+        true
+    }
+
     fn execute(
         &self,
         ctx: &ExecutionContext<'_>,

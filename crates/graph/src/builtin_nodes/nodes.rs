@@ -116,30 +116,79 @@ impl NodeExecutor for LoadLoraNode {
             .get("lora_name")
             .and_then(|v| v.as_str())
             .unwrap_or_default();
-        let strength = params
+        let strength_model = params
             .get("strength_model")
             .and_then(|v| v.as_f64())
             .unwrap_or(1.0) as f32;
+        let strength_clip = params
+            .get("strength_clip")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(strength_model as f64) as f32;
+        let ts_start = params
+            .get("timestep_start")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0) as f32;
+        let ts_end = params
+            .get("timestep_end")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(1.0) as f32;
+        let timestep_range = if ts_start > 0.0 || ts_end < 1.0 {
+            Some((ts_start.min(ts_end), ts_start.max(ts_end)))
+        } else {
+            None
+        };
+        let te_in = inputs.get("text_encoder").and_then(|v| match v {
+            Value::TextEncoder(te) => Some(Arc::clone(te)),
+            _ => None,
+        });
         if name.is_empty() {
-            return Ok(HashMap::from([(
-                "model".into(),
-                Value::Model(Arc::clone(model_handle)),
-            )]));
+            let mut out = HashMap::from([("model".into(), Value::Model(Arc::clone(model_handle)))]);
+            if let Some(te) = te_in {
+                out.insert("text_encoder".into(), Value::TextEncoder(te));
+            }
+            return Ok(out);
         }
         let path = self.models_dir.join("loras").join(name);
         if !path.exists() {
             bail!("LoRA file not found: {}", path.display());
         }
-        let updated = patcher.with_patch(LoraPatch {
+        let patch = LoraPatch {
             path,
-            strength_model: strength,
-            strength_clip: strength,
-            timestep_range: None,
-        });
-        Ok(HashMap::from([(
-            "model".into(),
-            Value::Model(Arc::new(updated)),
-        )]))
+            strength_model,
+            strength_clip,
+            timestep_range,
+        };
+        let updated = patcher.with_patch(patch.clone());
+        let mut out = HashMap::from([("model".into(), Value::Model(Arc::new(updated)))]);
+        if let Some(te) = te_in {
+            let patched_te = if let Some(mte) =
+                te.as_any().and_then(|a| a.downcast_ref::<ManagedTe>())
+                && patch.strength_clip.abs() >= 1e-6
+            {
+                let mut patches = mte.patches.clone();
+                patches.push(patch);
+                let inner = mte.pool.get_or_load_te_with_patches(
+                    &mte.path,
+                    &mte.tok_dir,
+                    &patches,
+                    &mte.device,
+                    mte.dtype,
+                )?;
+                Arc::new(ManagedTe {
+                    pool: Arc::clone(&mte.pool),
+                    path: mte.path.clone(),
+                    tok_dir: mte.tok_dir.clone(),
+                    patches,
+                    dtype: mte.dtype,
+                    inner,
+                    device: mte.device.clone(),
+                }) as Arc<dyn TextEncoder>
+            } else {
+                te
+            };
+            out.insert("text_encoder".into(), Value::TextEncoder(patched_te));
+        }
+        Ok(out)
     }
 }
 
@@ -173,6 +222,10 @@ impl NodeExecutor for LoadTextEncoderNode {
             .get_or_load_te(&path, &tok_dir, &self.device, self.dtype)?;
         let te: Arc<dyn TextEncoder> = Arc::new(ManagedTe {
             pool: Arc::clone(&self.pool),
+            path,
+            tok_dir,
+            patches: Vec::new(),
+            dtype: self.dtype,
             inner,
             device: self.device.clone(),
         });
@@ -340,6 +393,11 @@ impl NodeExecutor for KSamplerNode {
             .and_then(|v| v.as_str())
             .and_then(|s| SamplerKind::from_str(s).ok())
             .unwrap_or(SamplerKind::DpmPlusPlus2M);
+        let scheduler = params
+            .get("scheduler")
+            .and_then(|v| v.as_str())
+            .and_then(|s| anima_models::common::SchedulerKind::from_str(s).ok())
+            .unwrap_or_default();
 
         let dit_lock = self.pool.get_or_load_dit(
             std::path::Path::new(model_path),
@@ -389,6 +447,7 @@ impl NodeExecutor for KSamplerNode {
             shift,
             seed,
             sampler,
+            scheduler,
             batched_cfg: true,
             use_cuda_graph,
             cfg_start_percent: 0.0,
@@ -519,6 +578,10 @@ pub(super) struct PreviewImageNode {
 impl NodeExecutor for PreviewImageNode {
     fn schema(&self) -> NodeSchema {
         self.schema.clone()
+    }
+
+    fn is_cacheable(&self) -> bool {
+        false
     }
 
     fn execute(

@@ -1,3 +1,4 @@
+mod adaln;
 mod attention;
 mod block;
 mod final_layer;
@@ -473,6 +474,7 @@ impl AnimaDiT {
             }
             direct_cur = direct_next;
         }
+        anima_cuda_ops::clear_nvfp4_delayed_amax_cache();
         flush_pending_gate(hidden, pending)
     }
 

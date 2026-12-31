@@ -10,13 +10,17 @@ use safetensors::SafeTensors;
 use safetensors::tensor::TensorView;
 
 use super::dequant::{dequantize_mxfp8, dequantize_nvfp4, view_to_tensor};
-use super::linear::{LinearLayer, LoraBypass, NativeQuantWeights};
+use super::linear::{LinearLayer, NativeQuantWeights};
 use super::loader::{
     LoadedBlackwellWeights, is_quant_meta_key, load_native_blackwell_weights_ex, parse_quant_format,
 };
+use super::lora_bypass::{LoraAdapterEntry, LoraBypass};
+use super::lycoris::{
+    apply_dora_or_delta, collect_lycoris_bases, compute_lycoris_delta, has_dora_scale,
+};
 
-/// Normalize a LoRA tensor key prefix (supporting Kohya `lora_unet_*` / `diffusion_model.*` / `net.*`)
-/// into the stripped module path matching `AnimaDiT` weights (e.g. `blocks.0.self_attn.q_proj`).
+/// Normalize a LoRA/LyCORIS tensor key prefix into the stripped module path
+/// matching `AnimaDiT` weights (e.g. `blocks.0.self_attn.q_proj`).
 fn normalize_lora_base_key(raw: &str) -> String {
     let mut s = raw;
     for prefix in [
@@ -24,25 +28,17 @@ fn normalize_lora_base_key(raw: &str) -> String {
         "transformer.",
         "model.diffusion_model.",
         "lora_unet_",
+        "lora_te1_",
         "lora_te_",
+        "text_encoder.",
+        "qwen.",
+        "model.",
     ] {
         if let Some(rest) = s.strip_prefix(prefix) {
             s = rest;
         }
     }
     s.to_string()
-}
-
-fn collect_lora_bases(st: &SafeTensors<'_>) -> HashSet<String> {
-    let mut bases = HashSet::new();
-    for name in st.names() {
-        for suffix in [".lora_down.weight", ".lora_A.weight"] {
-            if let Some(base) = name.strip_suffix(suffix) {
-                bases.insert(base.to_string());
-            }
-        }
-    }
-    bases
 }
 
 fn extract_lora_tensors<'a>(
@@ -75,9 +71,10 @@ fn apply_single_dense_lora_patch(
     tensors: &mut HashMap<String, Tensor>,
     clean_prefix: &str,
     patch: &LoraPatch,
+    strength: f32,
     device: &Device,
     dtype: DType,
-) -> Result<()> {
+) -> Result<usize> {
     let file = File::open(&patch.path)
         .with_context(|| format!("failed to open LoRA {}", patch.path.display()))?;
     // SAFETY: read-only memory mapping of local safetensors LoRA file.
@@ -86,15 +83,10 @@ fn apply_single_dense_lora_patch(
         .with_context(|| format!("failed to deserialize LoRA {}", patch.path.display()))?;
 
     let mut applied = 0usize;
-    for base in collect_lora_bases(&st) {
-        let Some((down_v, up_v, alpha)) = extract_lora_tensors(&st, &base) else {
+    for base in collect_lycoris_bases(&st) {
+        let Some((delta, dora_scale)) = compute_lycoris_delta(&st, &base, strength, device)? else {
             continue;
         };
-        let down = view_to_tensor(&down_v, device, DType::F32)?;
-        let up = view_to_tensor(&up_v, device, DType::F32)?;
-        let rank = down.dims()[0] as f64;
-        let scale = (patch.strength_model as f64) * (alpha.unwrap_or(rank) / rank.max(1.0));
-
         let norm_base = normalize_lora_base_key(&base);
         let candidates = [
             format!("{clean_prefix}.{norm_base}.weight"),
@@ -106,26 +98,18 @@ fn apply_single_dense_lora_patch(
             .find(|k| tensors.contains_key(*k))
             .cloned()
             && let Some(orig) = tensors.get(&target_key)
+            && orig.dims() == delta.dims()
         {
-            let delta = (up.matmul(&down)? * scale)?;
-            if orig.dims() == delta.dims() {
-                let merged = (orig.to_dtype(DType::F32)? + delta)?.to_dtype(dtype)?;
-                tensors.insert(target_key, merged);
-                applied += 1;
-            }
+            let merged = apply_dora_or_delta(orig, &delta, dora_scale.as_ref(), dtype)?;
+            tensors.insert(target_key, merged);
+            applied += 1;
         }
     }
-    if applied == 0 {
-        eprintln!(
-            "warning: LoRA {} matched 0 layers in model (prefix={clean_prefix})",
-            patch.path.display()
-        );
-    }
-    Ok(())
+    Ok(applied)
 }
 
 /// Apply all `LoraPatch`es in order directly onto a loaded `HashMap<String, Tensor>`.
-/// Supports standard `lora_up` / `lora_down` (+ optional `.alpha`) and `lora_A` / `lora_B` formats.
+/// Supports standard LoRA, DoRA, LoHa, and LoKr formats.
 pub fn apply_lora_patches(
     tensors: &mut HashMap<String, Tensor>,
     prefix: &str,
@@ -138,9 +122,46 @@ pub fn apply_lora_patches(
         if patch.strength_model.abs() < 1e-6 {
             continue;
         }
-        apply_single_dense_lora_patch(tensors, clean_prefix, patch, device, dtype)?;
+        let applied = apply_single_dense_lora_patch(
+            tensors,
+            clean_prefix,
+            patch,
+            patch.strength_model,
+            device,
+            dtype,
+        )?;
+        if applied == 0 {
+            eprintln!(
+                "warning: LoRA {} matched 0 layers in model (prefix={clean_prefix})",
+                patch.path.display()
+            );
+        }
     }
     Ok(())
+}
+
+/// Apply all `LoraPatch`es with non-zero `strength_clip` onto Qwen3 text encoder tensors.
+pub fn apply_text_encoder_lora_patches(
+    tensors: &mut HashMap<String, Tensor>,
+    patches: &[LoraPatch],
+    device: &Device,
+    dtype: DType,
+) -> Result<usize> {
+    let mut total = 0usize;
+    for patch in patches {
+        if patch.strength_clip.abs() < 1e-6 {
+            continue;
+        }
+        total += apply_single_dense_lora_patch(
+            tensors,
+            "model",
+            patch,
+            patch.strength_clip,
+            device,
+            dtype,
+        )?;
+    }
+    Ok(total)
 }
 
 /// Load a quantized Blackwell checkpoint keeping all MXFP8/NVFP4 weights packed on GPU,
@@ -160,35 +181,44 @@ pub fn load_native_blackwell_weights_with_lora(
 
 #[allow(clippy::too_many_arguments)]
 fn attach_quant_lora_adapter(
+    patch_idx: usize,
     qkey: String,
     down_v: &TensorView<'_>,
     up_v: &TensorView<'_>,
     alpha: Option<f64>,
     strength: f32,
+    timestep_range: Option<(f32, f32)>,
     on_gpu: bool,
     device: &Device,
     dtype: DType,
-    quant_adapters: &mut HashMap<String, Vec<(Tensor, Tensor)>>,
+    quant_adapters: &mut HashMap<String, Vec<LoraAdapterEntry>>,
 ) -> Result<()> {
     let target_dev = if on_gpu { device } else { &Device::Cpu };
     let down = view_to_tensor(down_v, target_dev, dtype)?;
     let up = view_to_tensor(up_v, target_dev, dtype)?;
     let rank = down.dims()[0] as f64;
-    let scale = (strength as f64) * (alpha.unwrap_or(rank) / rank.max(1.0));
+    let alpha_scale = alpha.unwrap_or(rank) / rank.max(1.0);
     let down_t = down.transpose(0, 1)?.contiguous()?;
-    let up_scaled = (up.to_dtype(DType::F32)? * scale)?.to_dtype(dtype)?;
-    let up_t = up_scaled.transpose(0, 1)?.contiguous()?;
-    quant_adapters.entry(qkey).or_default().push((down_t, up_t));
+    let raw_up = (up.to_dtype(DType::F32)? * alpha_scale)?.to_dtype(dtype)?;
+    let raw_up_t = raw_up.transpose(0, 1)?.contiguous()?;
+    quant_adapters
+        .entry(qkey)
+        .or_default()
+        .push(LoraAdapterEntry {
+            patch_idx,
+            down_t,
+            raw_up_t,
+            strength,
+            timestep_range,
+        });
     Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
 fn merge_dense_lora_weight(
     dkey: String,
-    down_v: &TensorView<'_>,
-    up_v: &TensorView<'_>,
-    alpha: Option<f64>,
-    strength: f32,
+    delta: &Tensor,
+    dora_scale: Option<&Tensor>,
     on_cpu: bool,
     device: &Device,
     dtype: DType,
@@ -196,28 +226,23 @@ fn merge_dense_lora_weight(
     dense_cpu: &mut HashMap<String, Tensor>,
 ) -> Result<bool> {
     let target_dev = if on_cpu { &Device::Cpu } else { device };
-    let down = view_to_tensor(down_v, target_dev, dtype)?;
-    let up = view_to_tensor(up_v, target_dev, dtype)?;
-    let rank = down.dims()[0] as f64;
-    let scale = (strength as f64) * (alpha.unwrap_or(rank) / rank.max(1.0));
     let map = if on_cpu { dense_cpu } else { dense_gpu };
     let Some(orig) = map.get(&dkey) else {
         return Ok(false);
     };
-    let delta = (up
-        .to_dtype(DType::F32)?
-        .matmul(&down.to_dtype(DType::F32)?)?
-        * scale)?;
-    if orig.dims() != delta.dims() {
+    let delta_dev = delta.to_device(target_dev)?;
+    if orig.dims() != delta_dev.dims() {
         return Ok(false);
     }
-    let merged = (orig.to_dtype(DType::F32)? + delta)?.to_dtype(dtype)?;
+    let dora_dev = dora_scale.map(|t| t.to_device(target_dev)).transpose()?;
+    let merged = apply_dora_or_delta(orig, &delta_dev, dora_dev.as_ref(), dtype)?;
     map.insert(dkey, merged);
     Ok(true)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn apply_blackwell_lora_patch(
+    patch_idx: usize,
     clean_prefix: &str,
     patch: &LoraPatch,
     device: &Device,
@@ -225,7 +250,7 @@ fn apply_blackwell_lora_patch(
     dense_gpu: &mut HashMap<String, Tensor>,
     dense_cpu: &mut HashMap<String, Tensor>,
     quant_store: &NativeQuantWeights,
-    quant_adapters: &mut HashMap<String, Vec<(Tensor, Tensor)>>,
+    quant_adapters: &mut HashMap<String, Vec<LoraAdapterEntry>>,
 ) -> Result<usize> {
     let file = File::open(&patch.path)
         .with_context(|| format!("failed to open LoRA {}", patch.path.display()))?;
@@ -236,10 +261,8 @@ fn apply_blackwell_lora_patch(
 
     let mut matched = 0usize;
     let mut dense_merged = 0usize;
-    for base in collect_lora_bases(&st) {
-        let Some((down_v, up_v, alpha)) = extract_lora_tensors(&st, &base) else {
-            continue;
-        };
+    let mut dora_quant_warned = false;
+    for base in collect_lycoris_bases(&st) {
         let norm_base = normalize_lora_base_key(&base);
         let quant_candidates = [
             format!("{clean_prefix}.{norm_base}"),
@@ -251,19 +274,30 @@ fn apply_blackwell_lora_patch(
             .find(|k| quant_store.layers.contains_key(*k))
             .cloned()
         {
-            let on_gpu = quant_store.layers[&qkey].is_on_gpu();
-            attach_quant_lora_adapter(
-                qkey,
-                &down_v,
-                &up_v,
-                alpha,
-                patch.strength_model,
-                on_gpu,
-                device,
-                dtype,
-                quant_adapters,
-            )?;
-            matched += 1;
+            if let Some((down_v, up_v, alpha)) = extract_lora_tensors(&st, &base) {
+                if !dora_quant_warned && has_dora_scale(&st, &base) {
+                    eprintln!(
+                        "warning: DoRA {} applied to quantized layer via LoRA bypass (dora_scale ignored)",
+                        patch.path.display()
+                    );
+                    dora_quant_warned = true;
+                }
+                let on_gpu = quant_store.layers[&qkey].is_on_gpu();
+                attach_quant_lora_adapter(
+                    patch_idx,
+                    qkey,
+                    &down_v,
+                    &up_v,
+                    alpha,
+                    patch.strength_model,
+                    patch.timestep_range,
+                    on_gpu,
+                    device,
+                    dtype,
+                    quant_adapters,
+                )?;
+                matched += 1;
+            }
             continue;
         }
 
@@ -276,14 +310,14 @@ fn apply_blackwell_lora_patch(
             .iter()
             .find(|k| dense_gpu.contains_key(*k) || dense_cpu.contains_key(*k))
             .cloned()
+            && let Some((delta, dora_scale)) =
+                compute_lycoris_delta(&st, &base, patch.strength_model, &Device::Cpu)?
         {
             let on_cpu = dense_cpu.contains_key(&dkey);
             if merge_dense_lora_weight(
                 dkey,
-                &down_v,
-                &up_v,
-                alpha,
-                patch.strength_model,
+                &delta,
+                dora_scale.as_ref(),
                 on_cpu,
                 device,
                 dtype,
@@ -320,14 +354,15 @@ pub fn load_native_blackwell_weights_with_lora_ex(
     }
 
     let clean_prefix = prefix.trim_end_matches('.');
-    let mut quant_adapters: HashMap<String, Vec<(Tensor, Tensor)>> = HashMap::new();
+    let mut quant_adapters: HashMap<String, Vec<LoraAdapterEntry>> = HashMap::new();
     let mut dense_merged = 0usize;
 
-    for patch in patches {
-        if patch.strength_model.abs() < 1e-6 {
+    for (patch_idx, patch) in patches.iter().enumerate() {
+        if patch.strength_model.abs() < 1e-6 && patch.timestep_range.is_none() {
             continue;
         }
         dense_merged += apply_blackwell_lora_patch(
+            patch_idx,
             clean_prefix,
             patch,
             device,
@@ -340,9 +375,9 @@ pub fn load_native_blackwell_weights_with_lora_ex(
     }
 
     let quant_attached = quant_adapters.len();
-    for (qkey, pairs) in quant_adapters {
+    for (qkey, entries) in quant_adapters {
         if let Some(orig) = quant_store.layers.remove(&qkey) {
-            let lora = LoraBypass::from_pairs(&pairs)?;
+            let lora = LoraBypass::from_entries(entries)?;
             quant_store.layers.insert(
                 qkey,
                 LinearLayer::Bypass {

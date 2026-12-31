@@ -6,7 +6,7 @@ use anima_models::anima::{
     AnimaDiT, AnimaTokenizer, FBCacheConfig, Qwen3TextEncoder, SamplerKind, SamplerOptions,
     TeaCacheConfig, Wan21VaeDecoder, sample_flow_matching,
 };
-use anima_models::common::Wan21LatentFormat;
+use anima_models::common::{SchedulerKind, Wan21LatentFormat};
 use anima_weights::LoraPatch;
 use anyhow::Result;
 use candle_core::{DType, Device};
@@ -94,6 +94,8 @@ fn main() -> Result<()> {
         .unwrap_or(42);
     let sampler_str = parse_arg(&args, "--sampler").unwrap_or_else(|| "dpmpp_2m".to_string());
     let sampler = SamplerKind::from_str(&sampler_str)?;
+    let scheduler_str = parse_arg(&args, "--scheduler").unwrap_or_else(|| "simple".to_string());
+    let scheduler = SchedulerKind::from_str(&scheduler_str)?;
     let batched_cfg = !args.iter().any(|a| a == "--no-batch-cfg");
     let use_cuda_graph = !args.iter().any(|a| a == "--no-cuda-graph");
     let cfg_start_percent: f32 = parse_arg(&args, "--cfg-start")
@@ -221,6 +223,7 @@ fn main() -> Result<()> {
         shift,
         seed,
         sampler,
+        scheduler,
         batched_cfg,
         use_cuda_graph,
         cfg_start_percent,

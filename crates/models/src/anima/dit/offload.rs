@@ -1,7 +1,8 @@
 use candle_core::{DType, Device, Result, Tensor};
 
+use super::adaln::{AdalnLoraModulation, AdalnModSet, GPT2FeedForward};
 use super::attention::{DiTAttention, QkvProj};
-use super::block::{AdalnLoraModulation, AdalnModSet, DiTBlock, GPT2FeedForward};
+use super::block::DiTBlock;
 use crate::common::{
     BlockSlabBuilder, LayerNormNoAffine, LinearLayer, LinearLayerLayout, SlabSliceDesc, slab_view,
 };

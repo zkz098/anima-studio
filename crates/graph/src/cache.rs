@@ -34,10 +34,26 @@ impl CacheKey {
     }
 }
 
-/// Content-addressed execution cache storing zero-copy `Arc`-backed node outputs.
-#[derive(Default)]
+const DEFAULT_CACHE_MAX_ENTRIES: usize = 64;
+
+fn default_max_entries() -> usize {
+    std::env::var("ANIMA_CACHE_MAX_ENTRIES")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(DEFAULT_CACHE_MAX_ENTRIES)
+}
+
+/// Content-addressed bounded LRU execution cache storing zero-copy `Arc`-backed node outputs.
 pub struct ExecutionCache {
-    entries: HashMap<CacheKey, HashMap<String, Value>>,
+    max_entries: usize,
+    tick: u64,
+    entries: HashMap<CacheKey, (u64, HashMap<String, Value>)>,
+}
+
+impl Default for ExecutionCache {
+    fn default() -> Self {
+        Self::with_capacity(default_max_entries())
+    }
 }
 
 impl ExecutionCache {
@@ -45,12 +61,49 @@ impl ExecutionCache {
         Self::default()
     }
 
-    pub fn get(&self, key: &CacheKey) -> Option<&HashMap<String, Value>> {
-        self.entries.get(key)
+    pub fn with_capacity(max_entries: usize) -> Self {
+        Self {
+            max_entries,
+            tick: 0,
+            entries: HashMap::new(),
+        }
+    }
+
+    pub fn max_entries(&self) -> usize {
+        self.max_entries
+    }
+
+    /// Look up `key` and update its LRU access timestamp.
+    pub fn get(&mut self, key: &CacheKey) -> Option<&HashMap<String, Value>> {
+        self.tick = self.tick.wrapping_add(1);
+        let t = self.tick;
+        let entry = self.entries.get_mut(key)?;
+        entry.0 = t;
+        Some(&entry.1)
+    }
+
+    /// Read-only lookup without updating LRU recency.
+    pub fn peek(&self, key: &CacheKey) -> Option<&HashMap<String, Value>> {
+        self.entries.get(key).map(|(_, v)| v)
     }
 
     pub fn insert(&mut self, key: CacheKey, outputs: HashMap<String, Value>) {
-        self.entries.insert(key, outputs);
+        if self.max_entries == 0 {
+            return;
+        }
+        self.tick = self.tick.wrapping_add(1);
+        let t = self.tick;
+        if !self.entries.contains_key(&key)
+            && self.entries.len() >= self.max_entries
+            && let Some(lru_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (last_used, _))| *last_used)
+                .map(|(k, _)| k.clone())
+        {
+            self.entries.remove(&lru_key);
+        }
+        self.entries.insert(key, (t, outputs));
     }
 
     pub fn len(&self) -> usize {
@@ -63,6 +116,7 @@ impl ExecutionCache {
 
     pub fn clear(&mut self) {
         self.entries.clear();
+        self.tick = 0;
     }
 }
 
@@ -143,5 +197,33 @@ mod tests {
                 CacheKey::compute("test.Node", &params, &up2),
             );
         }
+    }
+
+    #[test]
+    fn execution_cache_evicts_lru_entry() {
+        let mut cache = ExecutionCache::with_capacity(2);
+        let k1 = CacheKey([1u8; 32]);
+        let k2 = CacheKey([2u8; 32]);
+        let k3 = CacheKey([3u8; 32]);
+
+        cache.insert(k1.clone(), HashMap::new());
+        cache.insert(k2.clone(), HashMap::new());
+        // Touch k1 so k2 becomes least-recently-used.
+        assert!(cache.get(&k1).is_some());
+        cache.insert(k3.clone(), HashMap::new());
+
+        assert_eq!(cache.len(), 2);
+        assert!(cache.peek(&k1).is_some());
+        assert!(cache.peek(&k2).is_none());
+        assert!(cache.peek(&k3).is_some());
+    }
+
+    #[test]
+    fn execution_cache_zero_capacity_stores_nothing() {
+        let mut cache = ExecutionCache::with_capacity(0);
+        let k1 = CacheKey([1u8; 32]);
+        cache.insert(k1.clone(), HashMap::new());
+        assert!(cache.is_empty());
+        assert!(cache.get(&k1).is_none());
     }
 }

@@ -556,7 +556,7 @@ __global__ void fused_rmsnorm_rope_quant_q_int8_d128_kernel(
 
 // Fused RMSNorm + 3D Split-Half RoPE + Partial K-mean reduction for K (HEAD_DIM=128).
 // Reads K directly from packed QKV (row_stride = 3 * H * 128, col_offset = H * 128),
-// writes rotated BF16 K to sc.k_rot, and atomically accumulates per-(b, h, d) sums into km_f32.
+// writes rotated BF16 K to sc.k_rot, and stores deterministic per-CTA partial sums in km_f32.
 __global__ void fused_rmsnorm_rope_k_and_mean_d128_kernel(
     const nv_bfloat16* __restrict__ qkv,
     const nv_bfloat16* __restrict__ k_norm_w,
@@ -566,6 +566,7 @@ __global__ void fused_rmsnorm_rope_k_and_mean_d128_kernel(
     float* __restrict__ km_f32,
     uint32_t S,
     uint32_t H,
+    uint32_t n_k_tiles,
     uint32_t qkv_row_stride,
     uint32_t k_col_offset,
     float eps
@@ -644,7 +645,7 @@ __global__ void fused_rmsnorm_rope_k_and_mean_d128_kernel(
         uint32_t d = warp * 32 + lane;
         float total = s_sum[0][d] + s_sum[1][d] + s_sum[2][d] + s_sum[3][d]
                     + s_sum[4][d] + s_sum[5][d] + s_sum[6][d] + s_sum[7][d];
-        atomicAdd(&km_f32[(static_cast<size_t>(b) * H + h) * 128 + d], total);
+        km_f32[((static_cast<size_t>(b) * H + h) * n_k_tiles + bx) * 128 + d] = total;
     }
 }
 
@@ -652,11 +653,19 @@ __global__ void finalize_k_mean_bf16_kernel(
     const float* __restrict__ km_f32,
     nv_bfloat16* __restrict__ km_bf16,
     int n_elems,
+    int n_k_tiles,
     float inv_s
 ) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n_elems) {
-        km_bf16[i] = __float2bfloat16_rn(km_f32[i] * inv_s);
+        int d = i & 127;
+        int bh = i >> 7;
+        float sum = 0.0f;
+        size_t base = static_cast<size_t>(bh) * n_k_tiles * 128 + d;
+        for (int t = 0; t < n_k_tiles; ++t) {
+            sum += km_f32[base + static_cast<size_t>(t) * 128];
+        }
+        km_bf16[i] = __float2bfloat16_rn(sum * inv_s);
     }
 }
 

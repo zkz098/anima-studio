@@ -251,6 +251,7 @@ mod tests {
             shift: 3.0,
             seed: 42,
             sampler: crate::anima::SamplerKind::DpmPlusPlus2M,
+            scheduler: crate::common::SchedulerKind::Simple,
             batched_cfg: true,
             use_cuda_graph: false,
             cfg_start_percent: 0.0,

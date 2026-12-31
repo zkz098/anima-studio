@@ -2,7 +2,8 @@ use candle_core::{DType, Device, Result, Tensor};
 use candle_nn::{Linear, VarBuilder, linear_no_bias};
 
 use super::AnimaConfig;
-use super::block::{AdalnLoraModulation, apply_linear_nd};
+use super::adaln::AdalnLoraModulation;
+use super::block::apply_linear_nd;
 use crate::common::LayerNormNoAffine;
 
 #[derive(Debug, Clone)]

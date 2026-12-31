@@ -55,7 +55,7 @@ impl BatchGraphSlot {
     ) -> Result<Self> {
         let (orig_t, orig_h, orig_w) = orig_dims;
         let static_x = Tensor::zeros((batch, 16, orig_t, orig_h, orig_w), dtype, device)?;
-        let static_t = Tensor::zeros((batch,), dtype, device)?;
+        let static_t = Tensor::zeros((batch,), DType::F32, device)?;
         let static_v = Tensor::zeros((batch, 16, orig_t, orig_h, orig_w), dtype, device)?;
         let fbcache = if need_fbcache {
             Some(FbCacheGraphState::new(
@@ -318,7 +318,7 @@ enum FusedStepState {
     DpmPlusPlus2M {
         prev_x0: Tensor,
         has_prev: bool,
-        prev_dt: f64,
+        prev_h: f64,
     },
 }
 
@@ -328,7 +328,7 @@ impl FusedStepState {
             SamplerKind::DpmPlusPlus2M => Ok(Self::DpmPlusPlus2M {
                 prev_x0: Tensor::zeros_like(x0)?,
                 has_prev: false,
-                prev_dt: 0.0,
+                prev_h: 0.0,
             }),
             _ => Ok(Self::Euler),
         }
@@ -347,16 +347,17 @@ impl FusedStepState {
     ) -> Result<()> {
         match self {
             Self::Euler => {
-                anima_cuda_ops::cfg_euler_step_bf16(x, v, batch, cfg, dt as f32)?;
+                anima_cuda_ops::cfg_euler_step_f32(x, v, batch, cfg, dt as f32)?;
             }
             Self::DpmPlusPlus2M {
                 prev_x0,
                 has_prev,
-                prev_dt,
+                prev_h,
             } => {
-                let use_corr = *has_prev && prev_dt.abs() > 1e-9 && sigma_next > 1e-6;
+                let h = super::solvers::log_snr_step(sigma, sigma_next);
+                let use_corr = *has_prev && prev_h.abs() > 1e-9 && sigma_next > 1e-6;
                 let corr = if use_corr {
-                    (0.5 * (dt / *prev_dt)) as f32
+                    (0.5 * (h / *prev_h)) as f32
                 } else {
                     0.0
                 };
@@ -365,11 +366,11 @@ impl FusedStepState {
                 } else {
                     0.0
                 };
-                anima_cuda_ops::cfg_dpmpp2m_step_bf16(
+                anima_cuda_ops::cfg_dpmpp2m_step_f32(
                     x, v, prev_x0, use_corr, batch, cfg, sigma, ratio, corr,
                 )?;
                 *has_prev = true;
-                *prev_dt = dt;
+                *prev_h = h;
             }
         }
         Ok(())
@@ -393,6 +394,7 @@ where
     let use_fused = state.device.is_cuda()
         && state.dtype == DType::BF16
         && state.opts.use_cuda_graph
+        && !state.dit.has_timestep_gated_lora()
         && (!state.streaming_offload || state.need_fbcache || state.need_teacache_graph)
         && matches!(
             state.opts.sampler,
@@ -441,7 +443,8 @@ where
                 state.device,
                 state.dtype,
             )?;
-            step_state.step(&x, &v, 1, 1.0, sigma, sigma_next, dt)?;
+            let v_bf16 = v.to_dtype(state.dtype)?.contiguous()?;
+            step_state.step(&x, &v_bf16, 1, 1.0, sigma, sigma_next, dt)?;
         }
 
         let elapsed = step_start.elapsed().as_secs_f32().max(1e-6);
@@ -488,11 +491,11 @@ fn run_fused_graph_step(
     }
 
     if cur_batch == 2 {
-        anima_cuda_ops::copy_broadcast_b2_bf16(&slot.static_x, x)?;
+        anima_cuda_ops::copy_f32_to_b2_bf16(&slot.static_x, x)?;
     } else {
-        anima_cuda_ops::copy_tensor_inplace(&slot.static_x, x)?;
+        anima_cuda_ops::copy_f32_to_bf16(&slot.static_x, x)?;
     }
-    anima_cuda_ops::fill_scalar_bf16(&slot.static_t, sigma)?;
+    anima_cuda_ops::fill_scalar_f32(&slot.static_t, sigma)?;
 
     let ctx = SlotExecCtx {
         dit: state.dit,
@@ -547,17 +550,22 @@ pub(super) fn try_eval_cuda_graph_step(
         return Ok(None);
     }
 
-    let x_b = if cur_batch == 2 {
-        Tensor::cat(&[x, x], 0)?.contiguous()?
+    let x_dit = if x.dtype() == state.dtype {
+        x.clone()
     } else {
-        x.contiguous()?
+        x.to_dtype(state.dtype)?
+    };
+    let x_b = if cur_batch == 2 {
+        Tensor::cat(&[&x_dit, &x_dit], 0)?.contiguous()?
+    } else {
+        x_dit.contiguous()?
     };
     let t_vec = if cur_batch == 2 {
         vec![sigma, sigma]
     } else {
         vec![sigma]
     };
-    let t_b = Tensor::from_vec(t_vec, (cur_batch,), state.device)?.to_dtype(state.dtype)?;
+    let t_b = Tensor::from_vec(t_vec, (cur_batch,), state.device)?;
     anima_cuda_ops::copy_tensor_inplace(&slot.static_x, &x_b)?;
     anima_cuda_ops::copy_tensor_inplace(&slot.static_t, &t_b)?;
 
@@ -577,6 +585,6 @@ pub(super) fn try_eval_cuda_graph_step(
     if cur_batch == 2 {
         Ok(Some(apply_cfg(&slot.static_v, state.opts.cfg)?))
     } else {
-        Ok(Some(slot.static_v.clone()))
+        Ok(Some(slot.static_v.to_dtype(DType::F32)?))
     }
 }

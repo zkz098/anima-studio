@@ -6,7 +6,7 @@ use candle_core::{CudaStorage, DType, Result, Shape, Storage, Tensor, bail};
 use half::bf16;
 
 use super::ffi::*;
-use super::{bf16_ptr, u8_ptr};
+use super::{bf16_ptr, f32_ptr, u8_ptr};
 
 pub fn copy_broadcast_b2_bf16(dst_b2: &Tensor, src_b1: &Tensor) -> Result<()> {
     let n_elems = src_b1.elem_count();
@@ -141,6 +141,196 @@ pub fn cfg_dpmpp2m_step_bf16(
     };
     if rc != 0 {
         bail!("anima_cfg_dpmpp2m_step_bf16 failed: {rc}");
+    }
+    Ok(())
+}
+
+pub fn fill_scalar_f32(dst: &Tensor, val: f32) -> Result<()> {
+    let count = dst.elem_count();
+    if dst.dtype() != DType::F32 || !dst.is_contiguous() {
+        bail!("fill_scalar_f32 requires contiguous F32 tensor");
+    }
+    let (sd, ld) = dst.storage_and_layout();
+    let Storage::Cuda(sd) = &*sd else {
+        bail!("fill_scalar_f32 requires CUDA tensor");
+    };
+    let stream = sd.device.cuda_stream();
+    let (dp, _gd) = f32_ptr(sd, ld, &stream)?;
+    // SAFETY: Device pointer comes from a live contiguous F32 `CudaStorage` allocation with validated length on the active stream.
+    let rc = unsafe {
+        anima_fill_scalar_f32(
+            dp as *mut c_void,
+            val,
+            count as i32,
+            stream.cu_stream() as *mut c_void,
+        )
+    };
+    if rc != 0 {
+        bail!("anima_fill_scalar_f32 failed: {rc}");
+    }
+    Ok(())
+}
+
+pub fn copy_f32_to_bf16(dst_bf16: &Tensor, src_f32: &Tensor) -> Result<()> {
+    let n_elems = src_f32.elem_count();
+    if dst_bf16.elem_count() != n_elems
+        || dst_bf16.dtype() != DType::BF16
+        || src_f32.dtype() != DType::F32
+        || !dst_bf16.is_contiguous()
+    {
+        bail!("copy_f32_to_bf16 shape/dtype mismatch");
+    }
+    let src = src_f32.contiguous()?;
+    let (sd, ld) = dst_bf16.storage_and_layout();
+    let (ss, ls) = src.storage_and_layout();
+    let (Storage::Cuda(sd), Storage::Cuda(ss)) = (&*sd, &*ss) else {
+        bail!("copy_f32_to_bf16 requires CUDA tensors");
+    };
+    let stream = sd.device.cuda_stream();
+    let (dp, _gd) = bf16_ptr(sd, ld, &stream)?;
+    let (sp, _gs) = f32_ptr(ss, ls, &stream)?;
+    // SAFETY: Source and destination device pointers come from live contiguous `CudaStorage` allocations with validated element counts on the active stream.
+    let rc = unsafe {
+        anima_copy_f32_to_bf16(
+            dp as *mut c_void,
+            sp as *const c_void,
+            n_elems,
+            stream.cu_stream() as *mut c_void,
+        )
+    };
+    if rc != 0 {
+        bail!("anima_copy_f32_to_bf16 failed: {rc}");
+    }
+    Ok(())
+}
+
+pub fn copy_f32_to_b2_bf16(dst_b2_bf16: &Tensor, src_b1_f32: &Tensor) -> Result<()> {
+    let n_elems = src_b1_f32.elem_count();
+    if dst_b2_bf16.elem_count() != 2 * n_elems
+        || dst_b2_bf16.dtype() != DType::BF16
+        || src_b1_f32.dtype() != DType::F32
+        || !dst_b2_bf16.is_contiguous()
+    {
+        bail!("copy_f32_to_b2_bf16 shape/dtype mismatch");
+    }
+    let src = src_b1_f32.contiguous()?;
+    let (sd, ld) = dst_b2_bf16.storage_and_layout();
+    let (ss, ls) = src.storage_and_layout();
+    let (Storage::Cuda(sd), Storage::Cuda(ss)) = (&*sd, &*ss) else {
+        bail!("copy_f32_to_b2_bf16 requires CUDA tensors");
+    };
+    let stream = sd.device.cuda_stream();
+    let (dp, _gd) = bf16_ptr(sd, ld, &stream)?;
+    let (sp, _gs) = f32_ptr(ss, ls, &stream)?;
+    // SAFETY: Source and destination device pointers come from live contiguous `CudaStorage` allocations with validated element counts on the active stream.
+    let rc = unsafe {
+        anima_copy_f32_to_b2_bf16(
+            dp as *mut c_void,
+            sp as *const c_void,
+            n_elems,
+            stream.cu_stream() as *mut c_void,
+        )
+    };
+    if rc != 0 {
+        bail!("anima_copy_f32_to_b2_bf16 failed: {rc}");
+    }
+    Ok(())
+}
+
+pub fn cfg_euler_step_f32(
+    x_f32_inout: &Tensor,
+    v_b_bf16: &Tensor,
+    batch: usize,
+    cfg: f32,
+    dt: f32,
+) -> Result<()> {
+    let n_elems = x_f32_inout.elem_count();
+    if x_f32_inout.dtype() != DType::F32
+        || v_b_bf16.dtype() != DType::BF16
+        || v_b_bf16.elem_count() != batch * n_elems
+        || !x_f32_inout.is_contiguous()
+        || !v_b_bf16.is_contiguous()
+    {
+        bail!("cfg_euler_step_f32 shape/dtype mismatch");
+    }
+    let (sx, lx) = x_f32_inout.storage_and_layout();
+    let (sv, lv) = v_b_bf16.storage_and_layout();
+    let (Storage::Cuda(sx), Storage::Cuda(sv)) = (&*sx, &*sv) else {
+        bail!("cfg_euler_step_f32 requires CUDA tensors");
+    };
+    let stream = sx.device.cuda_stream();
+    let (xp, _gx) = f32_ptr(sx, lx, &stream)?;
+    let (vp, _gv) = bf16_ptr(sv, lv, &stream)?;
+    // SAFETY: All device pointers come from live contiguous `CudaStorage` allocations with validated shapes/dtypes on the active stream.
+    let rc = unsafe {
+        anima_cfg_euler_step_f32(
+            xp as *mut c_void,
+            vp as *const c_void,
+            batch as i32,
+            cfg,
+            dt,
+            n_elems,
+            stream.cu_stream() as *mut c_void,
+        )
+    };
+    if rc != 0 {
+        bail!("anima_cfg_euler_step_f32 failed: {rc}");
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn cfg_dpmpp2m_step_f32(
+    x_f32_inout: &Tensor,
+    v_b_bf16: &Tensor,
+    prev_x0_f32_inout: &Tensor,
+    has_prev: bool,
+    batch: usize,
+    cfg: f32,
+    sigma: f32,
+    ratio: f32,
+    corr_coeff: f32,
+) -> Result<()> {
+    let n_elems = x_f32_inout.elem_count();
+    if x_f32_inout.dtype() != DType::F32
+        || prev_x0_f32_inout.dtype() != DType::F32
+        || v_b_bf16.dtype() != DType::BF16
+        || prev_x0_f32_inout.elem_count() != n_elems
+        || v_b_bf16.elem_count() != batch * n_elems
+        || !x_f32_inout.is_contiguous()
+        || !prev_x0_f32_inout.is_contiguous()
+        || !v_b_bf16.is_contiguous()
+    {
+        bail!("cfg_dpmpp2m_step_f32 shape/dtype mismatch");
+    }
+    let (sx, lx) = x_f32_inout.storage_and_layout();
+    let (sv, lv) = v_b_bf16.storage_and_layout();
+    let (sp, lp) = prev_x0_f32_inout.storage_and_layout();
+    let (Storage::Cuda(sx), Storage::Cuda(sv), Storage::Cuda(sp)) = (&*sx, &*sv, &*sp) else {
+        bail!("cfg_dpmpp2m_step_f32 requires CUDA tensors");
+    };
+    let stream = sx.device.cuda_stream();
+    let (xp, _gx) = f32_ptr(sx, lx, &stream)?;
+    let (vp, _gv) = bf16_ptr(sv, lv, &stream)?;
+    let (pp, _gp) = f32_ptr(sp, lp, &stream)?;
+    // SAFETY: All device pointers come from live contiguous `CudaStorage` allocations with validated shapes/dtypes on the active stream.
+    let rc = unsafe {
+        anima_cfg_dpmpp2m_step_f32(
+            xp as *mut c_void,
+            vp as *const c_void,
+            pp as *mut c_void,
+            i32::from(has_prev),
+            batch as i32,
+            cfg,
+            sigma,
+            ratio,
+            corr_coeff,
+            n_elems,
+            stream.cu_stream() as *mut c_void,
+        )
+    };
+    if rc != 0 {
+        bail!("anima_cfg_dpmpp2m_step_f32 failed: {rc}");
     }
     Ok(())
 }
