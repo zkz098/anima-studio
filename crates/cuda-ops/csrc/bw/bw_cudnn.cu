@@ -267,19 +267,23 @@ extern "C" int anima_cudnn_conv2d_nhwc_bf16(const void* x, const void* w_nhwc, c
     cudnnFilterDescriptor_t w_desc = nullptr;
     cudnnConvolutionDescriptor_t c_desc = nullptr;
 
-    int rc = 0;
-    if ((rc = cs.fn_set_stream(cs.handle, stream)) != 0) return rc;
-    if ((rc = cs.fn_create_tensor_desc(&x_desc)) != 0) return rc;
-    if ((rc = cs.fn_create_tensor_desc(&y_desc)) != 0) {
+    int rc = cs.fn_set_stream(cs.handle, stream);
+    if (rc != 0) return rc;
+    rc = cs.fn_create_tensor_desc(&x_desc);
+    if (rc != 0) return rc;
+    rc = cs.fn_create_tensor_desc(&y_desc);
+    if (rc != 0) {
         cs.fn_destroy_tensor_desc(x_desc);
         return rc;
     }
-    if ((rc = cs.fn_create_filter_desc(&w_desc)) != 0) {
+    rc = cs.fn_create_filter_desc(&w_desc);
+    if (rc != 0) {
         cs.fn_destroy_tensor_desc(x_desc);
         cs.fn_destroy_tensor_desc(y_desc);
         return rc;
     }
-    if ((rc = cs.fn_create_conv_desc(&c_desc)) != 0) {
+    rc = cs.fn_create_conv_desc(&c_desc);
+    if (rc != 0) {
         cs.fn_destroy_tensor_desc(x_desc);
         cs.fn_destroy_tensor_desc(y_desc);
         cs.fn_destroy_filter_desc(w_desc);

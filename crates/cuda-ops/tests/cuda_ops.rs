@@ -83,6 +83,10 @@ fn wmma_flash_attn_matches_sdpa_and_bench_4096() -> Result<()> {
         assert!(max_err < 0.05, "D={d} causal={is_causal} max_err={max_err}");
     }
 
+    if std::env::var_os("ANIMA_SKIP_GPU_BENCH").is_some() {
+        return Ok(());
+    }
+
     // Micro-benchmark at 1024x1024 self-attention shape: [B=2, H=16, S=4096, D=128]
     let (b, h, s, d) = (2usize, 16usize, 4096usize, 128usize);
     let q = Tensor::randn(0.0f32, 0.5, (b, h, s, d), &dev)?.to_dtype(DType::BF16)?;

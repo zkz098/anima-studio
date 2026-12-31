@@ -169,7 +169,7 @@ int anima_gelu_nvfp4_linear_bf16(const void* x_bf16, const void* w_fp4, const vo
     } else {
         cudaMemsetAsync(st.amax_buf, 0, sizeof(float), stream);
         size_t n_elems = static_cast<size_t>(M) * K;
-        int amax_blocks = static_cast<int>(min(static_cast<size_t>(256), ((n_elems >> 3) + 255) / 256));
+        int amax_blocks = static_cast<int>(std::min(static_cast<size_t>(256), ((n_elems >> 3) + 255) / 256));
         if (amax_blocks < 1) amax_blocks = 1;
         compute_gelu_amax_bf16_kernel<<<amax_blocks, 256, 0, stream>>>(reinterpret_cast<const __nv_bfloat16*>(x_bf16),
                                                                        n_elems, st.amax_buf);
@@ -248,7 +248,7 @@ extern "C" int anima_rescale_fp8_e4m3_u8(const void* in_u8, void* out_u8, float 
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     size_t n_vec = (n + 15) >> 4;
     int threads = 256;
-    int blocks = static_cast<int>(min(static_cast<size_t>(4096), (n_vec + threads - 1) / threads));
+    int blocks = static_cast<int>(std::min(static_cast<size_t>(4096), (n_vec + threads - 1) / threads));
     if (blocks < 1) blocks = 1;
     rescale_fp8_e4m3_u8_kernel<<<blocks, threads, 0, stream>>>(reinterpret_cast<const uint8_t*>(in_u8),
                                                                reinterpret_cast<uint8_t*>(out_u8), ratio, n);

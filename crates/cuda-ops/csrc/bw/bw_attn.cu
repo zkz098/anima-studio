@@ -141,6 +141,8 @@ __global__ void flash_attn_wmma_bf16_kernel(const __nv_bfloat16* __restrict__ q_
         float other_sum = __shfl_xor_sync(0xffffffff, row_sum, 1);
         float l_tile = row_sum + other_sum;
 
+        // Order half==1's read of s_m[r_blk] before half==0 overwrites it.
+        __syncwarp();
         if (half == 0) {
             s_m[r_blk] = m_new;
             s_l[r_blk] = s_l[r_blk] * alpha + l_tile;

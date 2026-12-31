@@ -6,12 +6,11 @@ license.workspace = true
 
 [features]
 default = []
-cuda = ["anima-core/cuda", "anima-weights/cuda", "anima-models/cuda", "anima-graph/cuda"]
+cuda = ["anima-core/cuda", "anima-weights/cuda", "anima-graph/cuda"]
 
 [dependencies]
 anima-core.workspace = true
 anima-weights.workspace = true
-anima-models.workspace = true
 anima-graph.workspace = true
 axum.workspace = true
 tokio.workspace = true

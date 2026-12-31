@@ -275,4 +275,100 @@ mod tests {
         assert!(fused.estimated_bytes() > 0);
         Ok(())
     }
+
+    mod prop_tests {
+        use super::*;
+        use proptest::prelude::*;
+
+        proptest! {
+            #[test]
+            fn from_blocked_inverts_to_blocked(
+                rows in 1usize..=260,
+                cols in 1usize..=16,
+                seed in any::<u8>(),
+            ) {
+                let input: Vec<u8> = (0..(rows * cols))
+                    .map(|i| ((i as u64).wrapping_mul(37).wrapping_add(seed as u64) & 0xFF) as u8)
+                    .collect();
+                let blocked = to_blocked(&input, rows, cols);
+                let recovered = from_blocked(&blocked, rows, cols).expect("from_blocked failed");
+                prop_assert_eq!(recovered, input);
+            }
+
+            #[test]
+            fn fp8_e4m3_roundtrip_all_non_nan(b in 0u8..=255u8) {
+                // 0x7F and 0xFF are NaN encodings in E4M3FN.
+                prop_assume!(b != 0x7F && b != 0xFF);
+                let f = fp8_e4m3_to_f32(b);
+                let back = f32_to_fp8_e4m3(f);
+                // -0.0 (0x80) canonicalizes to +0.0 (0x00).
+                let expected = if b == 0x80 { 0x00 } else { b };
+                prop_assert_eq!(back, expected);
+            }
+
+            #[test]
+            fn block_slab_builder_alignment_and_roundtrip(
+                u8_lens in prop::collection::vec(1usize..=300, 0..6),
+                bf16_lens in prop::collection::vec(1usize..=160, 0..6),
+            ) {
+                let mut builder = BlockSlabBuilder::new();
+                let mut u8_items = Vec::new();
+                for (idx, len) in u8_lens.into_iter().enumerate() {
+                    let data: Vec<u8> = (0..len).map(|i| ((i + idx * 13) & 0xFF) as u8).collect();
+                    let t = Tensor::from_vec(data.clone(), (len,), &Device::Cpu)
+                        .expect("u8 tensor creation failed");
+                    let desc = builder
+                        .push_u8(&t)
+                        .expect("push_u8 failed")
+                        .expect("cpu u8 contiguous tensor must return desc");
+                    prop_assert_eq!(desc.elem_offset % 256, 0);
+                    u8_items.push((desc, data));
+                }
+
+                let mut bf16_items = Vec::new();
+                for (idx, len) in bf16_lens.into_iter().enumerate() {
+                    let data: Vec<f32> = (0..len).map(|i| ((i + idx) as f32) * 0.25).collect();
+                    let t = Tensor::from_vec(data, (len,), &Device::Cpu)
+                        .expect("f32 tensor creation failed")
+                        .to_dtype(DType::BF16)
+                        .expect("bf16 cast failed");
+                    let expected: Vec<u32> = t
+                        .to_dtype(DType::F32)
+                        .expect("f32 cast failed")
+                        .to_vec1::<f32>()
+                        .expect("f32 vec failed")
+                        .into_iter()
+                        .map(f32::to_bits)
+                        .collect();
+                    let desc = builder
+                        .push_bf16(&t)
+                        .expect("push_bf16 failed")
+                        .expect("cpu bf16 contiguous tensor must return desc");
+                    prop_assert_eq!(desc.elem_offset % 128, 0);
+                    bf16_items.push((desc, expected));
+                }
+
+                let (u8_slab, bf16_slab) = builder.finish().expect("finish failed");
+                for (desc, expected) in u8_items {
+                    let got = slab_view(&u8_slab, &desc)
+                        .expect("u8 slab_view failed")
+                        .to_vec1::<u8>()
+                        .expect("u8 to_vec1 failed");
+                    prop_assert_eq!(got, expected);
+                }
+                for (desc, expected) in bf16_items {
+                    let got: Vec<u32> = slab_view(&bf16_slab, &desc)
+                        .expect("bf16 slab_view failed")
+                        .to_dtype(DType::F32)
+                        .expect("f32 cast failed")
+                        .to_vec1::<f32>()
+                        .expect("f32 vec failed")
+                        .into_iter()
+                        .map(f32::to_bits)
+                        .collect();
+                    prop_assert_eq!(got, expected);
+                }
+            }
+        }
+    }
 }

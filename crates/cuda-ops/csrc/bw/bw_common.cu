@@ -394,7 +394,7 @@ int anima_nvfp4_linear_bf16(const void* x_bf16, const void* w_fp4, const void* w
     } else {
         cudaMemsetAsync(st.amax_buf, 0, sizeof(float), stream);
         size_t n_elems = static_cast<size_t>(M) * K;
-        int amax_blocks = static_cast<int>(min(static_cast<size_t>(256), (n_elems + 255) / 256));
+        int amax_blocks = static_cast<int>(std::min(static_cast<size_t>(256), (n_elems + 255) / 256));
         compute_amax_bf16_kernel<<<amax_blocks, 256, 0, stream>>>(reinterpret_cast<const __nv_bfloat16*>(x_bf16),
                                                                   n_elems, st.amax_buf);
         quantize_bf16_to_nvfp4_blocked_kernel<<<blocks, threads, 0, stream>>>(
@@ -476,7 +476,7 @@ extern "C" int anima_nvfp4_linear_add_bf16(const void* x_bf16, const void* w_fp4
     } else {
         cudaMemsetAsync(st.amax_buf, 0, sizeof(float), stream);
         size_t n_elems = static_cast<size_t>(M) * K;
-        int amax_blocks = static_cast<int>(min(static_cast<size_t>(256), (n_elems + 255) / 256));
+        int amax_blocks = static_cast<int>(std::min(static_cast<size_t>(256), (n_elems + 255) / 256));
         compute_amax_bf16_kernel<<<amax_blocks, 256, 0, stream>>>(reinterpret_cast<const __nv_bfloat16*>(x_bf16),
                                                                   n_elems, st.amax_buf);
         quantize_bf16_to_nvfp4_blocked_kernel<<<blocks, threads, 0, stream>>>(

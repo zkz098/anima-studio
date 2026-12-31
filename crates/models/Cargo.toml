@@ -20,10 +20,10 @@ tokenizers.workspace = true
 rand.workspace = true
 rand_distr.workspace = true
 anyhow.workspace = true
-thiserror.workspace = true
 
 [dev-dependencies]
 image.workspace = true
+proptest.workspace = true
 
 [lints]
 workspace = true

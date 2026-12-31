@@ -19,10 +19,13 @@ for arg in "$@"; do
   esac
 done
 
-echo "=== [1/4] PTXAS register & spill check ==="
+echo "=== [1/5] PTXAS register & spill check ==="
 python3 scripts/check_ptxas_spills.py
 
-echo "=== [2/4] Build CUDA tests with ANIMA_NVCC_WERROR=1 ==="
+echo "=== [2/5] clang-tidy (CUDA host & API header check) ==="
+python3 scripts/check_clang_tidy.py --werror
+
+echo "=== [3/5] Build CUDA tests with ANIMA_NVCC_WERROR=1 ==="
 TEST_BIN="$(
   ANIMA_NVCC_WERROR=1 cargo test -p anima-cuda-ops --features cuda --release --no-run --message-format=json \
     | python3 -c '
@@ -45,11 +48,17 @@ if [[ -z "$TEST_BIN" || ! -x "$TEST_BIN" ]]; then
 fi
 echo "Test binary: $TEST_BIN"
 
-echo "=== [3/4] compute-sanitizer (memcheck + synccheck) ==="
+echo "=== [4/5] compute-sanitizer (memcheck + synccheck + racecheck + initcheck) ==="
 MEMCHECK_LOG="$(mktemp)"
 trap 'rm -f "$MEMCHECK_LOG"' EXIT
-if "$SANITIZER" --tool memcheck --error-exitcode=1 "$TEST_BIN" --test-threads=1 2>&1 | tee "$MEMCHECK_LOG"; then
-  "$SANITIZER" --tool synccheck --error-exitcode=1 "$TEST_BIN" --test-threads=1
+if "$SANITIZER" --tool memcheck --report-api-errors explicit --print-limit 50 --error-exitcode=1 "$TEST_BIN" --test-threads=1 2>&1 | tee "$MEMCHECK_LOG"; then
+  "$SANITIZER" --tool synccheck --report-api-errors explicit --print-limit 50 --error-exitcode=1 "$TEST_BIN" --test-threads=1
+  ANIMA_SKIP_GPU_BENCH=1 "$SANITIZER" --tool racecheck --racecheck-report=hazard --report-api-errors explicit \
+    --kernel-name "regex=_kernel" --kernel-name-exclude "regex=flash_fwd_kernel" \
+    --print-limit 50 --error-exitcode=1 "$TEST_BIN" --test-threads=1
+  ANIMA_SKIP_GPU_BENCH=1 "$SANITIZER" --tool initcheck --initcheck-address-space all --report-api-errors explicit \
+    --kernel-name "regex=_kernel" --kernel-name-exclude "regex=flash_fwd_kernel" \
+    --print-limit 50 --error-exitcode=1 "$TEST_BIN" --test-threads=1
 elif [[ "$REQUIRE_SANITIZER" -eq 0 ]] && grep -q "Failed to initialize WDDM debugger interface" "$MEMCHECK_LOG"; then
   echo "WARNING: compute-sanitizer is unavailable under WSL2 (WDDM debugger interface disabled)." >&2
   echo "WARNING: Run EnableDebuggerInterface.bat as Administrator on the Windows host to enable compute-sanitizer." >&2
@@ -60,14 +69,14 @@ else
 fi
 
 if [[ "$RUN_BENCH" -eq 1 ]]; then
-  echo "=== [4/4] E2E benchmark (generate_anima) ==="
+  echo "=== [5/5] E2E benchmark (generate_anima) ==="
   ANIMA_NVCC_WERROR=1 cargo build -p anima-models --features cuda --release --example generate_anima
   ./target/release/examples/generate_anima \
     --dit "MiaoMiao RealSkin _Anima2.9b_v1_n_nvfp4.safetensors" \
     --width 1024 --height 1024 --steps 12 --seed 42 --sampler dpmpp_2m \
     --out target/bench_gpu_quality.png
 else
-  echo "=== [4/4] Skipped E2E benchmark (pass --bench to enable) ==="
+  echo "=== [5/5] Skipped E2E benchmark (pass --bench to enable) ==="
 fi
 
 echo "GPU quality gate passed."

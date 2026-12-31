@@ -15,11 +15,11 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
-anima-core = { path = "crates/core" }
-anima-cuda-ops = { path = "crates/cuda-ops" }
-anima-weights = { path = "crates/weights" }
-anima-models = { path = "crates/models" }
-anima-graph = { path = "crates/graph" }
+anima-core = { path = "crates/core", version = "0.1.0" }
+anima-cuda-ops = { path = "crates/cuda-ops", version = "0.1.0" }
+anima-weights = { path = "crates/weights", version = "0.1.0" }
+anima-models = { path = "crates/models", version = "0.1.0" }
+anima-graph = { path = "crates/graph", version = "0.1.0" }
 
 candle-core = "0.11"
 candle-nn = "0.11"
@@ -36,7 +36,6 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ts-rs = { version = "12", features = ["serde-compat", "serde-json-impl"] }
 anyhow = "1"
-thiserror = "2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v4", "serde"] }
@@ -47,6 +46,7 @@ rand = "0.9"
 rand_distr = "0.5"
 futures-util = "0.3"
 bindgen = "0.71"
+proptest = "1"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "warn"

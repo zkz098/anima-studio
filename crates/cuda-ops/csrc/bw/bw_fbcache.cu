@@ -15,8 +15,10 @@ __global__ void rel_l1_diff_bf16_kernel(const __nv_bfloat16* __restrict__ a, con
         for (size_t i = tid; i < n_vec; i += stride) {
             uint2 pa = av[i];
             uint2 pb = bv[i];
-            const __nv_bfloat16* ah = reinterpret_cast<const __nv_bfloat16*>(&pa);
-            const __nv_bfloat16* bh = reinterpret_cast<const __nv_bfloat16*>(&pb);
+            __nv_bfloat16 ah[4];
+            __nv_bfloat16 bh[4];
+            std::memcpy(ah, &pa, sizeof(pa));
+            std::memcpy(bh, &pb, sizeof(pb));
 #pragma unroll
             for (int k = 0; k < 4; ++k) {
                 float fa = __bfloat162float(ah[k]);
@@ -87,7 +89,7 @@ extern "C" int anima_rel_l1_diff_bf16(const void* a, const void* b, float* out_p
 
     size_t n_vec = (n + 3) >> 2;
     int threads = 256;
-    int blocks = static_cast<int>(min(static_cast<size_t>(512), (n_vec + threads - 1) / threads));
+    int blocks = static_cast<int>(std::min(static_cast<size_t>(512), (n_vec + threads - 1) / threads));
     if (blocks < 1) blocks = 1;
     rel_l1_diff_bf16_kernel<<<blocks, threads, 0, stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(a), reinterpret_cast<const __nv_bfloat16*>(b), st.rel_l1_pair, n);
@@ -139,7 +141,7 @@ extern "C" int anima_sub_into_bf16(const void* a, const void* b, void* out, size
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     size_t n_vec = (n + 7) >> 3;
     int threads = 256;
-    int blocks = static_cast<int>(min(static_cast<size_t>(4096), (n_vec + threads - 1) / threads));
+    int blocks = static_cast<int>(std::min(static_cast<size_t>(4096), (n_vec + threads - 1) / threads));
     if (blocks < 1) blocks = 1;
     elemwise_into_bf16_kernel<false><<<blocks, threads, 0, stream>>>(reinterpret_cast<const __nv_bfloat16*>(a),
                                                                      reinterpret_cast<const __nv_bfloat16*>(b),
@@ -152,7 +154,7 @@ extern "C" int anima_add_into_bf16(const void* a, const void* b, void* out, size
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     size_t n_vec = (n + 7) >> 3;
     int threads = 256;
-    int blocks = static_cast<int>(min(static_cast<size_t>(4096), (n_vec + threads - 1) / threads));
+    int blocks = static_cast<int>(std::min(static_cast<size_t>(4096), (n_vec + threads - 1) / threads));
     if (blocks < 1) blocks = 1;
     elemwise_into_bf16_kernel<true><<<blocks, threads, 0, stream>>>(reinterpret_cast<const __nv_bfloat16*>(a),
                                                                     reinterpret_cast<const __nv_bfloat16*>(b),
@@ -291,7 +293,7 @@ extern "C" int anima_fbcache_cond_graph_add_topology(void* ctx_ptr, void* head_g
     }
     if (err == cudaSuccess) {
         size_t n_vec = (r0_elems + 3) >> 2;
-        int blocks = static_cast<int>(min(static_cast<size_t>(512), (n_vec + 255) / 256));
+        int blocks = static_cast<int>(std::min(static_cast<size_t>(512), (n_vec + 255) / 256));
         if (blocks < 1) blocks = 1;
         void* a_p = const_cast<void*>(s_r0);
         void* b_p = const_cast<void*>(prev_r0);

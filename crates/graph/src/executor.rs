@@ -376,4 +376,112 @@ mod tests {
         assert_eq!(r3.cached_nodes, 1);
         Ok(())
     }
+
+    mod prop_tests {
+        use super::*;
+        use proptest::prelude::*;
+
+        fn make_executor() -> DagExecutor {
+            let mut reg = NodeRegistry::new();
+            reg.register(PassNode);
+            DagExecutor::new(reg)
+        }
+
+        fn build_graph(n: usize, edges: &[(usize, usize)]) -> WorkflowGraph {
+            let nodes = (0..n)
+                .map(|i| NodeInstance {
+                    id: format!("n{i}"),
+                    node_type: "test.Pass".into(),
+                    title: None,
+                    x: 0.0,
+                    y: 0.0,
+                    params: HashMap::new(),
+                })
+                .collect();
+            let edges = edges
+                .iter()
+                .enumerate()
+                .map(|(eid, &(from, to))| EdgeBinding {
+                    id: format!("e{eid}"),
+                    from_node: format!("n{from}"),
+                    from_port: "out".into(),
+                    to_node: format!("n{to}"),
+                    to_port: "in".into(),
+                })
+                .collect();
+            WorkflowGraph { nodes, edges }
+        }
+
+        type DagCase = (usize, Vec<(usize, usize)>, Vec<usize>, Vec<usize>);
+
+        fn dag_strategy() -> impl Strategy<Value = DagCase> {
+            (2usize..=12).prop_flat_map(|n| {
+                let pairs: Vec<(usize, usize)> = (0..n)
+                    .flat_map(|i| ((i + 1)..n).map(move |j| (i, j)))
+                    .collect();
+                let m = pairs.len();
+                (
+                    Just(n),
+                    prop::collection::vec(any::<bool>(), m),
+                    Just((0..n).collect::<Vec<_>>()).prop_shuffle(),
+                    Just(pairs),
+                )
+                    .prop_flat_map(|(n, mask, node_perm, pairs)| {
+                        let edges: Vec<(usize, usize)> = pairs
+                            .into_iter()
+                            .zip(mask)
+                            .filter_map(|(e, keep)| keep.then_some(e))
+                            .collect();
+                        let e_len = edges.len();
+                        (
+                            Just(n),
+                            Just(edges),
+                            Just(node_perm),
+                            Just((0..e_len).collect::<Vec<_>>()).prop_shuffle(),
+                        )
+                    })
+            })
+        }
+
+        proptest! {
+            #[test]
+            fn random_dag_respects_topological_order(
+                (n, edges, node_perm, edge_perm) in dag_strategy(),
+            ) {
+                let exec = make_executor();
+                let base = build_graph(n, &edges);
+                let wf = WorkflowGraph {
+                    nodes: node_perm.iter().map(|&i| base.nodes[i].clone()).collect(),
+                    edges: edge_perm.iter().map(|&i| base.edges[i].clone()).collect(),
+                };
+                let (graph, order) = exec.compile_order(&wf).expect("valid DAG must compile");
+                prop_assert_eq!(order.len(), n);
+                let pos: HashMap<&str, usize> = order
+                    .iter()
+                    .enumerate()
+                    .map(|(p, &idx)| (graph[idx].id.as_str(), p))
+                    .collect();
+                for &(from, to) in &edges {
+                    let pf = pos[format!("n{from}").as_str()];
+                    let pt = pos[format!("n{to}").as_str()];
+                    prop_assert!(pf < pt, "edge {from}->{to} violated order: {pf} >= {pt}");
+                }
+            }
+
+            #[test]
+            fn random_graph_with_back_edge_is_rejected(
+                n in 2usize..=10,
+                back_len in 1usize..=9,
+                start in 0usize..10,
+            ) {
+                let start = start % (n - 1);
+                let end = (start + 1 + (back_len % (n - 1 - start))).min(n - 1);
+                let mut edges: Vec<(usize, usize)> = (start..end).map(|i| (i, i + 1)).collect();
+                edges.push((end, start));
+                let exec = make_executor();
+                let wf = build_graph(n, &edges);
+                prop_assert!(exec.compile_order(&wf).is_err());
+            }
+        }
+    }
 }
