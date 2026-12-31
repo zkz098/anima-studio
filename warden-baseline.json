@@ -63,13 +63,6 @@
       "file": "crates/cuda-ops/csrc/blackwell_ops.cu",
       "message": "crates/cuda-ops/csrc/blackwell_ops.cu has 4612 effective lines (> 800)",
       "max_value": 4612
-    },
-    "file-length:crates/cuda-ops/src/lib.rs": {
-      "rule_id": "warden/file-length",
-      "check": "file-length",
-      "file": "crates/cuda-ops/src/lib.rs",
-      "message": "crates/cuda-ops/src/lib.rs has 6140 effective lines (> 800)",
-      "max_value": 6140
     }
   }
 }

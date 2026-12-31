@@ -1,0 +1,64 @@
+mod attention;
+mod ffi;
+mod fused_gate;
+mod fused_norm;
+mod linear_ops;
+mod mxfp8;
+mod nvfp4;
+mod nvfp4_qkv;
+mod runtime;
+mod sampler_ops;
+mod vae;
+
+use candle_core::cuda_backend::cudarc::driver::DevicePtr;
+use candle_core::{CudaStorage, Layout, Result};
+use half::bf16;
+
+pub use self::attention::*;
+pub use self::ffi::clear_nvfp4_delayed_amax_cache;
+pub use self::fused_gate::*;
+pub use self::fused_norm::*;
+pub use self::linear_ops::*;
+pub use self::mxfp8::*;
+pub use self::nvfp4::*;
+pub use self::nvfp4_qkv::*;
+pub use self::runtime::*;
+pub use self::sampler_ops::*;
+pub use self::vae::*;
+
+pub(super) fn bf16_ptr<'a>(
+    s: &'a CudaStorage,
+    l: &Layout,
+    stream: &'a candle_core::cuda_backend::cudarc::driver::CudaStream,
+) -> Result<(u64, candle_core::cuda_backend::cudarc::driver::SyncOnDrop<'a>)> {
+    let slice = s.as_cuda_slice::<bf16>()?;
+    let offset = l.start_offset();
+    let (_, guard) = slice.device_ptr(stream);
+    let (ptr, _) = slice.slice(offset..).device_ptr(stream);
+    Ok((ptr, guard))
+}
+
+pub(super) fn u8_ptr<'a>(
+    s: &'a CudaStorage,
+    l: &Layout,
+    stream: &'a candle_core::cuda_backend::cudarc::driver::CudaStream,
+) -> Result<(u64, candle_core::cuda_backend::cudarc::driver::SyncOnDrop<'a>)> {
+    let slice = s.as_cuda_slice::<u8>()?;
+    let offset = l.start_offset();
+    let (_, guard) = slice.device_ptr(stream);
+    let (ptr, _) = slice.slice(offset..).device_ptr(stream);
+    Ok((ptr, guard))
+}
+
+pub(super) fn f32_ptr<'a>(
+    s: &'a CudaStorage,
+    l: &Layout,
+    stream: &'a candle_core::cuda_backend::cudarc::driver::CudaStream,
+) -> Result<(u64, candle_core::cuda_backend::cudarc::driver::SyncOnDrop<'a>)> {
+    let slice = s.as_cuda_slice::<f32>()?;
+    let offset = l.start_offset();
+    let (_, guard) = slice.device_ptr(stream);
+    let (ptr, _) = slice.slice(offset..).device_ptr(stream);
+    Ok((ptr, guard))
+}
+
