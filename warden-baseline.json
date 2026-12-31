@@ -1,68 +1,61 @@
 {
   "version": 1,
   "entries": {
-    "complexity:crates/cuda-ops/csrc/blackwell_ops.cu:adaln_mxfp8_tma_ws_kernel": {
+    "complexity:crates/cuda-ops/csrc/bw/bw_attn.cu:flash_attn_wmma_bf16_kernel": {
       "rule_id": "warden/complexity",
       "check": "complexity",
-      "file": "crates/cuda-ops/csrc/blackwell_ops.cu",
-      "message": "crates/cuda-ops/csrc/blackwell_ops.cu:3844 - `adaln_mxfp8_tma_ws_kernel()` score: 36 (> 25)",
-      "max_value": 36
-    },
-    "complexity:crates/cuda-ops/csrc/blackwell_ops.cu:anima_adaln_mxfp8_linear_packed_bf16": {
-      "rule_id": "warden/complexity",
-      "check": "complexity",
-      "file": "crates/cuda-ops/csrc/blackwell_ops.cu",
-      "message": "crates/cuda-ops/csrc/blackwell_ops.cu:3987 - `anima_adaln_mxfp8_linear_packed_bf16()` score: 28 (> 25)",
-      "max_value": 28
-    },
-    "complexity:crates/cuda-ops/csrc/blackwell_ops.cu:anima_cudnn_conv2d_nhwc_bf16": {
-      "rule_id": "warden/complexity",
-      "check": "complexity",
-      "file": "crates/cuda-ops/csrc/blackwell_ops.cu",
-      "message": "crates/cuda-ops/csrc/blackwell_ops.cu:3280 - `anima_cudnn_conv2d_nhwc_bf16()` score: 47 (> 25)",
-      "max_value": 47
-    },
-    "complexity:crates/cuda-ops/csrc/blackwell_ops.cu:anima_vae_attn_d384_qkv_bf16": {
-      "rule_id": "warden/complexity",
-      "check": "complexity",
-      "file": "crates/cuda-ops/csrc/blackwell_ops.cu",
-      "message": "crates/cuda-ops/csrc/blackwell_ops.cu:4970 - `anima_vae_attn_d384_qkv_bf16()` score: 85 (> 25)",
-      "max_value": 85
-    },
-    "complexity:crates/cuda-ops/csrc/blackwell_ops.cu:flash_attn_wmma_bf16_kernel": {
-      "rule_id": "warden/complexity",
-      "check": "complexity",
-      "file": "crates/cuda-ops/csrc/blackwell_ops.cu",
-      "message": "crates/cuda-ops/csrc/blackwell_ops.cu:962 - `flash_attn_wmma_bf16_kernel()` score: 55 (> 25)",
+      "file": "crates/cuda-ops/csrc/bw/bw_attn.cu",
+      "message": "crates/cuda-ops/csrc/bw/bw_attn.cu:4 - `flash_attn_wmma_bf16_kernel()` score: 55 (> 25)",
       "max_value": 55
     },
-    "complexity:crates/cuda-ops/csrc/blackwell_ops.cu:gelu_to_nvfp4_blocked_kernel": {
+    "complexity:crates/cuda-ops/csrc/bw/bw_common.cu:run_block_scaled_matmul": {
       "rule_id": "warden/complexity",
       "check": "complexity",
-      "file": "crates/cuda-ops/csrc/blackwell_ops.cu",
-      "message": "crates/cuda-ops/csrc/blackwell_ops.cu:1818 - `gelu_to_nvfp4_blocked_kernel()` score: 27 (> 25)",
-      "max_value": 27
-    },
-    "complexity:crates/cuda-ops/csrc/blackwell_ops.cu:rescale_fp8_e4m3_u8_kernel": {
-      "rule_id": "warden/complexity",
-      "check": "complexity",
-      "file": "crates/cuda-ops/csrc/blackwell_ops.cu",
-      "message": "crates/cuda-ops/csrc/blackwell_ops.cu:2839 - `rescale_fp8_e4m3_u8_kernel()` score: 28 (> 25)",
-      "max_value": 28
-    },
-    "complexity:crates/cuda-ops/csrc/blackwell_ops.cu:run_block_scaled_matmul": {
-      "rule_id": "warden/complexity",
-      "check": "complexity",
-      "file": "crates/cuda-ops/csrc/blackwell_ops.cu",
-      "message": "crates/cuda-ops/csrc/blackwell_ops.cu:1179 - `run_block_scaled_matmul()` score: 73 (> 25)",
+      "file": "crates/cuda-ops/csrc/bw/bw_common.cu",
+      "message": "crates/cuda-ops/csrc/bw/bw_common.cu:191 - `run_block_scaled_matmul()` score: 73 (> 25)",
       "max_value": 73
     },
-    "file-length:crates/cuda-ops/csrc/blackwell_ops.cu": {
-      "rule_id": "warden/file-length",
-      "check": "file-length",
-      "file": "crates/cuda-ops/csrc/blackwell_ops.cu",
-      "message": "crates/cuda-ops/csrc/blackwell_ops.cu has 4612 effective lines (> 800)",
-      "max_value": 4612
+    "complexity:crates/cuda-ops/csrc/bw/bw_cudnn.cu:anima_cudnn_conv2d_nhwc_bf16": {
+      "rule_id": "warden/complexity",
+      "check": "complexity",
+      "file": "crates/cuda-ops/csrc/bw/bw_cudnn.cu",
+      "message": "crates/cuda-ops/csrc/bw/bw_cudnn.cu:254 - `anima_cudnn_conv2d_nhwc_bf16()` score: 47 (> 25)",
+      "max_value": 47
+    },
+    "complexity:crates/cuda-ops/csrc/bw/bw_mxfp8.cu:adaln_mxfp8_tma_ws_kernel": {
+      "rule_id": "warden/complexity",
+      "check": "complexity",
+      "file": "crates/cuda-ops/csrc/bw/bw_mxfp8.cu",
+      "message": "crates/cuda-ops/csrc/bw/bw_mxfp8.cu:329 - `adaln_mxfp8_tma_ws_kernel()` score: 36 (> 25)",
+      "max_value": 36
+    },
+    "complexity:crates/cuda-ops/csrc/bw/bw_mxfp8.cu:anima_adaln_mxfp8_linear_packed_bf16": {
+      "rule_id": "warden/complexity",
+      "check": "complexity",
+      "file": "crates/cuda-ops/csrc/bw/bw_mxfp8.cu",
+      "message": "crates/cuda-ops/csrc/bw/bw_mxfp8.cu:472 - `anima_adaln_mxfp8_linear_packed_bf16()` score: 28 (> 25)",
+      "max_value": 28
+    },
+    "complexity:crates/cuda-ops/csrc/bw/bw_nvfp4_gelu.cu:gelu_to_nvfp4_blocked_kernel": {
+      "rule_id": "warden/complexity",
+      "check": "complexity",
+      "file": "crates/cuda-ops/csrc/bw/bw_nvfp4_gelu.cu",
+      "message": "crates/cuda-ops/csrc/bw/bw_nvfp4_gelu.cu:55 - `gelu_to_nvfp4_blocked_kernel()` score: 27 (> 25)",
+      "max_value": 27
+    },
+    "complexity:crates/cuda-ops/csrc/bw/bw_nvfp4_gelu.cu:rescale_fp8_e4m3_u8_kernel": {
+      "rule_id": "warden/complexity",
+      "check": "complexity",
+      "file": "crates/cuda-ops/csrc/bw/bw_nvfp4_gelu.cu",
+      "message": "crates/cuda-ops/csrc/bw/bw_nvfp4_gelu.cu:193 - `rescale_fp8_e4m3_u8_kernel()` score: 28 (> 25)",
+      "max_value": 28
+    },
+    "complexity:crates/cuda-ops/csrc/bw/bw_vae.cu:anima_vae_attn_d384_qkv_bf16": {
+      "rule_id": "warden/complexity",
+      "check": "complexity",
+      "file": "crates/cuda-ops/csrc/bw/bw_vae.cu",
+      "message": "crates/cuda-ops/csrc/bw/bw_vae.cu:274 - `anima_vae_attn_d384_qkv_bf16()` score: 85 (> 25)",
+      "max_value": 85
     }
   }
 }

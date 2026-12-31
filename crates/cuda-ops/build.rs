@@ -4,6 +4,20 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::SystemTime;
 
+const BW_SOURCES: [&str; 10] = [
+    "csrc/bw/bw_attn.cu",
+    "csrc/bw/bw_common.cu",
+    "csrc/bw/bw_cudnn.cu",
+    "csrc/bw/bw_fbcache.cu",
+    "csrc/bw/bw_fused_norm.cu",
+    "csrc/bw/bw_mxfp8.cu",
+    "csrc/bw/bw_nvfp4_adaln.cu",
+    "csrc/bw/bw_nvfp4_gelu.cu",
+    "csrc/bw/bw_runtime.cu",
+    "csrc/bw/bw_vae.cu",
+];
+const BW_HEADERS: [&str; 1] = ["csrc/bw/bw_common.cuh"];
+
 const FA2_SOURCES: [&str; 5] = [
     "csrc/fa2/flash_api_bf16.cu",
     "csrc/fa2/flash_fwd_hdim64_bf16_sm80.cu",
@@ -143,7 +157,12 @@ fn needs_rebuild(obj: &Path, deps: &[&Path], force: bool) -> bool {
 }
 
 fn emit_rerun_directives() {
-    println!("cargo:rerun-if-changed=csrc/blackwell_ops.cu");
+    for src in BW_SOURCES {
+        println!("cargo:rerun-if-changed={src}");
+    }
+    for hdr in BW_HEADERS {
+        println!("cargo:rerun-if-changed={hdr}");
+    }
     for src in FA2_SOURCES {
         println!("cargo:rerun-if-changed={src}");
     }
@@ -179,12 +198,7 @@ fn run_nvcc(cfg: &BuildConfig, mut cmd: Command, src: &str) {
     }
 }
 
-fn compile_blackwell_ops(cfg: &BuildConfig) -> (PathBuf, bool) {
-    let bw_obj = cfg.out_dir.join("blackwell_ops.o");
-    let deps = [Path::new("csrc/blackwell_ops.cu"), Path::new("build.rs")];
-    if !needs_rebuild(&bw_obj, &deps, cfg.force_all) {
-        return (bw_obj, false);
-    }
+fn compile_single_bw(cfg: &BuildConfig, src: &str, obj_path: &Path) {
     let bw_host_flags = if cfg.werror {
         "-fPIC,-Wall,-Wextra,-Wno-unused-parameter,-Wreorder,-Wformat=2,-Werror"
     } else {
@@ -201,16 +215,56 @@ fn compile_blackwell_ops(cfg: &BuildConfig) -> (PathBuf, bool) {
         .arg("--display_error_number")
         .arg("-Wext-lambda-captures-this")
         .arg("-Wdefault-stream-launch")
+        .arg("-Icsrc/bw")
         .arg("-c")
-        .arg("csrc/blackwell_ops.cu")
+        .arg(src)
         .arg("-o")
-        .arg(&bw_obj);
+        .arg(obj_path);
     if cfg.werror {
         cmd.arg("-Werror")
             .arg("default-stream-launch,ext-lambda-captures-this");
     }
-    run_nvcc(cfg, cmd, "csrc/blackwell_ops.cu");
-    (bw_obj, true)
+    run_nvcc(cfg, cmd, src);
+}
+
+fn compile_blackwell_ops(cfg: &BuildConfig) -> (Vec<PathBuf>, bool) {
+    let bw_objs: Vec<(&str, PathBuf)> = BW_SOURCES
+        .iter()
+        .map(|src| {
+            let stem = Path::new(src)
+                .file_stem()
+                .expect("valid filename")
+                .to_string_lossy();
+            (*src, cfg.out_dir.join(format!("{stem}.o")))
+        })
+        .collect();
+
+    let bw_stale: Vec<(&str, PathBuf)> = bw_objs
+        .iter()
+        .filter(|(src, obj_path)| {
+            let mut deps: Vec<&Path> = Vec::with_capacity(2 + BW_HEADERS.len());
+            deps.push(Path::new(src));
+            deps.push(Path::new("build.rs"));
+            deps.extend(BW_HEADERS.iter().map(Path::new));
+            needs_rebuild(obj_path, &deps, cfg.force_all)
+        })
+        .map(|(src, obj_path)| (*src, obj_path.clone()))
+        .collect();
+
+    let rebuilt = !bw_stale.is_empty();
+    for chunk in bw_stale.chunks(4) {
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = chunk
+                .iter()
+                .map(|(src, obj_path)| scope.spawn(move || compile_single_bw(cfg, src, obj_path)))
+                .collect();
+            for handle in handles {
+                handle.join().expect("nvcc worker thread panicked");
+            }
+        });
+    }
+
+    (bw_objs.into_iter().map(|(_, obj)| obj).collect(), rebuilt)
 }
 
 fn compile_single_fa2(cfg: &BuildConfig, src: &str, obj_path: &Path) {
@@ -344,12 +398,12 @@ fn main() {
     }
 
     let cfg = BuildConfig::from_env();
-    let (bw_obj, bw_rebuilt) = compile_blackwell_ops(&cfg);
+    let (bw_objs, bw_rebuilt) = compile_blackwell_ops(&cfg);
     let (fa2_objs, fa2_rebuilt) = compile_fa2_sources(&cfg);
     let (sage_obj, sage_rebuilt) = compile_sage_source(&cfg);
 
-    let mut obj_paths = Vec::with_capacity(2 + fa2_objs.len());
-    obj_paths.push(bw_obj);
+    let mut obj_paths = Vec::with_capacity(1 + bw_objs.len() + fa2_objs.len());
+    obj_paths.extend(bw_objs);
     obj_paths.extend(fa2_objs);
     obj_paths.push(sage_obj);
 
