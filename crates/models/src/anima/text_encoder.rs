@@ -42,6 +42,51 @@ impl Qwen3Config {
     }
 }
 
+fn flush_segment(buf: &mut String, weight_stack: &[f32], out: &mut Vec<(String, f32)>) {
+    if !buf.is_empty() {
+        let w = *weight_stack.last().unwrap_or(&1.0);
+        out.push((std::mem::take(buf), w));
+    }
+}
+
+fn find_matching_paren(chars: &[char], open_idx: usize) -> (usize, usize) {
+    let mut depth = 1usize;
+    let mut j = open_idx + 1;
+    while j < chars.len() && depth > 0 {
+        if chars[j] == '\\' && j + 1 < chars.len() {
+            j += 2;
+            continue;
+        }
+        if chars[j] == '(' {
+            depth += 1;
+        } else if chars[j] == ')' {
+            depth -= 1;
+        }
+        j += 1;
+    }
+    let inner_end = if depth == 0 { j - 1 } else { chars.len() };
+    (inner_end, j)
+}
+
+fn split_top_level_weight(inner: &[char]) -> Option<(String, f32)> {
+    let mut sub_depth = 0usize;
+    let mut colon_idx: Option<usize> = None;
+    for (k, &ic) in inner.iter().enumerate() {
+        match ic {
+            '\\' => continue,
+            '(' => sub_depth += 1,
+            ')' => sub_depth = sub_depth.saturating_sub(1),
+            ':' if sub_depth == 0 => colon_idx = Some(k),
+            _ => {}
+        }
+    }
+    let ci = colon_idx?;
+    let w_str: String = inner[ci + 1..].iter().collect();
+    let parsed_w = w_str.trim().parse::<f32>().ok()?;
+    let content: String = inner[..ci].iter().collect();
+    Some((content, parsed_w))
+}
+
 /// Parse ComfyUI-style prompt emphasis syntax into `(text_segment, weight)` pairs:
 /// - `(foo)` -> `1.1`, `((foo))` -> `1.21`
 /// - `(foo:1.4)` -> `1.4`, `(foo:0.7)` -> `0.7`
@@ -61,69 +106,23 @@ pub fn parse_prompt_emphasis(input: &str) -> Vec<(String, f32)> {
             continue;
         }
         if c == '(' {
-            if !buf.is_empty() {
-                let w = *weight_stack.last().unwrap_or(&1.0);
-                out.push((std::mem::take(&mut buf), w));
-            }
-            // Scan matching ')' to check if an explicit `:weight` suffix is present.
-            let mut depth = 1usize;
-            let mut j = i + 1;
-            while j < chars.len() && depth > 0 {
-                if chars[j] == '\\' && j + 1 < chars.len() {
-                    j += 2;
-                    continue;
-                }
-                if chars[j] == '(' {
-                    depth += 1;
-                } else if chars[j] == ')' {
-                    depth -= 1;
-                }
-                j += 1;
-            }
-            let inner_end = if depth == 0 { j - 1 } else { chars.len() };
-            let inner: String = chars[i + 1..inner_end].iter().collect();
-
-            // Check top-level `:float` suffix inside this parenthesis group.
-            let mut sub_depth = 0usize;
-            let mut colon_idx: Option<usize> = None;
-            let inner_chars: Vec<char> = inner.chars().collect();
-            for (k, &ic) in inner_chars.iter().enumerate() {
-                if ic == '\\' {
-                    continue;
-                }
-                if ic == '(' {
-                    sub_depth += 1;
-                } else if ic == ')' {
-                    sub_depth = sub_depth.saturating_sub(1);
-                } else if ic == ':' && sub_depth == 0 {
-                    colon_idx = Some(k);
-                }
-            }
-            if let Some(ci) = colon_idx {
-                let w_str: String = inner_chars[ci + 1..].iter().collect();
-                if let Ok(parsed_w) = w_str.trim().parse::<f32>() {
-                    let content: String = inner_chars[..ci].iter().collect();
-                    let cur_w = *weight_stack.last().unwrap_or(&1.0);
-                    let combined = cur_w * parsed_w;
-                    // Recursively parse nested groups inside `content` with `combined` baseline.
-                    for (seg, sw) in parse_prompt_emphasis(&content) {
-                        out.push((seg, sw * combined));
-                    }
-                    i = j;
-                    continue;
-                }
-            }
-
+            flush_segment(&mut buf, &weight_stack, &mut out);
+            let (inner_end, next_i) = find_matching_paren(&chars, i);
             let cur_w = *weight_stack.last().unwrap_or(&1.0);
-            weight_stack.push(cur_w * 1.1);
-            i += 1;
+            if let Some((content, parsed_w)) = split_top_level_weight(&chars[i + 1..inner_end]) {
+                let combined = cur_w * parsed_w;
+                for (seg, sw) in parse_prompt_emphasis(&content) {
+                    out.push((seg, sw * combined));
+                }
+                i = next_i;
+            } else {
+                weight_stack.push(cur_w * 1.1);
+                i += 1;
+            }
             continue;
         }
         if c == ')' && weight_stack.len() > 1 {
-            if !buf.is_empty() {
-                let w = *weight_stack.last().unwrap_or(&1.0);
-                out.push((std::mem::take(&mut buf), w));
-            }
+            flush_segment(&mut buf, &weight_stack, &mut out);
             weight_stack.pop();
             i += 1;
             continue;
@@ -132,11 +131,7 @@ pub fn parse_prompt_emphasis(input: &str) -> Vec<(String, f32)> {
         i += 1;
     }
 
-    if !buf.is_empty() {
-        let w = *weight_stack.last().unwrap_or(&1.0);
-        out.push((buf, w));
-    }
-
+    flush_segment(&mut buf, &weight_stack, &mut out);
     out.into_iter().filter(|(s, _)| !s.is_empty()).collect()
 }
 

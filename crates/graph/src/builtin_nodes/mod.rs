@@ -1,0 +1,426 @@
+mod nodes;
+mod pool;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use anima_core::{NodeSchema, PortSchema, PortType, WidgetConfig};
+use anima_weights::ModelInfo;
+use candle_core::{DType, Device};
+
+use self::nodes::{
+    EmptyLatentImageNode, KSamplerNode, LoadDiffusionModelNode, LoadLoraNode,
+    LoadTextEncoderNode, LoadVaeNode, PreviewImageNode, TextEncodeNode, VaeDecodeNode,
+};
+pub use self::pool::ModelPool;
+use crate::registry::NodeRegistry;
+
+fn combo_options(models: &[ModelInfo], category: &str) -> Vec<String> {
+    models
+        .iter()
+        .filter(|m| m.category == category)
+        .map(|m| m.filename.clone())
+        .collect()
+}
+
+fn default_combo(options: &[String], fallback: &str) -> String {
+    options
+        .first()
+        .cloned()
+        .unwrap_or_else(|| fallback.to_string())
+}
+
+fn select_device_and_dtype() -> (Device, DType) {
+    #[cfg(feature = "cuda")]
+    {
+        if let Ok(dev) = Device::new_cuda(0) {
+            return (dev, DType::BF16);
+        }
+    }
+    (Device::Cpu, DType::F32)
+}
+
+/// Build a `NodeRegistry` populated with the core Anima workflow nodes.
+pub fn build_default_registry(models: &[ModelInfo], models_dir: PathBuf) -> NodeRegistry {
+    let mut reg = NodeRegistry::new();
+    let (device, dtype) = select_device_and_dtype();
+    let pool = Arc::new(ModelPool::default());
+
+    let dit_opts = combo_options(models, "diffusion_models");
+    let te_opts = combo_options(models, "text_encoders");
+    let vae_opts = combo_options(models, "vae");
+    let lora_opts = combo_options(models, "loras");
+
+    reg.register(LoadDiffusionModelNode {
+        models_dir: models_dir.clone(),
+        schema: NodeSchema {
+            id: "anima.LoadDiffusionModel".into(),
+            display_name: "Load Diffusion Model".into(),
+            category: "loaders".into(),
+            description: "Load an Anima / Cosmos-Predict2 DiT checkpoint (BF16/F16/MXFP8/NVFP4).".into(),
+            inputs: vec![PortSchema {
+                name: "model_name".into(),
+                port_type: PortType::String,
+                optional: false,
+                widget: Some(WidgetConfig::Combo {
+                    default: default_combo(&dit_opts, "miaomiaoRealskin_anima13.safetensors"),
+                    options: dit_opts,
+                }),
+            }],
+            outputs: vec![PortSchema {
+                name: "model".into(),
+                port_type: PortType::Model,
+                optional: false,
+                widget: None,
+            }],
+            custom_ui: None,
+        },
+    });
+
+    reg.register(LoadLoraNode {
+        models_dir: models_dir.clone(),
+        schema: NodeSchema {
+            id: "anima.LoadLoRA".into(),
+            display_name: "Load LoRA".into(),
+            category: "loaders".into(),
+            description: "Stack a lazy LoRA patch onto an Anima model handle.".into(),
+            inputs: vec![
+                PortSchema {
+                    name: "model".into(),
+                    port_type: PortType::Model,
+                    optional: false,
+                    widget: None,
+                },
+                PortSchema {
+                    name: "lora_name".into(),
+                    port_type: PortType::String,
+                    optional: false,
+                    widget: Some(WidgetConfig::Combo {
+                        default: default_combo(&lora_opts, ""),
+                        options: lora_opts,
+                    }),
+                },
+                PortSchema {
+                    name: "strength_model".into(),
+                    port_type: PortType::Float,
+                    optional: false,
+                    widget: Some(WidgetConfig::FloatSlider {
+                        min: -2.0,
+                        max: 2.0,
+                        step: 0.05,
+                        default: 1.0,
+                    }),
+                },
+            ],
+            outputs: vec![PortSchema {
+                name: "model".into(),
+                port_type: PortType::Model,
+                optional: false,
+                widget: None,
+            }],
+            custom_ui: None,
+        },
+    });
+
+    reg.register(LoadTextEncoderNode {
+        models_dir: models_dir.clone(),
+        device: device.clone(),
+        dtype,
+        pool: Arc::clone(&pool),
+        schema: NodeSchema {
+            id: "anima.LoadTextEncoder".into(),
+            display_name: "Load Text Encoder".into(),
+            category: "loaders".into(),
+            description: "Load Qwen3-0.6B text encoder for Anima.".into(),
+            inputs: vec![PortSchema {
+                name: "te_name".into(),
+                port_type: PortType::String,
+                optional: false,
+                widget: Some(WidgetConfig::Combo {
+                    default: default_combo(&te_opts, "qwen_3_06b_base.safetensors"),
+                    options: te_opts,
+                }),
+            }],
+            outputs: vec![PortSchema {
+                name: "text_encoder".into(),
+                port_type: PortType::TextEncoder,
+                optional: false,
+                widget: None,
+            }],
+            custom_ui: None,
+        },
+    });
+
+    reg.register(LoadVaeNode {
+        models_dir,
+        device: device.clone(),
+        dtype,
+        pool: Arc::clone(&pool),
+        schema: NodeSchema {
+            id: "anima.LoadVAE".into(),
+            display_name: "Load VAE".into(),
+            category: "loaders".into(),
+            description: "Load Qwen-Image / Wan2.1 16-channel VAE.".into(),
+            inputs: vec![PortSchema {
+                name: "vae_name".into(),
+                port_type: PortType::String,
+                optional: false,
+                widget: Some(WidgetConfig::Combo {
+                    default: default_combo(&vae_opts, "qwen_image_vae.safetensors"),
+                    options: vae_opts,
+                }),
+            }],
+            outputs: vec![PortSchema {
+                name: "vae".into(),
+                port_type: PortType::Vae,
+                optional: false,
+                widget: None,
+            }],
+            custom_ui: None,
+        },
+    });
+
+    reg.register(TextEncodeNode {
+        device: device.clone(),
+        schema: NodeSchema {
+            id: "anima.TextEncode".into(),
+            display_name: "Anima Text Encode".into(),
+            category: "conditioning".into(),
+            description: "Encode Danbooru tags and natural language prompt via Qwen3 + T5XXL IDs.".into(),
+            inputs: vec![
+                PortSchema {
+                    name: "text_encoder".into(),
+                    port_type: PortType::TextEncoder,
+                    optional: false,
+                    widget: None,
+                },
+                PortSchema {
+                    name: "text".into(),
+                    port_type: PortType::String,
+                    optional: false,
+                    widget: Some(WidgetConfig::MultilineText {
+                        default: "masterpiece, best quality, anime girl, soft lighting".into(),
+                        placeholder: Some("Enter tags or natural language prompt...".into()),
+                    }),
+                },
+            ],
+            outputs: vec![PortSchema {
+                name: "conditioning".into(),
+                port_type: PortType::Conditioning,
+                optional: false,
+                widget: None,
+            }],
+            custom_ui: None,
+        },
+    });
+
+    reg.register(EmptyLatentImageNode {
+        schema: NodeSchema {
+            id: "anima.EmptyLatentImage".into(),
+            display_name: "Empty Latent Image".into(),
+            category: "latent".into(),
+            description: "Create an empty 16-channel Wan2.1 latent tensor.".into(),
+            inputs: vec![
+                PortSchema {
+                    name: "width".into(),
+                    port_type: PortType::Int,
+                    optional: false,
+                    widget: Some(WidgetConfig::IntSlider {
+                        min: 256,
+                        max: 2048,
+                        step: 64,
+                        default: 1024,
+                    }),
+                },
+                PortSchema {
+                    name: "height".into(),
+                    port_type: PortType::Int,
+                    optional: false,
+                    widget: Some(WidgetConfig::IntSlider {
+                        min: 256,
+                        max: 2048,
+                        step: 64,
+                        default: 1024,
+                    }),
+                },
+            ],
+            outputs: vec![PortSchema {
+                name: "latent".into(),
+                port_type: PortType::Latent,
+                optional: false,
+                widget: None,
+            }],
+            custom_ui: None,
+        },
+    });
+
+    reg.register(KSamplerNode {
+        device,
+        dtype,
+        pool,
+        schema: NodeSchema {
+            id: "anima.KSampler".into(),
+            display_name: "KSampler (Flow Matching)".into(),
+            category: "sampling".into(),
+            description: "Denoise latent using Anima flow-matching schedule (batched CFG).".into(),
+            inputs: vec![
+                PortSchema {
+                    name: "model".into(),
+                    port_type: PortType::Model,
+                    optional: false,
+                    widget: None,
+                },
+                PortSchema {
+                    name: "positive".into(),
+                    port_type: PortType::Conditioning,
+                    optional: false,
+                    widget: None,
+                },
+                PortSchema {
+                    name: "negative".into(),
+                    port_type: PortType::Conditioning,
+                    optional: true,
+                    widget: None,
+                },
+                PortSchema {
+                    name: "latent_image".into(),
+                    port_type: PortType::Latent,
+                    optional: false,
+                    widget: None,
+                },
+                PortSchema {
+                    name: "sampler_name".into(),
+                    port_type: PortType::String,
+                    optional: false,
+                    widget: Some(WidgetConfig::Combo {
+                        default: "dpmpp_2m".into(),
+                        options: vec!["dpmpp_2m".into(), "euler".into(), "heun".into()],
+                    }),
+                },
+                PortSchema {
+                    name: "seed".into(),
+                    port_type: PortType::Int,
+                    optional: false,
+                    widget: Some(WidgetConfig::Seed { default: 42 }),
+                },
+                PortSchema {
+                    name: "steps".into(),
+                    port_type: PortType::Int,
+                    optional: false,
+                    widget: Some(WidgetConfig::IntSlider {
+                        min: 1,
+                        max: 100,
+                        step: 1,
+                        default: 24,
+                    }),
+                },
+                PortSchema {
+                    name: "cfg".into(),
+                    port_type: PortType::Float,
+                    optional: false,
+                    widget: Some(WidgetConfig::FloatSlider {
+                        min: 1.0,
+                        max: 15.0,
+                        step: 0.5,
+                        default: 4.5,
+                    }),
+                },
+                PortSchema {
+                    name: "shift".into(),
+                    port_type: PortType::Float,
+                    optional: false,
+                    widget: Some(WidgetConfig::FloatSlider {
+                        min: 0.5,
+                        max: 10.0,
+                        step: 0.1,
+                        default: 3.0,
+                    }),
+                },
+                PortSchema {
+                    name: "cfg_end_percent".into(),
+                    port_type: PortType::Float,
+                    optional: true,
+                    widget: Some(WidgetConfig::FloatSlider {
+                        min: 0.1,
+                        max: 1.0,
+                        step: 0.05,
+                        default: 1.0,
+                    }),
+                },
+                PortSchema {
+                    name: "fbcache_threshold".into(),
+                    port_type: PortType::Float,
+                    optional: true,
+                    widget: Some(WidgetConfig::FloatSlider {
+                        min: 0.0,
+                        max: 0.3,
+                        step: 0.01,
+                        default: 0.0,
+                    }),
+                },
+            ],
+            outputs: vec![PortSchema {
+                name: "latent".into(),
+                port_type: PortType::Latent,
+                optional: false,
+                widget: None,
+            }],
+            custom_ui: None,
+        },
+    });
+
+    reg.register(VaeDecodeNode {
+        schema: NodeSchema {
+            id: "anima.VAEDecode".into(),
+            display_name: "VAE Decode".into(),
+            category: "latent".into(),
+            description: "Decode 16-channel latent into RGB image with optional spatial tiling.".into(),
+            inputs: vec![
+                PortSchema {
+                    name: "latent".into(),
+                    port_type: PortType::Latent,
+                    optional: false,
+                    widget: None,
+                },
+                PortSchema {
+                    name: "vae".into(),
+                    port_type: PortType::Vae,
+                    optional: false,
+                    widget: None,
+                },
+                PortSchema {
+                    name: "tiled".into(),
+                    port_type: PortType::Bool,
+                    optional: true,
+                    widget: Some(WidgetConfig::Toggle { default: false }),
+                },
+            ],
+            outputs: vec![PortSchema {
+                name: "image".into(),
+                port_type: PortType::Image,
+                optional: false,
+                widget: None,
+            }],
+            custom_ui: None,
+        },
+    });
+
+    reg.register(PreviewImageNode {
+        schema: NodeSchema {
+            id: "anima.PreviewImage".into(),
+            display_name: "Preview Image".into(),
+            category: "output".into(),
+            description: "Display generated image and step-by-step latent previews.".into(),
+            inputs: vec![PortSchema {
+                name: "image".into(),
+                port_type: PortType::Image,
+                optional: false,
+                widget: None,
+            }],
+            outputs: vec![],
+            custom_ui: Some("image_preview".into()),
+        },
+    });
+
+    reg
+}

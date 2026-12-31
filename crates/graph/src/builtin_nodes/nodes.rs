@@ -1,0 +1,516 @@
+use std::collections::HashMap;
+use std::io::Cursor;
+use std::path::PathBuf;
+use std::str::FromStr;
+use std::sync::Arc;
+
+use anima_core::{
+    AutoEncoder, ConditioningEntry, LatentTensor, NodeSchema, ParsedPrompt, ServerEvent,
+    TextEncoder, TilingConfig, Value,
+};
+use anima_models::anima::{
+    AnimaTokenizer, FBCacheConfig, SamplerKind, SamplerOptions, sample_flow_matching,
+};
+use anima_weights::{LoraPatch, ModelPatcher};
+use anyhow::{Context, Result, bail};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD as BASE64;
+use candle_core::{DType, Device, Tensor};
+use image::{ImageFormat, Rgb, RgbImage};
+
+use super::pool::{ManagedTe, ManagedVae, ModelPool};
+use crate::registry::{ExecutionContext, NodeExecutor};
+
+fn tensor_to_rgb_image(img: &Tensor) -> Result<RgbImage> {
+    let img = if img.rank() == 4 {
+        img.narrow(0, 0, 1)?.squeeze(0)?
+    } else {
+        img.clone()
+    };
+    let (h, w, c) = img.dims3()?;
+    if c != 3 {
+        bail!("expected 3 RGB channels, got {c}");
+    }
+    if img.dtype() == DType::U8 {
+        let bytes = img.flatten_all()?.to_vec1::<u8>()?;
+        return RgbImage::from_raw(w as u32, h as u32, bytes)
+            .context("invalid RGB u8 buffer size");
+    }
+    let data = img.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+    let mut rgb = RgbImage::new(w as u32, h as u32);
+    for y in 0..h {
+        for x in 0..w {
+            let idx = (y * w + x) * 3;
+            let r = (data[idx].clamp(0.0, 1.0) * 255.0).round() as u8;
+            let g = (data[idx + 1].clamp(0.0, 1.0) * 255.0).round() as u8;
+            let b = (data[idx + 2].clamp(0.0, 1.0) * 255.0).round() as u8;
+            rgb.put_pixel(x as u32, y as u32, Rgb([r, g, b]));
+        }
+    }
+    Ok(rgb)
+}
+
+fn encode_data_url(rgb: &RgbImage, format: ImageFormat, mime: &str) -> Result<String> {
+    let mut buf = Cursor::new(Vec::new());
+    rgb.write_to(&mut buf, format)?;
+    Ok(format!("data:{mime};base64,{}", BASE64.encode(buf.into_inner())))
+}
+
+pub(super) struct LoadDiffusionModelNode {
+    pub(super) schema: NodeSchema,
+    pub(super) models_dir: PathBuf,
+}
+
+impl NodeExecutor for LoadDiffusionModelNode {
+    fn schema(&self) -> NodeSchema {
+        self.schema.clone()
+    }
+
+    fn execute(
+        &self,
+        _ctx: &ExecutionContext<'_>,
+        _inputs: &HashMap<String, Value>,
+        params: &HashMap<String, serde_json::Value>,
+    ) -> Result<HashMap<String, Value>> {
+        let name = params
+            .get("model_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("miaomiaoRealskin_anima13.safetensors");
+        let path = self.models_dir.join("diffusion_models").join(name);
+        if !path.exists() {
+            bail!("diffusion model not found: {}", path.display());
+        }
+        let patcher = Arc::new(ModelPatcher::new("anima", &path));
+        Ok(HashMap::from([("model".into(), Value::Model(patcher))]))
+    }
+}
+
+pub(super) struct LoadLoraNode {
+    pub(super) schema: NodeSchema,
+    pub(super) models_dir: PathBuf,
+}
+
+impl NodeExecutor for LoadLoraNode {
+    fn schema(&self) -> NodeSchema {
+        self.schema.clone()
+    }
+
+    fn execute(
+        &self,
+        _ctx: &ExecutionContext<'_>,
+        inputs: &HashMap<String, Value>,
+        params: &HashMap<String, serde_json::Value>,
+    ) -> Result<HashMap<String, Value>> {
+        let model_handle = match inputs.get("model") {
+            Some(Value::Model(m)) => m,
+            _ => bail!("LoadLoRA requires a Model input"),
+        };
+        let patcher = model_handle
+            .as_any()
+            .downcast_ref::<ModelPatcher>()
+            .context("LoadLoRA expected a ModelPatcher handle")?;
+        let name = params
+            .get("lora_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        let strength = params
+            .get("strength_model")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(1.0) as f32;
+        if name.is_empty() {
+            return Ok(HashMap::from([("model".into(), Value::Model(Arc::clone(model_handle)))]));
+        }
+        let path = self.models_dir.join("loras").join(name);
+        if !path.exists() {
+            bail!("LoRA file not found: {}", path.display());
+        }
+        let updated = patcher.with_patch(LoraPatch {
+            path,
+            strength_model: strength,
+            strength_clip: strength,
+            timestep_range: None,
+        });
+        Ok(HashMap::from([("model".into(), Value::Model(Arc::new(updated)))]))
+    }
+}
+
+pub(super) struct LoadTextEncoderNode {
+    pub(super) schema: NodeSchema,
+    pub(super) models_dir: PathBuf,
+    pub(super) device: Device,
+    pub(super) dtype: DType,
+    pub(super) pool: Arc<ModelPool>,
+}
+
+impl NodeExecutor for LoadTextEncoderNode {
+    fn schema(&self) -> NodeSchema {
+        self.schema.clone()
+    }
+
+    fn execute(
+        &self,
+        _ctx: &ExecutionContext<'_>,
+        _inputs: &HashMap<String, Value>,
+        params: &HashMap<String, serde_json::Value>,
+    ) -> Result<HashMap<String, Value>> {
+        let name = params
+            .get("te_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("qwen_3_06b_base.safetensors");
+        let path = self.models_dir.join("text_encoders").join(name);
+        let tok_dir = AnimaTokenizer::default_comfy_dir();
+        let inner = self
+            .pool
+            .get_or_load_te(&path, &tok_dir, &self.device, self.dtype)?;
+        let te: Arc<dyn TextEncoder> = Arc::new(ManagedTe {
+            pool: Arc::clone(&self.pool),
+            inner,
+            device: self.device.clone(),
+        });
+        Ok(HashMap::from([("text_encoder".into(), Value::TextEncoder(te))]))
+    }
+}
+
+pub(super) struct LoadVaeNode {
+    pub(super) schema: NodeSchema,
+    pub(super) models_dir: PathBuf,
+    pub(super) device: Device,
+    pub(super) dtype: DType,
+    pub(super) pool: Arc<ModelPool>,
+}
+
+impl NodeExecutor for LoadVaeNode {
+    fn schema(&self) -> NodeSchema {
+        self.schema.clone()
+    }
+
+    fn execute(
+        &self,
+        _ctx: &ExecutionContext<'_>,
+        _inputs: &HashMap<String, Value>,
+        params: &HashMap<String, serde_json::Value>,
+    ) -> Result<HashMap<String, Value>> {
+        let name = params
+            .get("vae_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("qwen_image_vae.safetensors");
+        let path = self.models_dir.join("vae").join(name);
+        let inner = self.pool.get_or_load_vae(&path, &self.device, self.dtype)?;
+        let vae: Arc<dyn AutoEncoder> = Arc::new(ManagedVae {
+            pool: Arc::clone(&self.pool),
+            inner,
+            device: self.device.clone(),
+        });
+        Ok(HashMap::from([("vae".into(), Value::Vae(vae))]))
+    }
+}
+
+pub(super) struct TextEncodeNode {
+    pub(super) schema: NodeSchema,
+    pub(super) device: Device,
+}
+
+impl NodeExecutor for TextEncodeNode {
+    fn schema(&self) -> NodeSchema {
+        self.schema.clone()
+    }
+
+    fn execute(
+        &self,
+        _ctx: &ExecutionContext<'_>,
+        inputs: &HashMap<String, Value>,
+        params: &HashMap<String, serde_json::Value>,
+    ) -> Result<HashMap<String, Value>> {
+        let te = match inputs.get("text_encoder") {
+            Some(Value::TextEncoder(te)) => te,
+            _ => bail!("TextEncode requires a TextEncoder input"),
+        };
+        let text = params
+            .get("text")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default();
+        let entries = te.encode(&ParsedPrompt::plain(text), &self.device)?;
+        Ok(HashMap::from([(
+            "conditioning".into(),
+            Value::Conditioning(Arc::new(entries)),
+        )]))
+    }
+}
+
+pub(super) struct EmptyLatentImageNode {
+    pub(super) schema: NodeSchema,
+}
+
+impl NodeExecutor for EmptyLatentImageNode {
+    fn schema(&self) -> NodeSchema {
+        self.schema.clone()
+    }
+
+    fn execute(
+        &self,
+        _ctx: &ExecutionContext<'_>,
+        _inputs: &HashMap<String, Value>,
+        params: &HashMap<String, serde_json::Value>,
+    ) -> Result<HashMap<String, Value>> {
+        let width = params.get("width").and_then(|v| v.as_u64()).unwrap_or(1024) as usize;
+        let height = params.get("height").and_then(|v| v.as_u64()).unwrap_or(1024) as usize;
+        let lh = (height / 8).max(2);
+        let lw = (width / 8).max(2);
+        let tensor = Tensor::zeros((1, 16, 1, lh, lw), DType::F32, &Device::Cpu)?;
+        Ok(HashMap::from([(
+            "latent".into(),
+            Value::Latent(Arc::new(LatentTensor::new(tensor, 16, 8))),
+        )]))
+    }
+}
+
+pub(super) struct KSamplerNode {
+    pub(super) schema: NodeSchema,
+    pub(super) device: Device,
+    pub(super) dtype: DType,
+    pub(super) pool: Arc<ModelPool>,
+}
+
+impl NodeExecutor for KSamplerNode {
+    fn schema(&self) -> NodeSchema {
+        self.schema.clone()
+    }
+
+    fn execute(
+        &self,
+        ctx: &ExecutionContext<'_>,
+        inputs: &HashMap<String, Value>,
+        params: &HashMap<String, serde_json::Value>,
+    ) -> Result<HashMap<String, Value>> {
+        let model_handle = match inputs.get("model") {
+            Some(Value::Model(m)) => m,
+            _ => bail!("KSampler requires a Model input"),
+        };
+        let model_path = model_handle
+            .source_path()
+            .context("model handle has no source path")?;
+        let patches: &[LoraPatch] = model_handle
+            .as_any()
+            .downcast_ref::<ModelPatcher>()
+            .map(|p| p.patches.as_slice())
+            .unwrap_or(&[]);
+        let positive: &ConditioningEntry = match inputs.get("positive") {
+            Some(Value::Conditioning(c)) => c
+                .first()
+                .context("positive conditioning list is empty")?,
+            _ => bail!("KSampler requires a positive Conditioning input"),
+        };
+        let negative: Option<&ConditioningEntry> = match inputs.get("negative") {
+            Some(Value::Conditioning(c)) => c.first(),
+            _ => None,
+        };
+        let latent_in = match inputs.get("latent_image") {
+            Some(Value::Latent(l)) => l,
+            _ => bail!("KSampler requires a Latent input"),
+        };
+
+        let dims = latent_in.tensor.dims();
+        let (lh, lw) = match dims.len() {
+            5 => (dims[3], dims[4]),
+            4 => (dims[2], dims[3]),
+            r => bail!("unexpected latent rank {r}"),
+        };
+
+        let steps = params.get("steps").and_then(|v| v.as_u64()).unwrap_or(24) as usize;
+        let cfg = params.get("cfg").and_then(|v| v.as_f64()).unwrap_or(4.5) as f32;
+        let shift = params.get("shift").and_then(|v| v.as_f64()).unwrap_or(3.0) as f32;
+        let seed = params.get("seed").and_then(|v| v.as_u64()).unwrap_or(42);
+        let sampler = params
+            .get("sampler_name")
+            .and_then(|v| v.as_str())
+            .and_then(|s| SamplerKind::from_str(s).ok())
+            .unwrap_or(SamplerKind::DpmPlusPlus2M);
+
+        let dit_lock = self.pool.get_or_load_dit(
+            std::path::Path::new(model_path),
+            patches,
+            &self.device,
+            self.dtype,
+        )?;
+        self.pool.ensure_dit_ready(&dit_lock, &self.device)?;
+        let dit_guard = dit_lock.read().unwrap_or_else(|e| e.into_inner());
+        let dit = &*dit_guard;
+        let latent_fmt = anima_models::common::Wan21LatentFormat::default();
+
+        let use_cuda_graph = params
+            .get("use_cuda_graph")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        let cfg_end_percent = params
+            .get("cfg_end_percent")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(1.0) as f32;
+        let fbcache_threshold = params
+            .get("fbcache_threshold")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0) as f32;
+        let fbcache = if fbcache_threshold > 0.0 {
+            Some(FBCacheConfig::new(fbcache_threshold))
+        } else {
+            None
+        };
+        let opts = SamplerOptions {
+            width: lw * 8,
+            height: lh * 8,
+            steps: steps.max(1),
+            cfg,
+            shift,
+            seed,
+            sampler,
+            batched_cfg: true,
+            use_cuda_graph,
+            cfg_start_percent: 0.0,
+            cfg_end_percent,
+            fbcache,
+        };
+
+        // Offload CPU RGB conversion + JPEG encoding to a bounded worker thread so
+        // preview encoding never stalls the GPU sampling loop (drops stale frames).
+        let (preview_tx, preview_rx) = std::sync::mpsc::sync_channel::<Tensor>(1);
+        let (result_tx, result_rx) = std::sync::mpsc::channel::<String>();
+        let preview_worker = std::thread::spawn(move || {
+            while let Ok(rgb_t) = preview_rx.recv() {
+                if let Ok(rgb) = tensor_to_rgb_image(&rgb_t)
+                    && let Ok(data_url) = encode_data_url(&rgb, ImageFormat::Jpeg, "image/jpeg")
+                {
+                    let _ = result_tx.send(data_url);
+                }
+            }
+        });
+
+        let sampled = sample_flow_matching(
+            dit,
+            positive,
+            negative,
+            &opts,
+            &self.device,
+            self.dtype,
+            |step, total, it_per_sec, x| {
+                ctx.emit_event(ServerEvent::StepProgress {
+                    job_id: ctx.job_id.to_string(),
+                    node_id: ctx.node_id.to_string(),
+                    step,
+                    total_steps: total,
+                    it_per_sec,
+                });
+
+                while let Ok(data_url) = result_rx.try_recv() {
+                    ctx.emit_event(ServerEvent::ImagePreview {
+                        job_id: ctx.job_id.to_string(),
+                        node_id: ctx.node_id.to_string(),
+                        data_url,
+                    });
+                }
+
+                if step % 2 == 0 || step == total {
+                    if let Ok(rgb_t) = latent_fmt.latent_to_rgb_preview(x) {
+                        let _ = preview_tx.try_send(rgb_t);
+                    }
+                }
+                !ctx.is_cancelled()
+            },
+        );
+        drop(preview_tx);
+        let _ = preview_worker.join();
+        while let Ok(data_url) = result_rx.try_recv() {
+            ctx.emit_event(ServerEvent::ImagePreview {
+                job_id: ctx.job_id.to_string(),
+                node_id: ctx.node_id.to_string(),
+                data_url,
+            });
+        }
+        let sampled = sampled?;
+
+        Ok(HashMap::from([(
+            "latent".into(),
+            Value::Latent(Arc::new(LatentTensor::new(sampled, 16, 8))),
+        )]))
+    }
+}
+
+pub(super) struct VaeDecodeNode {
+    pub(super) schema: NodeSchema,
+}
+
+impl NodeExecutor for VaeDecodeNode {
+    fn schema(&self) -> NodeSchema {
+        self.schema.clone()
+    }
+
+    fn execute(
+        &self,
+        _ctx: &ExecutionContext<'_>,
+        inputs: &HashMap<String, Value>,
+        params: &HashMap<String, serde_json::Value>,
+    ) -> Result<HashMap<String, Value>> {
+        let latent = match inputs.get("latent") {
+            Some(Value::Latent(l)) => l,
+            _ => bail!("VAEDecode requires a Latent input"),
+        };
+        let vae = match inputs.get("vae") {
+            Some(Value::Vae(v)) => v,
+            _ => bail!("VAEDecode requires a VAE input"),
+        };
+        let dims = latent.tensor.dims();
+        let (lh, lw) = match dims.len() {
+            5 => (dims[3], dims[4]),
+            4 => (dims[2], dims[3]),
+            r => bail!("unexpected latent rank {r}"),
+        };
+        let tiled = params
+            .get("tiled")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let tiling = if tiled || lh * 8 > 1536 || lw * 8 > 1536 {
+            Some(TilingConfig::default())
+        } else {
+            None
+        };
+
+        let latent_fmt = anima_models::common::Wan21LatentFormat::default();
+        let unscaled = latent_fmt.process_out(&latent.tensor)?;
+        let (img_w, img_h, rgb_bytes) = AutoEncoder::decode_rgb_u8(vae.as_ref(), &unscaled, tiling)?;
+        let image = Tensor::from_vec(rgb_bytes, (1, img_h, img_w, 3), &Device::Cpu)?;
+        Ok(HashMap::from([("image".into(), Value::Image(Arc::new(image)))]))
+    }
+}
+
+pub(super) struct PreviewImageNode {
+    pub(super) schema: NodeSchema,
+}
+
+impl NodeExecutor for PreviewImageNode {
+    fn schema(&self) -> NodeSchema {
+        self.schema.clone()
+    }
+
+    fn execute(
+        &self,
+        ctx: &ExecutionContext<'_>,
+        inputs: &HashMap<String, Value>,
+        _params: &HashMap<String, serde_json::Value>,
+    ) -> Result<HashMap<String, Value>> {
+        let image = match inputs.get("image") {
+            Some(Value::Image(img)) => img,
+            _ => bail!("PreviewImage requires an Image input"),
+        };
+        let rgb = tensor_to_rgb_image(image)?;
+        let out_dir = PathBuf::from("output");
+        let _ = std::fs::create_dir_all(&out_dir);
+        let out_path = out_dir.join(format!("{}.png", ctx.job_id));
+        let _ = rgb.save(&out_path);
+
+        let data_url = encode_data_url(&rgb, ImageFormat::Png, "image/png")?;
+        ctx.emit_event(ServerEvent::ImagePreview {
+            job_id: ctx.job_id.to_string(),
+            node_id: ctx.node_id.to_string(),
+            data_url,
+        });
+        Ok(HashMap::new())
+    }
+}

@@ -1,13 +1,6 @@
 {
   "version": 1,
   "entries": {
-    "complexity:crates/cuda-ops/build.rs:main": {
-      "rule_id": "warden/complexity",
-      "check": "complexity",
-      "file": "crates/cuda-ops/build.rs",
-      "message": "crates/cuda-ops/build.rs:67 - `main()` score: 61 (> 25)",
-      "max_value": 61
-    },
     "complexity:crates/cuda-ops/csrc/blackwell_ops.cu:adaln_mxfp8_tma_ws_kernel": {
       "rule_id": "warden/complexity",
       "check": "complexity",
@@ -92,20 +85,6 @@
       "message": "crates/models/src/anima/dit.rs:2096 - `from_safetensors_with_options()` score: 31 (> 25)",
       "max_value": 31
     },
-    "complexity:crates/models/src/anima/text_encoder.rs:parse_prompt_emphasis": {
-      "rule_id": "warden/complexity",
-      "check": "complexity",
-      "file": "crates/models/src/anima/text_encoder.rs",
-      "message": "crates/models/src/anima/text_encoder.rs:49 - `parse_prompt_emphasis()` score: 60 (> 25)",
-      "max_value": 60
-    },
-    "complexity:crates/models/src/anima/vae.rs:decode_tiled": {
-      "rule_id": "warden/complexity",
-      "check": "complexity",
-      "file": "crates/models/src/anima/vae.rs",
-      "message": "crates/models/src/anima/vae.rs:662 - `decode_tiled()` score: 75 (> 25)",
-      "max_value": 75
-    },
     "complexity:crates/models/src/common/quant.rs:apply_lora_patches": {
       "rule_id": "warden/complexity",
       "check": "complexity",
@@ -148,26 +127,12 @@
       "message": "crates/cuda-ops/src/lib.rs has 6140 effective lines (> 800)",
       "max_value": 6140
     },
-    "file-length:crates/graph/src/builtin_nodes.rs": {
-      "rule_id": "warden/file-length",
-      "check": "file-length",
-      "file": "crates/graph/src/builtin_nodes.rs",
-      "message": "crates/graph/src/builtin_nodes.rs has 1154 effective lines (> 800)",
-      "max_value": 1154
-    },
     "file-length:crates/models/src/anima/dit.rs": {
       "rule_id": "warden/file-length",
       "check": "file-length",
       "file": "crates/models/src/anima/dit.rs",
       "message": "crates/models/src/anima/dit.rs has 2635 effective lines (> 800)",
       "max_value": 2635
-    },
-    "file-length:crates/models/src/anima/vae.rs": {
-      "rule_id": "warden/file-length",
-      "check": "file-length",
-      "file": "crates/models/src/anima/vae.rs",
-      "message": "crates/models/src/anima/vae.rs has 849 effective lines (> 800)",
-      "max_value": 849
     },
     "file-length:crates/models/src/common/quant.rs": {
       "rule_id": "warden/file-length",
