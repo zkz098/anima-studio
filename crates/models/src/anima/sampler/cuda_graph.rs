@@ -3,51 +3,14 @@ use std::time::Instant;
 use anyhow::Result;
 use candle_core::{DType, Device, Tensor};
 
+use super::fbcache_graph::{FbCacheExecArgs, FbCacheGraphState};
+use super::teacache::TeaCacheConfig;
+use super::teacache_graph::{TeaCacheExecArgs, TeaCacheGraphState};
 use super::{
     BatchedRunState, FBCacheConfig, SamplerKind, SamplerOptions, SamplerRunState, apply_cfg,
     eval_velocity,
 };
 use crate::anima::{AnimaDiT, DiTRunCache};
-
-struct FbCacheBuffers {
-    static_h0: Tensor,
-    static_r0: Tensor,
-    static_t_emb_silu: Tensor,
-    static_adaln_lora: Tensor,
-    static_h_last: Tensor,
-    prev_r0: Tensor,
-    cached_body_res: Tensor,
-}
-
-impl FbCacheBuffers {
-    fn new(
-        batch: usize,
-        orig_dims: (usize, usize, usize),
-        model_channels: usize,
-        patch_temporal: usize,
-        patch_spatial: usize,
-        device: &Device,
-        dtype: DType,
-    ) -> Result<Self> {
-        let (orig_t, orig_h, orig_w) = orig_dims;
-        let h_shape = (
-            batch,
-            orig_t / patch_temporal,
-            orig_h / patch_spatial,
-            orig_w / patch_spatial,
-            model_channels,
-        );
-        Ok(Self {
-            static_h0: Tensor::zeros(h_shape, dtype, device)?,
-            static_r0: Tensor::zeros(h_shape, dtype, device)?,
-            static_t_emb_silu: Tensor::zeros((batch, 1, model_channels), dtype, device)?,
-            static_adaln_lora: Tensor::zeros((batch, 1, 3 * model_channels), dtype, device)?,
-            static_h_last: Tensor::zeros(h_shape, dtype, device)?,
-            prev_r0: Tensor::zeros(h_shape, dtype, device)?,
-            cached_body_res: Tensor::zeros(h_shape, dtype, device)?,
-        })
-    }
-}
 
 struct SlotExecCtx<'a> {
     dit: &'a AnimaDiT,
@@ -56,6 +19,7 @@ struct SlotExecCtx<'a> {
     orig_dims: (usize, usize, usize),
     streaming_offload: bool,
     fbcache_cfg: Option<FBCacheConfig>,
+    teacache_cfg: Option<TeaCacheConfig>,
     fb_eligible: bool,
     allow_cond_graph: bool,
 }
@@ -65,20 +29,13 @@ struct BatchGraphSlot {
     ctx_b: Tensor,
     run_cache: DiTRunCache,
     single_graph: Option<anima_cuda_ops::CudaGraphExec>,
-    cond_graph: Option<anima_cuda_ops::FbCacheCondGraph>,
-    cond_graph_failed: bool,
-    cond_graph_needs_reset: bool,
-    graph_head: Option<anima_cuda_ops::CudaGraphExec>,
-    graph_body: Option<anima_cuda_ops::CudaGraphExec>,
-    graph_tail: Option<anima_cuda_ops::CudaGraphExec>,
     failed: bool,
     call_count: usize,
     static_x: Tensor,
     static_t: Tensor,
     static_v: Tensor,
-    fbcache: Option<FbCacheBuffers>,
-    has_cache: bool,
-    consecutive_skips: usize,
+    fbcache: Option<FbCacheGraphState>,
+    teacache: Option<TeaCacheGraphState>,
 }
 
 impl BatchGraphSlot {
@@ -92,6 +49,7 @@ impl BatchGraphSlot {
         ctx_b: Tensor,
         run_cache: DiTRunCache,
         need_fbcache: bool,
+        need_teacache_graph: bool,
         device: &Device,
         dtype: DType,
     ) -> Result<Self> {
@@ -100,7 +58,21 @@ impl BatchGraphSlot {
         let static_t = Tensor::zeros((batch,), dtype, device)?;
         let static_v = Tensor::zeros((batch, 16, orig_t, orig_h, orig_w), dtype, device)?;
         let fbcache = if need_fbcache {
-            Some(FbCacheBuffers::new(
+            Some(FbCacheGraphState::new(
+                batch,
+                orig_dims,
+                model_channels,
+                patch_temporal,
+                patch_spatial,
+                device,
+                dtype,
+            )?)
+        } else {
+            None
+        };
+
+        let teacache = if need_teacache_graph {
+            Some(TeaCacheGraphState::new(
                 batch,
                 orig_dims,
                 model_channels,
@@ -118,293 +90,72 @@ impl BatchGraphSlot {
             ctx_b,
             run_cache,
             single_graph: None,
-            cond_graph: None,
-            cond_graph_failed: false,
-            cond_graph_needs_reset: true,
-            graph_head: None,
-            graph_body: None,
-            graph_tail: None,
             failed: false,
             call_count: 0,
             static_x,
             static_t,
             static_v,
             fbcache,
-            has_cache: false,
-            consecutive_skips: 0,
+            teacache,
         })
     }
 
     fn seed_cache_from_batch0(&mut self, other: &BatchGraphSlot) -> Result<()> {
-        if !other.has_cache {
-            return Ok(());
+        if let (Some(src), Some(dst)) = (other.teacache.as_ref(), self.teacache.as_mut()) {
+            dst.seed_from_batch0(src)?;
         }
-        if let (Some(src), Some(dst)) = (other.fbcache.as_ref(), self.fbcache.as_ref()) {
-            let r0_b0 = src.prev_r0.narrow(0, 0, 1)?.contiguous()?;
-            let body_b0 = src.cached_body_res.narrow(0, 0, 1)?.contiguous()?;
-            anima_cuda_ops::copy_tensor_inplace(&dst.prev_r0, &r0_b0)?;
-            anima_cuda_ops::copy_tensor_inplace(&dst.cached_body_res, &body_b0)?;
-            self.has_cache = true;
-            self.consecutive_skips = 0;
-            self.cond_graph_needs_reset = true;
+        if let (Some(src), Some(dst)) = (other.fbcache.as_ref(), self.fbcache.as_mut()) {
+            dst.seed_from_batch0(src)?;
         }
         Ok(())
     }
 
-    fn execute_step(&mut self, ctx: &SlotExecCtx<'_>, fbcache_hits: &mut usize) -> Result<()> {
-        if let Some(fb_cfg) = ctx.fbcache_cfg
-            && self.fbcache.is_some()
+    fn execute_step(
+        &mut self,
+        ctx: &SlotExecCtx<'_>,
+        fbcache_hits: &mut usize,
+        teacache_hits: &mut usize,
+    ) -> Result<()> {
+        if let Some(tc_cfg) = ctx.teacache_cfg
+            && let Some(ref mut tc) = self.teacache
         {
-            self.execute_fbcache_step(ctx, fb_cfg, fbcache_hits)
+            let args = TeaCacheExecArgs {
+                dit: ctx.dit,
+                device: ctx.device,
+                dtype: ctx.dtype,
+                orig_dims: ctx.orig_dims,
+                streaming_offload: ctx.streaming_offload,
+                tc_cfg,
+                tc_eligible: ctx.fb_eligible,
+                static_x: &self.static_x,
+                static_t: &self.static_t,
+                static_v: &self.static_v,
+                ctx_b: &self.ctx_b,
+                run_cache: &self.run_cache,
+            };
+            tc.execute_step(&args, teacache_hits)
+        } else if let Some(fb_cfg) = ctx.fbcache_cfg
+            && let Some(ref mut fb) = self.fbcache
+        {
+            let args = FbCacheExecArgs {
+                dit: ctx.dit,
+                device: ctx.device,
+                dtype: ctx.dtype,
+                orig_dims: ctx.orig_dims,
+                streaming_offload: ctx.streaming_offload,
+                fb_cfg,
+                fb_eligible: ctx.fb_eligible,
+                allow_cond_graph: ctx.allow_cond_graph,
+                static_x: &self.static_x,
+                static_t: &self.static_t,
+                static_v: &self.static_v,
+                ctx_b: &self.ctx_b,
+                run_cache: &self.run_cache,
+            };
+            fb.execute_step(&args, fbcache_hits)
         } else {
             self.execute_single_graph_step(ctx)
         }
-    }
-
-    fn execute_fbcache_step(
-        &mut self,
-        ctx: &SlotExecCtx<'_>,
-        fb_cfg: FBCacheConfig,
-        fbcache_hits: &mut usize,
-    ) -> Result<()> {
-        if self.call_count == 0 {
-            return self.run_fbcache_warmup(ctx);
-        }
-
-        if ctx.allow_cond_graph && !ctx.streaming_offload {
-            self.try_build_cond_graph(ctx);
-            if let Some(ref cg) = self.cond_graph {
-                cg.set_params(
-                    ctx.device,
-                    ctx.fb_eligible,
-                    fb_cfg.max_consecutive_skips,
-                    fb_cfg.threshold,
-                    self.cond_graph_needs_reset,
-                    self.has_cache,
-                )?;
-                self.cond_graph_needs_reset = false;
-                cg.launch(ctx.device)?;
-                self.call_count += 1;
-                return Ok(());
-            }
-        }
-
-        self.run_fbcache_3stage(ctx, fb_cfg, fbcache_hits)
-    }
-
-    fn run_head_eager(&self, ctx: &SlotExecCtx<'_>, fb: &FbCacheBuffers) -> Result<()> {
-        let (h0, r0, temb, lora) = ctx.dit.forward_video_head_cached(
-            &self.static_x,
-            &self.static_t,
-            &self.ctx_b,
-            &self.run_cache,
-        )?;
-        anima_cuda_ops::copy_tensor_inplace(&fb.static_h0, &h0)?;
-        anima_cuda_ops::copy_tensor_inplace(&fb.static_r0, &r0)?;
-        anima_cuda_ops::copy_tensor_inplace(&fb.static_t_emb_silu, &temb)?;
-        anima_cuda_ops::copy_tensor_inplace(&fb.static_adaln_lora, &lora)?;
-        Ok(())
-    }
-
-    fn run_body_eager(&self, ctx: &SlotExecCtx<'_>, fb: &FbCacheBuffers) -> Result<()> {
-        let h_last = ctx.dit.forward_video_body_cached(
-            &fb.static_h0,
-            &fb.static_t_emb_silu,
-            &fb.static_adaln_lora,
-            &self.ctx_b,
-            &self.run_cache,
-        )?;
-        anima_cuda_ops::copy_tensor_inplace(&fb.static_h_last, &h_last)?;
-        Ok(())
-    }
-
-    fn run_tail_eager(&self, ctx: &SlotExecCtx<'_>, fb: &FbCacheBuffers) -> Result<()> {
-        let (orig_t, orig_h, orig_w) = ctx.orig_dims;
-        let v_b = ctx.dit.forward_video_tail_cached(
-            &fb.static_h_last,
-            &fb.static_t_emb_silu,
-            &fb.static_adaln_lora,
-            ctx.dtype,
-            orig_t,
-            orig_h,
-            orig_w,
-        )?;
-        anima_cuda_ops::copy_tensor_inplace(&self.static_v, &v_b)?;
-        Ok(())
-    }
-
-    fn run_fbcache_warmup(&mut self, ctx: &SlotExecCtx<'_>) -> Result<()> {
-        let Some(ref fb) = self.fbcache else {
-            return Ok(());
-        };
-        let _htod_guard = ctx.device.as_cuda_device()?.enable_cuda_graph_htod_cache();
-        self.run_head_eager(ctx, fb)?;
-        self.run_body_eager(ctx, fb)?;
-        self.run_tail_eager(ctx, fb)?;
-        anima_cuda_ops::sub_into_bf16(&fb.static_h_last, &fb.static_h0, &fb.cached_body_res)?;
-        anima_cuda_ops::copy_tensor_inplace(&fb.prev_r0, &fb.static_r0)?;
-        self.has_cache = true;
-        self.consecutive_skips = 0;
-        self.cond_graph_needs_reset = true;
-        self.call_count += 1;
-        Ok(())
-    }
-
-    fn try_build_cond_graph(&mut self, ctx: &SlotExecCtx<'_>) {
-        if self.cond_graph_failed
-            || self.cond_graph.is_some()
-            || std::env::var_os("ANIMA_FBCACHE_COND_GRAPH").is_none()
-        {
-            return;
-        }
-        let Some(ref fb) = self.fbcache else {
-            return;
-        };
-        // Opt-in CUDA 12.4+/13.1 single conditional graph (disabled by default
-        // because Candle's `cudaMallocAsync` emits MemAlloc/MemFree nodes
-        // disallowed inside conditional nodes on current CUDA).
-        match anima_cuda_ops::FbCacheCondGraph::build(
-            ctx.device,
-            &fb.static_r0,
-            &fb.prev_r0,
-            || {
-                self.run_head_eager(ctx, fb)
-                    .map_err(|e| candle_core::Error::Msg(e.to_string()))
-            },
-            || {
-                self.run_body_eager(ctx, fb)
-                    .map_err(|e| candle_core::Error::Msg(e.to_string()))?;
-                anima_cuda_ops::sub_into_bf16(
-                    &fb.static_h_last,
-                    &fb.static_h0,
-                    &fb.cached_body_res,
-                )?;
-                anima_cuda_ops::copy_tensor_inplace(&fb.prev_r0, &fb.static_r0)?;
-                Ok(())
-            },
-            || anima_cuda_ops::add_into_bf16(&fb.static_h0, &fb.cached_body_res, &fb.static_h_last),
-            || {
-                self.run_tail_eager(ctx, fb)
-                    .map_err(|e| candle_core::Error::Msg(e.to_string()))
-            },
-        ) {
-            Ok(cg) => {
-                self.cond_graph = Some(cg);
-                self.cond_graph_needs_reset = true;
-            }
-            Err(e) => {
-                eprintln!(
-                    "warning: Conditional FBCache graph failed, falling back to 3-stage graph: {e}"
-                );
-                self.cond_graph_failed = true;
-            }
-        }
-    }
-
-    fn run_fbcache_3stage(
-        &mut self,
-        ctx: &SlotExecCtx<'_>,
-        fb_cfg: FBCacheConfig,
-        fbcache_hits: &mut usize,
-    ) -> Result<()> {
-        let Some(ref fb) = self.fbcache else {
-            return Ok(());
-        };
-        if self.graph_head.is_none() {
-            match anima_cuda_ops::capture_cuda_graph(ctx.device, || {
-                self.run_head_eager(ctx, fb)
-                    .map_err(|e| candle_core::Error::Msg(e.to_string()))
-            }) {
-                Ok(g) => self.graph_head = Some(g),
-                Err(e) => {
-                    eprintln!(
-                        "warning: FBCache Head CUDA Graph capture failed, falling back to eager: {e}"
-                    );
-                    self.failed = true;
-                }
-            }
-        }
-        if let Some(ref gh) = self.graph_head {
-            anima_cuda_ops::launch_cuda_graph(gh, ctx.device)?;
-        } else {
-            self.run_head_eager(ctx, fb)?;
-        }
-
-        let is_hit = !self.failed
-            && ctx.fb_eligible
-            && self.has_cache
-            && self.consecutive_skips < fb_cfg.max_consecutive_skips
-            && anima_cuda_ops::rel_l1_diff_bf16(&fb.static_r0, &fb.prev_r0)? < fb_cfg.threshold;
-
-        if is_hit {
-            anima_cuda_ops::add_into_bf16(&fb.static_h0, &fb.cached_body_res, &fb.static_h_last)?;
-            self.consecutive_skips += 1;
-            *fbcache_hits += 1;
-        } else {
-            self.run_body_stage(ctx)?;
-        }
-
-        self.run_tail_stage(ctx)?;
-        self.call_count += 1;
-        Ok(())
-    }
-
-    fn run_body_stage(&mut self, ctx: &SlotExecCtx<'_>) -> Result<()> {
-        let Some(ref fb) = self.fbcache else {
-            return Ok(());
-        };
-        if !ctx.streaming_offload && !self.failed && self.graph_body.is_none() {
-            match anima_cuda_ops::capture_cuda_graph(ctx.device, || {
-                self.run_body_eager(ctx, fb)
-                    .map_err(|e| candle_core::Error::Msg(e.to_string()))
-            }) {
-                Ok(g) => self.graph_body = Some(g),
-                Err(e) => {
-                    eprintln!(
-                        "warning: FBCache Body CUDA Graph capture failed, falling back to eager: {e}"
-                    );
-                    self.failed = true;
-                }
-            }
-        }
-        if !ctx.streaming_offload
-            && let Some(ref gb) = self.graph_body
-        {
-            anima_cuda_ops::launch_cuda_graph(gb, ctx.device)?;
-        } else {
-            self.run_body_eager(ctx, fb)?;
-        }
-        anima_cuda_ops::sub_into_bf16(&fb.static_h_last, &fb.static_h0, &fb.cached_body_res)?;
-        anima_cuda_ops::copy_tensor_inplace(&fb.prev_r0, &fb.static_r0)?;
-        self.has_cache = true;
-        self.consecutive_skips = 0;
-        Ok(())
-    }
-
-    fn run_tail_stage(&mut self, ctx: &SlotExecCtx<'_>) -> Result<()> {
-        let Some(ref fb) = self.fbcache else {
-            return Ok(());
-        };
-        if !self.failed && self.graph_tail.is_none() {
-            match anima_cuda_ops::capture_cuda_graph(ctx.device, || {
-                self.run_tail_eager(ctx, fb)
-                    .map_err(|e| candle_core::Error::Msg(e.to_string()))
-            }) {
-                Ok(g) => self.graph_tail = Some(g),
-                Err(e) => {
-                    eprintln!(
-                        "warning: FBCache Tail CUDA Graph capture failed, falling back to eager: {e}"
-                    );
-                    self.failed = true;
-                }
-            }
-        }
-        if let Some(ref gt) = self.graph_tail {
-            anima_cuda_ops::launch_cuda_graph(gt, ctx.device)?;
-        } else {
-            self.run_tail_eager(ctx, fb)?;
-        }
-        Ok(())
     }
 
     fn execute_single_graph_step(&mut self, ctx: &SlotExecCtx<'_>) -> Result<()> {
@@ -465,13 +216,14 @@ impl CudaGraphSlots {
         orig_dims: (usize, usize, usize),
         batched: Option<&BatchedRunState>,
         need_fbcache: bool,
+        need_teacache_graph: bool,
         streaming_offload: bool,
     ) -> Result<Self> {
         let slot_b2 = match batched {
             Some(b)
                 if opts.use_cuda_graph
                     && device.is_cuda()
-                    && (!streaming_offload || need_fbcache) =>
+                    && (!streaming_offload || need_fbcache || need_teacache_graph) =>
             {
                 let cfg = dit.config();
                 Some(BatchGraphSlot::new(
@@ -483,6 +235,7 @@ impl CudaGraphSlots {
                     b.ctx_b2.clone(),
                     b.run_cache_b2.clone(),
                     need_fbcache,
+                    need_teacache_graph,
                     device,
                     dtype,
                 )?)
@@ -503,6 +256,7 @@ impl CudaGraphSlots {
         ctx_b1: &Tensor,
         rc_b1: DiTRunCache,
         need_fbcache: bool,
+        need_teacache_graph: bool,
         switched_b2_to_b1: bool,
         device: &Device,
         dtype: DType,
@@ -518,15 +272,18 @@ impl CudaGraphSlots {
                 ctx_b1.clone(),
                 rc_b1,
                 need_fbcache,
+                need_teacache_graph,
                 device,
                 dtype,
             )?;
-            if need_fbcache && let Some(ref b2) = self.slot_b2 {
+            if (need_fbcache || need_teacache_graph)
+                && let Some(ref b2) = self.slot_b2
+            {
                 new_slot.seed_cache_from_batch0(b2)?;
             }
             self.slot_b1 = Some(new_slot);
         } else if switched_b2_to_b1
-            && need_fbcache
+            && (need_fbcache || need_teacache_graph)
             && let (Some(b2), Some(b1)) = (self.slot_b2.as_ref(), self.slot_b1.as_mut())
         {
             b1.seed_cache_from_batch0(b2)?;
@@ -548,10 +305,8 @@ impl CudaGraphSlots {
             .into_iter()
             .flatten()
         {
-            if let Some(ref cg) = slot.cond_graph
-                && let Ok((h, _e)) = cg.read_stats(device)
-            {
-                hits += h;
+            if let Some(ref fb) = slot.fbcache {
+                hits += fb.collect_cond_hits(device);
             }
         }
         hits
@@ -638,7 +393,7 @@ where
     let use_fused = state.device.is_cuda()
         && state.dtype == DType::BF16
         && state.opts.use_cuda_graph
-        && (!state.streaming_offload || state.need_fbcache)
+        && (!state.streaming_offload || state.need_fbcache || state.need_teacache_graph)
         && matches!(
             state.opts.sampler,
             SamplerKind::Euler | SamplerKind::DpmPlusPlus2M
@@ -719,6 +474,7 @@ fn run_fused_graph_step(
             &state.ctx_b1,
             rc_b1,
             state.need_fbcache,
+            state.need_teacache_graph,
             switched_b2_to_b1,
             state.device,
             state.dtype,
@@ -745,10 +501,11 @@ fn run_fused_graph_step(
         orig_dims: state.orig_dims,
         streaming_offload: state.streaming_offload,
         fbcache_cfg: state.fbcache_cfg.filter(|_| state.need_fbcache),
+        teacache_cfg: state.teacache_cfg.filter(|_| state.need_teacache_graph),
         fb_eligible,
         allow_cond_graph: true,
     };
-    slot.execute_step(&ctx, &mut state.fbcache_hits)?;
+    slot.execute_step(&ctx, &mut state.fbcache_hits, &mut state.teacache_hits)?;
     step_state.step(
         x,
         &slot.static_v,
@@ -777,6 +534,7 @@ pub(super) fn try_eval_cuda_graph_step(
             &state.ctx_b1,
             rc_b1,
             state.need_fbcache,
+            state.need_teacache_graph,
             switched_b2_to_b1,
             state.device,
             state.dtype,
@@ -810,10 +568,11 @@ pub(super) fn try_eval_cuda_graph_step(
         orig_dims: state.orig_dims,
         streaming_offload: state.streaming_offload,
         fbcache_cfg: state.fbcache_cfg.filter(|_| state.need_fbcache),
+        teacache_cfg: state.teacache_cfg.filter(|_| state.need_teacache_graph),
         fb_eligible,
         allow_cond_graph: false,
     };
-    slot.execute_step(&ctx, &mut state.fbcache_hits)?;
+    slot.execute_step(&ctx, &mut state.fbcache_hits, &mut state.teacache_hits)?;
 
     if cur_batch == 2 {
         Ok(Some(apply_cfg(&slot.static_v, state.opts.cfg)?))

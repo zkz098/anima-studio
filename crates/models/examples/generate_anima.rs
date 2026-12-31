@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use anima_models::anima::{
     AnimaDiT, AnimaTokenizer, FBCacheConfig, Qwen3TextEncoder, SamplerKind, SamplerOptions,
-    Wan21VaeDecoder, sample_flow_matching,
+    TeaCacheConfig, Wan21VaeDecoder, sample_flow_matching,
 };
 use anima_models::common::Wan21LatentFormat;
 use anima_weights::LoraPatch;
@@ -120,6 +120,24 @@ fn main() -> Result<()> {
     } else {
         None
     };
+    let teacache_threshold: f32 = parse_arg(&args, "--teacache")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0.0);
+    let teacache_max_skip: usize = parse_arg(&args, "--teacache-max-skip")
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(3);
+    let teacache_linear = args.iter().any(|a| a == "--teacache-linear");
+    let teacache = if teacache_threshold > 0.0 {
+        let mut c = if teacache_linear {
+            TeaCacheConfig::identity(teacache_threshold)
+        } else {
+            TeaCacheConfig::new(teacache_threshold)
+        };
+        c.max_consecutive_skips = teacache_max_skip;
+        Some(c)
+    } else {
+        None
+    };
     let loras = parse_loras(&args);
     let out_path =
         PathBuf::from(parse_arg(&args, "--out").unwrap_or_else(|| "output_test.png".to_string()));
@@ -130,7 +148,7 @@ fn main() -> Result<()> {
     let (device, dtype) = (Device::Cpu, DType::F32);
 
     println!(
-        "device={device:?} dtype={dtype:?} size={width}x{height} steps={steps} cfg={cfg} cfg_range=[{cfg_start_percent:.2},{cfg_end_percent:.2}) fbcache={fbcache_threshold:.3}(max_skip={fbcache_max_skip}) vram={vram_strategy} lowvram_blocks={lowvram_blocks:?} seed={seed} sampler={sampler:?} batched_cfg={batched_cfg} cuda_graph={use_cuda_graph} loras={}",
+        "device={device:?} dtype={dtype:?} size={width}x{height} steps={steps} cfg={cfg} cfg_range=[{cfg_start_percent:.2},{cfg_end_percent:.2}) fbcache={fbcache_threshold:.3}(max_skip={fbcache_max_skip}) teacache={teacache_threshold:.3}(max_skip={teacache_max_skip},linear={teacache_linear}) vram={vram_strategy} lowvram_blocks={lowvram_blocks:?} seed={seed} sampler={sampler:?} batched_cfg={batched_cfg} cuda_graph={use_cuda_graph} loras={}",
         loras.len()
     );
 
@@ -208,6 +226,7 @@ fn main() -> Result<()> {
         cfg_start_percent,
         cfg_end_percent,
         fbcache,
+        teacache,
     };
     let t0 = Instant::now();
     let latent = sample_flow_matching(

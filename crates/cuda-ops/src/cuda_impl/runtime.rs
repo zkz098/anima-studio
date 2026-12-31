@@ -605,6 +605,9 @@ pub fn copy_stream_commit() -> Result<()> {
 }
 
 pub fn copy_stream_wait(gpu: &Device) -> Result<()> {
+    if !gpu.is_cuda() {
+        return Ok(());
+    }
     let cuda_dev = gpu.as_cuda_device()?;
     let stream = cuda_dev.cuda_stream();
     // SAFETY: Synchronizes the global H2D copy stream/slot event with a valid CUDA stream handle.
@@ -616,6 +619,9 @@ pub fn copy_stream_wait(gpu: &Device) -> Result<()> {
 }
 
 pub fn slot_mark_done(slot: usize, gpu: &Device) -> Result<()> {
+    if !gpu.is_cuda() {
+        return Ok(());
+    }
     let cuda_dev = gpu.as_cuda_device()?;
     let stream = cuda_dev.cuda_stream();
     // SAFETY: Synchronizes the global H2D copy stream/slot event with a valid CUDA stream handle.

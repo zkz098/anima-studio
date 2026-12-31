@@ -198,6 +198,23 @@ impl AdalnModSet {
         }
     }
 
+    pub(super) fn forward_sa_raw(&self, emb_silu: &Tensor) -> Result<Tensor> {
+        match self {
+            Self::FusedL1 {
+                l1,
+                l2_sa,
+                lora_dim,
+                ..
+            } => {
+                let h_all = l1.forward(emb_silu)?;
+                let last = h_all.rank() - 1;
+                let h_sa = h_all.narrow(last, 0, *lora_dim)?.contiguous()?;
+                l2_sa.forward(&h_sa)
+            }
+            Self::Separate { sa, .. } => sa.forward_from_silu(emb_silu),
+        }
+    }
+
     pub(super) fn forward_raw(&self, emb_silu: &Tensor) -> Result<(Tensor, Tensor, Tensor)> {
         match self {
             Self::FusedL1 {
@@ -405,6 +422,30 @@ impl DiTBlock {
             adaln: AdalnModSet::from_three(adaln_sa, adaln_ca, adaln_mlp, cfg.adaln_lora_dim)?,
             hidden_size: d,
         })
+    }
+
+    pub(super) fn compute_sa_modulated_input(
+        &self,
+        x_b1: &Tensor,
+        emb_silu_b1: &Tensor,
+        adaln_lora_b1: &Tensor,
+    ) -> Result<Tensor> {
+        let raw_sa = self.adaln.forward_sa_raw(emb_silu_b1)?;
+        let (b, t, _h, _w, d) = x_b1.dims5()?;
+        if anima_cuda_ops::cuda_available()
+            && x_b1.device().is_cuda()
+            && x_b1.dtype() == DType::BF16
+            && emb_silu_b1.dtype() == DType::BF16
+        {
+            let mod_sa = raw_sa
+                .broadcast_add(adaln_lora_b1)?
+                .reshape((b * t, 3 * d))?;
+            return anima_cuda_ops::fused_adaln_layernorm_packed_bf16(x_b1, &mod_sa, 1e-6);
+        }
+        let (shift_sa, scale_sa, _gate_sa) = self.split_mod_2d(&raw_sa, adaln_lora_b1)?;
+        let s5 = shift_sa.reshape((b, t, 1, 1, d))?;
+        let c5 = scale_sa.reshape((b, t, 1, 1, d))?;
+        Self::modulate(&self.norm_self_attn, x_b1, &c5, &s5)?.to_dtype(emb_silu_b1.dtype())
     }
 
     pub(super) fn split_mod_2d(

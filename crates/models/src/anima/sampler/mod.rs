@@ -1,5 +1,12 @@
 #[cfg(feature = "cuda")]
 mod cuda_graph;
+#[cfg(feature = "cuda")]
+mod fbcache_graph;
+mod teacache;
+#[cfg(feature = "cuda")]
+mod teacache_graph;
+
+pub use teacache::{ANIMA_2B_TEACACHE_COEFFS, TeaCacheConfig};
 
 use std::str::FromStr;
 use std::time::Instant;
@@ -78,6 +85,8 @@ pub struct SamplerOptions {
     pub cfg_end_percent: f32,
     /// Optional First-Block Cache configuration (skipped if `None` or `threshold <= 0.0`).
     pub fbcache: Option<FBCacheConfig>,
+    /// Optional TeaCache configuration (mutually exclusive with `fbcache`; takes precedence).
+    pub teacache: Option<TeaCacheConfig>,
 }
 
 impl Default for SamplerOptions {
@@ -95,6 +104,7 @@ impl Default for SamplerOptions {
             cfg_start_percent: 0.0,
             cfg_end_percent: 1.0,
             fbcache: None,
+            teacache: None,
         }
     }
 }
@@ -290,16 +300,22 @@ struct SamplerRunState<'a> {
     pub(super) batched: Option<BatchedRunState>,
     pub(super) run_cache_b1: Option<DiTRunCache>,
     pub(super) fbcache_cfg: Option<FBCacheConfig>,
+    pub(super) teacache_cfg: Option<TeaCacheConfig>,
     pub(super) need_fbcache: bool,
+    pub(super) need_teacache: bool,
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+    pub(super) need_teacache_graph: bool,
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     pub(super) streaming_offload: bool,
     pub(super) total_steps: usize,
     pub(super) fbcache_hits: usize,
+    pub(super) teacache_hits: usize,
     pub(super) total_evals: usize,
     pub(super) cfg_off_steps: usize,
     last_cfg_step_counted: Option<usize>,
     last_batch: Option<usize>,
     eager_fb: Option<EagerFbCache>,
+    eager_tea: Option<teacache::EagerTeaCache>,
     #[cfg(feature = "cuda")]
     pub(super) cuda_slots: cuda_graph::CudaGraphSlots,
 }
@@ -327,8 +343,15 @@ impl<'a> SamplerRunState<'a> {
         let (_b, _c, orig_t, orig_h, orig_w) = x0.dims5()?;
         let orig_dims = (orig_t, orig_h, orig_w);
 
-        let fbcache_cfg = opts.fbcache.filter(|c| c.threshold > 0.0);
+        let teacache_cfg = opts.teacache.filter(|c| c.threshold > 0.0);
+        let fbcache_cfg = if teacache_cfg.is_some() {
+            None
+        } else {
+            opts.fbcache.filter(|c| c.threshold > 0.0)
+        };
         let need_fbcache = fbcache_cfg.is_some() && dtype == DType::BF16;
+        let need_teacache = teacache_cfg.is_some();
+        let need_teacache_graph = need_teacache && dtype == DType::BF16;
         let ctx_b1 = pos_ctx.contiguous()?;
         let streaming_offload = dit.is_streaming_offload();
 
@@ -378,6 +401,7 @@ impl<'a> SamplerRunState<'a> {
             orig_dims,
             batched.as_ref(),
             need_fbcache,
+            need_teacache_graph,
             streaming_offload,
         )?;
 
@@ -395,15 +419,20 @@ impl<'a> SamplerRunState<'a> {
                 batched,
                 run_cache_b1,
                 fbcache_cfg,
+                teacache_cfg,
                 need_fbcache,
+                need_teacache,
+                need_teacache_graph,
                 streaming_offload,
                 total_steps,
                 fbcache_hits: 0,
+                teacache_hits: 0,
                 total_evals: 0,
                 cfg_off_steps: 0,
                 last_cfg_step_counted: None,
                 last_batch: None,
                 eager_fb: None,
+                eager_tea: None,
                 #[cfg(feature = "cuda")]
                 cuda_slots,
             },
@@ -427,8 +456,12 @@ impl<'a> SamplerRunState<'a> {
         let cur_batch = if use_cfg && self.use_batched { 2 } else { 1 };
         let switched_b2_to_b1 = self.last_batch == Some(2) && cur_batch == 1;
         self.last_batch = Some(cur_batch);
-        let fb_eligible = self.is_fb_eligible(step_idx);
-        (use_cfg, cur_batch, switched_b2_to_b1, fb_eligible)
+        let cache_eligible = if let Some(tc) = self.teacache_cfg {
+            tc.is_eligible(step_idx, self.total_steps)
+        } else {
+            self.is_fb_eligible(step_idx)
+        };
+        (use_cfg, cur_batch, switched_b2_to_b1, cache_eligible)
     }
 
     fn is_fb_eligible(&self, step_idx: usize) -> bool {
@@ -468,6 +501,10 @@ impl<'a> SamplerRunState<'a> {
             fb.cached_body = fb.cached_body.narrow(0, 0, 1)?.contiguous()?;
             fb.consecutive_skips = 0;
         }
+        if switched_b2_to_b1 && let Some(ref mut tc) = self.eager_tea {
+            tc.cached_residual = tc.cached_residual.narrow(0, 0, 1)?.contiguous()?;
+            tc.tracker.on_batch_switch();
+        }
 
         let x_b = if cur_batch == 2 {
             Tensor::cat(&[x, x], 0)?
@@ -493,7 +530,23 @@ impl<'a> SamplerRunState<'a> {
             (&self.ctx_b1, rc)
         };
 
-        let v_b = if let Some(fb_cfg) = self.fbcache_cfg
+        let v_b = if let Some(tc_cfg) = self.teacache_cfg
+            && self.need_teacache
+        {
+            teacache::eval_eager_teacache(
+                self.dit,
+                self.dtype,
+                self.orig_dims,
+                &mut self.eager_tea,
+                &mut self.teacache_hits,
+                &x_b,
+                &t_b,
+                ctx_b,
+                rc,
+                tc_cfg,
+                fb_eligible,
+            )?
+        } else if let Some(fb_cfg) = self.fbcache_cfg
             && self.need_fbcache
         {
             eval_eager_fbcache(
@@ -527,7 +580,7 @@ impl<'a> SamplerRunState<'a> {
         if self.opts.use_cuda_graph
             && self.device.is_cuda()
             && (!use_cfg || self.use_batched)
-            && (!self.streaming_offload || self.need_fbcache)
+            && (!self.streaming_offload || self.need_fbcache || self.need_teacache_graph)
             && let Some(v) = cuda_graph::try_eval_cuda_graph_step(
                 self,
                 x,
@@ -645,10 +698,15 @@ where
         on_step,
     )?;
 
-    if state.fbcache_cfg.is_some() || state.cfg_off_steps > 0 {
+    if state.teacache_cfg.is_some() || state.fbcache_cfg.is_some() || state.cfg_off_steps > 0 {
         println!(
-            "sampling stats: fbcache_hits={}/{}, cfg_off_steps={}/{}",
-            state.fbcache_hits, state.total_evals, state.cfg_off_steps, total_steps
+            "sampling stats: fbcache_hits={}/{}, teacache_hits={}/{}, cfg_off_steps={}/{}",
+            state.fbcache_hits,
+            state.total_evals,
+            state.teacache_hits,
+            state.total_evals,
+            state.cfg_off_steps,
+            total_steps
         );
     }
     Ok(result)

@@ -9,7 +9,8 @@ use anima_core::{
     TextEncoder, TilingConfig, Value,
 };
 use anima_models::anima::{
-    AnimaTokenizer, FBCacheConfig, SamplerKind, SamplerOptions, sample_flow_matching,
+    AnimaTokenizer, FBCacheConfig, SamplerKind, SamplerOptions, TeaCacheConfig,
+    sample_flow_matching,
 };
 use anima_weights::{LoraPatch, ModelPatcher};
 use anyhow::{Context, Result, bail};
@@ -368,6 +369,15 @@ impl NodeExecutor for KSamplerNode {
         } else {
             None
         };
+        let teacache_threshold = params
+            .get("teacache_threshold")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0) as f32;
+        let teacache = if teacache_threshold > 0.0 {
+            Some(TeaCacheConfig::new(teacache_threshold))
+        } else {
+            None
+        };
         let opts = SamplerOptions {
             width: lw * 8,
             height: lh * 8,
@@ -381,6 +391,7 @@ impl NodeExecutor for KSamplerNode {
             cfg_start_percent: 0.0,
             cfg_end_percent,
             fbcache,
+            teacache,
         };
 
         // Offload CPU RGB conversion + JPEG encoding to a bounded worker thread so

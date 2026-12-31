@@ -156,4 +156,125 @@ mod tests {
         assert_eq!(cfg.model_channels, 2048);
         Ok(())
     }
+
+    fn make_tiny_dit(device: &Device) -> anyhow::Result<AnimaDiT> {
+        let varmap = VarMap::new();
+        let vb = VarBuilder::from_varmap(&varmap, DType::F32, device);
+        let cfg = AnimaConfig {
+            in_channels: 16,
+            out_channels: 16,
+            patch_spatial: 2,
+            patch_temporal: 1,
+            concat_padding_mask: true,
+            model_channels: 48,
+            num_blocks: 2,
+            num_heads: 2,
+            mlp_ratio: 2.0,
+            crossattn_emb_channels: 32,
+            adaln_lora_dim: 16,
+            rope_h_extrapolation_ratio: 4.0,
+            rope_w_extrapolation_ratio: 4.0,
+            rope_t_extrapolation_ratio: 1.0,
+            rope_enable_fps_modulation: true,
+            adapter: LLMAdapterConfig {
+                vocab_size: 64,
+                source_dim: 32,
+                target_dim: 32,
+                model_dim: 32,
+                num_layers: 1,
+                num_heads: 4,
+                mlp_ratio: 2.0,
+                use_self_attn: true,
+                pad_to_len: 8,
+            },
+        };
+        Ok(AnimaDiT::new(cfg, vb)?)
+    }
+
+    #[test]
+    fn tiny_anima_dit_teacache_head_body_tail_matches_full_forward() -> anyhow::Result<()> {
+        let device = Device::Cpu;
+        let dit = make_tiny_dit(&device)?;
+
+        for batch in [1usize, 2] {
+            let x = Tensor::randn(0.0f32, 1.0, (batch, 16, 1, 8, 8), &device)?;
+            let timesteps = Tensor::from_vec(vec![0.5f32; batch], (batch,), &device)?;
+            let context = Tensor::randn(0.0f32, 1.0, (batch, 8, 32), &device)?;
+            let cache =
+                dit.prepare_run_cache(batch, 1, 8, 8, None, Some(&context), &device, DType::F32)?;
+
+            let full = dit.forward_video_cached(&x, &timesteps, &context, &cache)?;
+            let (h_in, mod_inp_b1, t_emb_silu, adaln_lora) =
+                dit.forward_video_teacache_head_cached(&x, &timesteps, &cache)?;
+            assert_eq!(mod_inp_b1.dim(0)?, 1);
+
+            let h_last = dit.forward_video_all_blocks_cached(
+                &h_in,
+                &t_emb_silu,
+                &adaln_lora,
+                &context,
+                &cache,
+            )?;
+            let split = dit.forward_video_tail_cached(
+                &h_last,
+                &t_emb_silu,
+                &adaln_lora,
+                DType::F32,
+                1,
+                8,
+                8,
+            )?;
+
+            let max_diff = (full - split)?.abs()?.max_all()?.to_scalar::<f32>()?;
+            assert!(
+                max_diff < 1e-5,
+                "batch={batch} TeaCache split forward mismatch: max_diff={max_diff}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn tiny_anima_dit_teacache_sampling_runs_and_skips() -> anyhow::Result<()> {
+        let device = Device::Cpu;
+        let dit = make_tiny_dit(&device)?;
+        let pos =
+            anima_core::ConditioningEntry::new(Tensor::randn(0.0f32, 1.0, (1, 8, 32), &device)?);
+        let neg =
+            anima_core::ConditioningEntry::new(Tensor::randn(0.0f32, 1.0, (1, 8, 32), &device)?);
+
+        let opts = crate::anima::SamplerOptions {
+            width: 64,
+            height: 64,
+            steps: 6,
+            cfg: 4.5,
+            shift: 3.0,
+            seed: 42,
+            sampler: crate::anima::SamplerKind::DpmPlusPlus2M,
+            batched_cfg: true,
+            use_cuda_graph: false,
+            cfg_start_percent: 0.0,
+            cfg_end_percent: 1.0,
+            fbcache: None,
+            // Very large threshold forces skipping on all eligible steps 1..5
+            teacache: Some(crate::anima::TeaCacheConfig::identity(1e6)),
+        };
+
+        let out = crate::anima::sample_flow_matching(
+            &dit,
+            &pos,
+            Some(&neg),
+            &opts,
+            &device,
+            DType::F32,
+            |_, _, _, _| true,
+        )?;
+        assert_eq!(out.dims5()?, (1, 16, 1, 8, 8));
+        let vals: Vec<f32> = out.flatten_all()?.to_vec1()?;
+        assert!(
+            vals.iter().all(|v| v.is_finite()),
+            "TeaCache sampled output contains NaN/Inf"
+        );
+        Ok(())
+    }
 }

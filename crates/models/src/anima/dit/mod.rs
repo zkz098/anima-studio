@@ -286,7 +286,7 @@ impl AnimaDiT {
             Some(ctx) => {
                 let mut kvs = Vec::with_capacity(self.blocks.len());
                 for (i, block) in self.blocks.iter().enumerate() {
-                    if i < self.resident_blocks {
+                    if !device.is_cuda() || i < self.resident_blocks {
                         kvs.push(block.cross_attn.precompute_kv_bshd(ctx)?);
                     } else {
                         kvs.push(block.cross_attn.precompute_kv_bshd_from_cpu(ctx, device)?);
@@ -305,15 +305,12 @@ impl AnimaDiT {
         })
     }
 
-    /// FBCache stage 1 (CUDA-Graph safe): patchify + timestep embedding + block 0.
-    /// Returns `(h0, r0, t_emb_silu, adaln_lora)` where `r0 = h0 - h_in`.
-    pub fn forward_video_head_cached(
+    fn embed_inputs_and_timesteps(
         &self,
         x: &Tensor,
         timesteps: &Tensor,
-        _crossattn_emb: &Tensor,
         cache: &DiTRunCache,
-    ) -> Result<(Tensor, Tensor, Tensor, Tensor)> {
+    ) -> Result<(Tensor, Tensor, Tensor)> {
         let x_in = match &cache.padding_mask {
             Some(mask) => Tensor::cat(&[x, mask], 1)?,
             None => x.clone(),
@@ -337,6 +334,44 @@ impl AnimaDiT {
         if hidden.dtype() == DType::F16 {
             hidden = hidden.to_dtype(DType::F32)?;
         }
+
+        Ok((hidden, t_emb_silu, adaln_lora))
+    }
+
+    /// TeaCache stage 1 (CUDA-Graph safe): patchify + timestep embedding + Block 0 SA AdaLN input.
+    /// Returns `(h_in, mod_inp_b1, t_emb_silu, adaln_lora)` where `mod_inp_b1` is always `B=1`
+    /// (identical across cond/uncond before Cross-Attention).
+    pub fn forward_video_teacache_head_cached(
+        &self,
+        x: &Tensor,
+        timesteps: &Tensor,
+        cache: &DiTRunCache,
+    ) -> Result<(Tensor, Tensor, Tensor, Tensor)> {
+        let (hidden, t_emb_silu, adaln_lora) =
+            self.embed_inputs_and_timesteps(x, timesteps, cache)?;
+        let b = hidden.dim(0)?;
+        let mod_inp_b1 = if b > 1 {
+            let x_b1 = hidden.narrow(0, 0, 1)?.contiguous()?;
+            let emb_b1 = t_emb_silu.narrow(0, 0, 1)?.contiguous()?;
+            let lora_b1 = adaln_lora.narrow(0, 0, 1)?.contiguous()?;
+            self.blocks[0].compute_sa_modulated_input(&x_b1, &emb_b1, &lora_b1)?
+        } else {
+            self.blocks[0].compute_sa_modulated_input(&hidden, &t_emb_silu, &adaln_lora)?
+        };
+        Ok((hidden, mod_inp_b1, t_emb_silu, adaln_lora))
+    }
+
+    /// FBCache stage 1 (CUDA-Graph safe): patchify + timestep embedding + block 0.
+    /// Returns `(h0, r0, t_emb_silu, adaln_lora)` where `r0 = h0 - h_in`.
+    pub fn forward_video_head_cached(
+        &self,
+        x: &Tensor,
+        timesteps: &Tensor,
+        _crossattn_emb: &Tensor,
+        cache: &DiTRunCache,
+    ) -> Result<(Tensor, Tensor, Tensor, Tensor)> {
+        let (hidden, t_emb_silu, adaln_lora) =
+            self.embed_inputs_and_timesteps(x, timesteps, cache)?;
 
         let h0 = self.blocks[0].forward(
             hidden.clone(),
@@ -488,31 +523,29 @@ impl AnimaDiT {
         flush_pending_gate(hidden, pending)
     }
 
-    /// FBCache stage 2: run blocks `1..num_blocks`.
-    /// Uses cross-block `ResidualGate + AdaLN` fusion on CUDA BF16 so each block boundary
-    /// avoids 1 full activation global memory round-trip.
-    pub fn forward_video_body_cached(
+    fn forward_video_body_from_cached(
         &self,
-        h0: &Tensor,
+        start_block: usize,
+        h_start: &Tensor,
         t_emb_silu: &Tensor,
         adaln_lora: &Tensor,
         crossattn_emb: &Tensor,
         cache: &DiTRunCache,
     ) -> Result<Tensor> {
-        let mut hidden = h0.clone();
+        let mut hidden = h_start.clone();
         let use_cuda_fused = anima_cuda_ops::cuda_available()
             && hidden.device().is_cuda()
             && hidden.dtype() == DType::BF16
             && t_emb_silu.dtype() == DType::BF16;
 
-        let split = if self.resident_blocks >= self.blocks.len() {
+        let split = if !self.compute_device.is_cuda() || self.resident_blocks >= self.blocks.len() {
             self.blocks.len()
         } else {
             self.resident_blocks.max(1).min(self.blocks.len())
         };
 
         let mut pending: Option<(Tensor, Tensor)> = None;
-        for (i, block) in self.blocks.iter().enumerate().take(split).skip(1) {
+        for (i, block) in self.blocks.iter().enumerate().take(split).skip(start_block) {
             hidden = run_block_step(
                 block,
                 i,
@@ -553,6 +586,32 @@ impl AnimaDiT {
             crossattn_emb,
             cache,
         )
+    }
+
+    /// TeaCache stage 2: run all blocks `0..num_blocks` with full cross-block fusion.
+    pub fn forward_video_all_blocks_cached(
+        &self,
+        h_in: &Tensor,
+        t_emb_silu: &Tensor,
+        adaln_lora: &Tensor,
+        crossattn_emb: &Tensor,
+        cache: &DiTRunCache,
+    ) -> Result<Tensor> {
+        self.forward_video_body_from_cached(0, h_in, t_emb_silu, adaln_lora, crossattn_emb, cache)
+    }
+
+    /// FBCache stage 2: run blocks `1..num_blocks`.
+    /// Uses cross-block `ResidualGate + AdaLN` fusion on CUDA BF16 so each block boundary
+    /// avoids 1 full activation global memory round-trip.
+    pub fn forward_video_body_cached(
+        &self,
+        h0: &Tensor,
+        t_emb_silu: &Tensor,
+        adaln_lora: &Tensor,
+        crossattn_emb: &Tensor,
+        cache: &DiTRunCache,
+    ) -> Result<Tensor> {
+        self.forward_video_body_from_cached(1, h0, t_emb_silu, adaln_lora, crossattn_emb, cache)
     }
 
     /// FBCache stage 3 (CUDA-Graph safe): final AdaLN projection + unpatchify.

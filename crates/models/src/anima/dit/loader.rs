@@ -270,7 +270,7 @@ impl AnimaDiT {
     }
 
     pub fn is_streaming_offload(&self) -> bool {
-        self.resident_blocks < self.blocks.len()
+        self.compute_device.is_cuda() && self.resident_blocks < self.blocks.len()
     }
 
     pub fn resident_block_count(&self) -> usize {

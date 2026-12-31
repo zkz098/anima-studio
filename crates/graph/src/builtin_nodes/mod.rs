@@ -360,6 +360,17 @@ pub fn build_default_registry(models: &[ModelInfo], models_dir: PathBuf) -> Node
                         default: 0.0,
                     }),
                 },
+                PortSchema {
+                    name: "teacache_threshold".into(),
+                    port_type: PortType::Float,
+                    optional: true,
+                    widget: Some(WidgetConfig::FloatSlider {
+                        min: 0.0,
+                        max: 0.6,
+                        step: 0.01,
+                        default: 0.0,
+                    }),
+                },
             ],
             outputs: vec![PortSchema {
                 name: "latent".into(),
