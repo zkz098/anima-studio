@@ -1,5 +1,6 @@
 mod app;
 mod fonts;
+mod gallery_panel;
 mod graph;
 mod i18n;
 mod quality_panel;
@@ -7,6 +8,7 @@ mod quant_panel;
 mod viewer;
 mod widgets;
 mod worker;
+mod workflow_io;
 
 use std::path::PathBuf;
 

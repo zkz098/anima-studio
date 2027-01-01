@@ -2,8 +2,8 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
-use anima_core::{NodeSchema, ServerEvent, WorkflowGraph};
-use anima_graph::{DagExecutor, build_default_registry};
+use anima_core::{NodeSchema, ServerEvent, VramStrategy, WorkflowGraph};
+use anima_graph::{DagExecutor, ModelPool, build_default_registry_with_pool};
 use anima_weights::{ModelInfo, scan_models_dir};
 use anyhow::{Context, Result};
 use tokio_util::sync::CancellationToken;
@@ -18,12 +18,14 @@ pub struct WorkflowJob {
 enum WorkerCommand {
     Run(WorkflowJob),
     ReloadRegistry(anima_graph::NodeRegistry),
+    ClearCache,
 }
 
 pub struct DesktopBackend {
     models_dir: PathBuf,
     models: Vec<ModelInfo>,
     schemas: Vec<NodeSchema>,
+    pool: Arc<ModelPool>,
     job_tx: Sender<WorkerCommand>,
     event_rx: Receiver<ServerEvent>,
     active_cancel: Arc<Mutex<Option<CancellationToken>>>,
@@ -32,7 +34,7 @@ pub struct DesktopBackend {
 impl DesktopBackend {
     pub fn new(models_dir: PathBuf, egui_ctx: egui::Context) -> Result<Self> {
         let models = scan_models_dir(&models_dir);
-        let registry = build_default_registry(&models, models_dir.clone());
+        let (registry, pool) = build_default_registry_with_pool(&models, models_dir.clone());
         let schemas = registry.schemas();
 
         let (job_tx, job_rx) = mpsc::channel::<WorkerCommand>();
@@ -51,6 +53,7 @@ impl DesktopBackend {
             models_dir,
             models,
             schemas,
+            pool,
             job_tx,
             event_rx,
             active_cancel,
@@ -58,11 +61,32 @@ impl DesktopBackend {
     }
 
     pub fn refresh_models(&mut self) {
+        let prev_strategy = self.pool.vram_strategy();
+        self.pool.unload_all();
         let models = scan_models_dir(&self.models_dir);
-        let registry = build_default_registry(&models, self.models_dir.clone());
+        let (registry, pool) = build_default_registry_with_pool(&models, self.models_dir.clone());
+        pool.set_vram_strategy(prev_strategy);
         self.schemas = registry.schemas();
         self.models = models;
+        self.pool = pool;
         let _ = self.job_tx.send(WorkerCommand::ReloadRegistry(registry));
+    }
+
+    pub fn vram_strategy(&self) -> VramStrategy {
+        self.pool.vram_strategy()
+    }
+
+    pub fn set_vram_strategy(&self, strategy: VramStrategy) {
+        self.pool.set_vram_strategy(strategy);
+    }
+
+    pub fn unload_models(&self) {
+        self.pool.unload_all();
+        let _ = self.job_tx.send(WorkerCommand::ClearCache);
+    }
+
+    pub fn vram_info_mb(&self) -> Option<(usize, usize)> {
+        ModelPool::vram_info_mb()
     }
 
     pub fn submit(&self, workflow: WorkflowGraph) -> Result<String, String> {
@@ -124,6 +148,10 @@ fn run_worker_loop(
             WorkerCommand::Run(job) => job,
             WorkerCommand::ReloadRegistry(new_registry) => {
                 executor = DagExecutor::new(new_registry);
+                continue;
+            }
+            WorkerCommand::ClearCache => {
+                executor.clear_cache();
                 continue;
             }
         };

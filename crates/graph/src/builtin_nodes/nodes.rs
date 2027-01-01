@@ -22,7 +22,7 @@ use image::{ImageFormat, Rgb, RgbImage};
 use super::pool::{ManagedTe, ManagedVae, ModelPool};
 use crate::registry::{ExecutionContext, NodeExecutor};
 
-fn tensor_to_rgb_image(img: &Tensor) -> Result<RgbImage> {
+pub(super) fn tensor_to_rgb_image(img: &Tensor) -> Result<RgbImage> {
     let img = if img.rank() == 4 {
         img.narrow(0, 0, 1)?.squeeze(0)?
     } else {
@@ -50,7 +50,7 @@ fn tensor_to_rgb_image(img: &Tensor) -> Result<RgbImage> {
     Ok(rgb)
 }
 
-fn encode_data_url(rgb: &RgbImage, format: ImageFormat, mime: &str) -> Result<String> {
+pub(super) fn encode_data_url(rgb: &RgbImage, format: ImageFormat, mime: &str) -> Result<String> {
     let mut buf = Cursor::new(Vec::new());
     rgb.write_to(&mut buf, format)?;
     Ok(format!(
@@ -322,9 +322,14 @@ impl NodeExecutor for EmptyLatentImageNode {
             .get("height")
             .and_then(|v| v.as_u64())
             .unwrap_or(1024) as usize;
+        let batch_size = params
+            .get("batch_size")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(1)
+            .clamp(1, 8) as usize;
         let lh = (height / 8).max(2);
         let lw = (width / 8).max(2);
-        let tensor = Tensor::zeros((1, 16, 1, lh, lw), DType::F32, &Device::Cpu)?;
+        let tensor = Tensor::zeros((batch_size, 16, 1, lh, lw), DType::F32, &Device::Cpu)?;
         Ok(HashMap::from([(
             "latent".into(),
             Value::Latent(Arc::new(LatentTensor::new(tensor, 16, 8))),
@@ -378,26 +383,11 @@ impl NodeExecutor for KSamplerNode {
         };
 
         let dims = latent_in.tensor.dims();
-        let (lh, lw) = match dims.len() {
-            5 => (dims[3], dims[4]),
-            4 => (dims[2], dims[3]),
+        let (batch_size, lh, lw) = match dims.len() {
+            5 => (dims[0], dims[3], dims[4]),
+            4 => (dims[0], dims[2], dims[3]),
             r => bail!("unexpected latent rank {r}"),
         };
-
-        let steps = params.get("steps").and_then(|v| v.as_u64()).unwrap_or(24) as usize;
-        let cfg = params.get("cfg").and_then(|v| v.as_f64()).unwrap_or(4.5) as f32;
-        let shift = params.get("shift").and_then(|v| v.as_f64()).unwrap_or(3.0) as f32;
-        let seed = params.get("seed").and_then(|v| v.as_u64()).unwrap_or(42);
-        let sampler = params
-            .get("sampler_name")
-            .and_then(|v| v.as_str())
-            .and_then(|s| SamplerKind::from_str(s).ok())
-            .unwrap_or(SamplerKind::DpmPlusPlus2M);
-        let scheduler = params
-            .get("scheduler")
-            .and_then(|v| v.as_str())
-            .and_then(|s| anima_models::common::SchedulerKind::from_str(s).ok())
-            .unwrap_or_default();
 
         let dit_lock = self.pool.get_or_load_dit(
             std::path::Path::new(model_path),
@@ -409,52 +399,8 @@ impl NodeExecutor for KSamplerNode {
         let dit_guard = dit_lock.read().unwrap_or_else(|e| e.into_inner());
         let dit = &*dit_guard;
         let latent_fmt = anima_models::common::Wan21LatentFormat::default();
-
-        let use_cuda_graph = params
-            .get("use_cuda_graph")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(true);
-        let cfg_end_percent = params
-            .get("cfg_end_percent")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(1.0) as f32;
-        let fbcache_threshold = params
-            .get("fbcache_threshold")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.0) as f32;
-        let fbcache = if fbcache_threshold > 0.0 {
-            Some(FBCacheConfig::new(fbcache_threshold))
-        } else {
-            None
-        };
-        let teacache_threshold = params
-            .get("teacache_threshold")
-            .and_then(|v| v.as_f64())
-            .unwrap_or(0.0) as f32;
-        let teacache = if teacache_threshold > 0.0 {
-            Some(TeaCacheConfig::for_num_blocks(
-                teacache_threshold,
-                dit.total_block_count(),
-            ))
-        } else {
-            None
-        };
-        let opts = SamplerOptions {
-            width: lw * 8,
-            height: lh * 8,
-            steps: steps.max(1),
-            cfg,
-            shift,
-            seed,
-            sampler,
-            scheduler,
-            batched_cfg: true,
-            use_cuda_graph,
-            cfg_start_percent: 0.0,
-            cfg_end_percent,
-            fbcache,
-            teacache,
-        };
+        let base_opts = parse_base_sampler_opts(params, lw * 8, lh * 8, dit.total_block_count());
+        let use_init = base_opts.denoise < 1.0 - 1e-6 || latent_in.noise_mask.is_some();
 
         // Offload CPU RGB conversion + JPEG encoding to a bounded worker thread so
         // preview encoding never stalls the GPU sampling loop (drops stale frames).
@@ -470,53 +416,165 @@ impl NodeExecutor for KSamplerNode {
             }
         });
 
-        let sampled = sample_flow_matching(
-            dit,
-            positive,
-            negative,
-            &opts,
-            &self.device,
-            self.dtype,
-            |step, total, it_per_sec, x| {
-                ctx.emit_event(ServerEvent::StepProgress {
-                    job_id: ctx.job_id.to_string(),
-                    node_id: ctx.node_id.to_string(),
-                    step,
-                    total_steps: total,
-                    it_per_sec,
-                });
-
-                while let Ok(data_url) = result_rx.try_recv() {
-                    ctx.emit_event(ServerEvent::ImagePreview {
+        let mut batch_outputs = Vec::with_capacity(batch_size);
+        for b in 0..batch_size {
+            if ctx.is_cancelled() {
+                break;
+            }
+            let opts = build_item_sampler_opts(&base_opts, latent_in, b, use_init)?;
+            let sample = sample_flow_matching(
+                dit,
+                positive,
+                negative,
+                &opts,
+                &self.device,
+                self.dtype,
+                |step, total, it_per_sec, x| {
+                    ctx.emit_event(ServerEvent::StepProgress {
                         job_id: ctx.job_id.to_string(),
                         node_id: ctx.node_id.to_string(),
-                        data_url,
+                        step,
+                        total_steps: total,
+                        it_per_sec,
                     });
+                    drain_preview_events(ctx, &result_rx);
+                    if (step % 2 == 0 || step == total)
+                        && let Ok(rgb_t) = latent_fmt.latent_to_rgb_preview(x)
+                    {
+                        let _ = preview_tx.try_send(rgb_t);
+                    }
+                    !ctx.is_cancelled()
+                },
+            );
+            match sample {
+                Ok(t) => batch_outputs.push(t),
+                Err(err) => {
+                    drop(preview_tx);
+                    let _ = preview_worker.join();
+                    drain_preview_events(ctx, &result_rx);
+                    return Err(err);
                 }
-
-                if (step % 2 == 0 || step == total)
-                    && let Ok(rgb_t) = latent_fmt.latent_to_rgb_preview(x)
-                {
-                    let _ = preview_tx.try_send(rgb_t);
-                }
-                !ctx.is_cancelled()
-            },
-        );
+            }
+        }
         drop(preview_tx);
         let _ = preview_worker.join();
-        while let Ok(data_url) = result_rx.try_recv() {
-            ctx.emit_event(ServerEvent::ImagePreview {
-                job_id: ctx.job_id.to_string(),
-                node_id: ctx.node_id.to_string(),
-                data_url,
-            });
+        drain_preview_events(ctx, &result_rx);
+        if batch_outputs.is_empty() {
+            bail!("sampling cancelled before producing any latent");
         }
-        let sampled = sampled?;
+        let sampled = if batch_outputs.len() == 1 {
+            batch_outputs.remove(0)
+        } else {
+            let refs: Vec<&Tensor> = batch_outputs.iter().collect();
+            Tensor::cat(&refs, 0)?
+        };
 
         Ok(HashMap::from([(
             "latent".into(),
             Value::Latent(Arc::new(LatentTensor::new(sampled, 16, 8))),
         )]))
+    }
+}
+
+fn parse_base_sampler_opts(
+    params: &HashMap<String, serde_json::Value>,
+    width: usize,
+    height: usize,
+    num_blocks: usize,
+) -> SamplerOptions {
+    let steps = params.get("steps").and_then(|v| v.as_u64()).unwrap_or(24) as usize;
+    let cfg = params.get("cfg").and_then(|v| v.as_f64()).unwrap_or(4.5) as f32;
+    let shift = params.get("shift").and_then(|v| v.as_f64()).unwrap_or(3.0) as f32;
+    let seed = params.get("seed").and_then(|v| v.as_u64()).unwrap_or(42);
+    let denoise = params
+        .get("denoise")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(1.0)
+        .clamp(0.0, 1.0) as f32;
+    let sampler = params
+        .get("sampler_name")
+        .and_then(|v| v.as_str())
+        .and_then(|s| SamplerKind::from_str(s).ok())
+        .unwrap_or(SamplerKind::DpmPlusPlus2M);
+    let scheduler = params
+        .get("scheduler")
+        .and_then(|v| v.as_str())
+        .and_then(|s| anima_models::common::SchedulerKind::from_str(s).ok())
+        .unwrap_or_default();
+    let use_cuda_graph = params
+        .get("use_cuda_graph")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let cfg_end_percent = params
+        .get("cfg_end_percent")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(1.0) as f32;
+    let fbcache_threshold = params
+        .get("fbcache_threshold")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0) as f32;
+    let fbcache = (fbcache_threshold > 0.0).then(|| FBCacheConfig::new(fbcache_threshold));
+    let teacache_threshold = params
+        .get("teacache_threshold")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0) as f32;
+    let teacache = (teacache_threshold > 0.0)
+        .then(|| TeaCacheConfig::for_num_blocks(teacache_threshold, num_blocks));
+    SamplerOptions {
+        width,
+        height,
+        steps: steps.max(1),
+        cfg,
+        shift,
+        seed,
+        sampler,
+        scheduler,
+        batched_cfg: true,
+        use_cuda_graph,
+        cfg_start_percent: 0.0,
+        cfg_end_percent,
+        fbcache,
+        teacache,
+        denoise,
+        init_latent: None,
+        noise_mask: None,
+    }
+}
+
+fn build_item_sampler_opts(
+    base_opts: &SamplerOptions,
+    latent_in: &LatentTensor,
+    batch_idx: usize,
+    use_init: bool,
+) -> Result<SamplerOptions> {
+    let mut opts = base_opts.clone();
+    opts.seed = base_opts.seed.wrapping_add(batch_idx as u64);
+    if use_init {
+        let item = latent_in.tensor.narrow(0, batch_idx, 1)?;
+        opts.init_latent = Some(if item.rank() == 4 {
+            item.unsqueeze(2)?
+        } else {
+            item
+        });
+    }
+    if let Some(mask) = &latent_in.noise_mask {
+        let idx = if mask.dims()[0] > batch_idx {
+            batch_idx
+        } else {
+            0
+        };
+        opts.noise_mask = Some(mask.narrow(0, idx, 1)?);
+    }
+    Ok(opts)
+}
+
+fn drain_preview_events(ctx: &ExecutionContext<'_>, result_rx: &std::sync::mpsc::Receiver<String>) {
+    while let Ok(data_url) = result_rx.try_recv() {
+        ctx.emit_event(ServerEvent::ImagePreview {
+            job_id: ctx.job_id.to_string(),
+            node_id: ctx.node_id.to_string(),
+            data_url,
+        });
     }
 }
 
@@ -561,9 +619,18 @@ impl NodeExecutor for VaeDecodeNode {
 
         let latent_fmt = anima_models::common::Wan21LatentFormat::default();
         let unscaled = latent_fmt.process_out(&latent.tensor)?;
-        let (img_w, img_h, rgb_bytes) =
-            AutoEncoder::decode_rgb_u8(vae.as_ref(), &unscaled, tiling)?;
-        let image = Tensor::from_vec(rgb_bytes, (1, img_h, img_w, 3), &Device::Cpu)?;
+        let batch = dims[0];
+        let mut all_bytes = Vec::new();
+        let mut out_w = 0usize;
+        let mut out_h = 0usize;
+        for b in 0..batch {
+            let item = unscaled.narrow(0, b, 1)?;
+            let (w, h, rgb_bytes) = AutoEncoder::decode_rgb_u8(vae.as_ref(), &item, tiling)?;
+            out_w = w;
+            out_h = h;
+            all_bytes.extend_from_slice(&rgb_bytes);
+        }
+        let image = Tensor::from_vec(all_bytes, (batch, out_h, out_w, 3), &Device::Cpu)?;
         Ok(HashMap::from([(
             "image".into(),
             Value::Image(Arc::new(image)),
@@ -594,18 +661,44 @@ impl NodeExecutor for PreviewImageNode {
             Some(Value::Image(img)) => img,
             _ => bail!("PreviewImage requires an Image input"),
         };
-        let rgb = tensor_to_rgb_image(image)?;
         let out_dir = PathBuf::from("output");
         let _ = std::fs::create_dir_all(&out_dir);
-        let out_path = out_dir.join(format!("{}.png", ctx.job_id));
-        let _ = rgb.save(&out_path);
-
-        let data_url = encode_data_url(&rgb, ImageFormat::Png, "image/png")?;
-        ctx.emit_event(ServerEvent::ImagePreview {
-            job_id: ctx.job_id.to_string(),
-            node_id: ctx.node_id.to_string(),
-            data_url,
-        });
+        let batch = if image.rank() == 4 {
+            image.dims()[0]
+        } else {
+            1
+        };
+        let mut first_rgb: Option<RgbImage> = None;
+        for b in 0..batch {
+            let slice = if image.rank() == 4 {
+                image.narrow(0, b, 1)?
+            } else {
+                image.as_ref().clone()
+            };
+            let rgb = tensor_to_rgb_image(&slice)?;
+            let out_path = if batch == 1 {
+                out_dir.join(format!("{}.png", ctx.job_id))
+            } else {
+                out_dir.join(format!("{}_{b}.png", ctx.job_id))
+            };
+            if let Ok(bytes) = super::image_nodes::encode_png_with_metadata(&rgb, ctx.workflow_json)
+            {
+                let _ = std::fs::write(&out_path, bytes);
+            } else {
+                let _ = rgb.save(&out_path);
+            }
+            if first_rgb.is_none() {
+                first_rgb = Some(rgb);
+            }
+        }
+        if let Some(rgb) = first_rgb {
+            let data_url = encode_data_url(&rgb, ImageFormat::Png, "image/png")?;
+            ctx.emit_event(ServerEvent::ImagePreview {
+                job_id: ctx.job_id.to_string(),
+                node_id: ctx.node_id.to_string(),
+                data_url,
+            });
+        }
         Ok(HashMap::new())
     }
 }

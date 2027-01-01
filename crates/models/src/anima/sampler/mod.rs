@@ -8,8 +8,8 @@ mod teacache;
 mod teacache_graph;
 
 pub use solvers::{
-    SamplerKind, integrate_flow_matching, integrate_flow_matching_indexed,
-    integrate_flow_matching_with_seed,
+    MaskedBlend, SamplerKind, integrate_flow_matching, integrate_flow_matching_indexed,
+    integrate_flow_matching_masked, integrate_flow_matching_with_seed,
 };
 pub use teacache::{ANIMA_2B_TEACACHE_COEFFS, ANIMA_29B_TEACACHE_COEFFS, TeaCacheConfig};
 
@@ -68,6 +68,12 @@ pub struct SamplerOptions {
     pub fbcache: Option<FBCacheConfig>,
     /// Optional TeaCache configuration (mutually exclusive with `fbcache`; takes precedence).
     pub teacache: Option<TeaCacheConfig>,
+    /// Denoising strength in `[0.0, 1.0]`; used with `init_latent` for img2img / inpainting.
+    pub denoise: f32,
+    /// Optional clean initial latent `[1, 16, 1, H/8, W/8]` in model space.
+    pub init_latent: Option<Tensor>,
+    /// Optional noise mask `[1, 1, 1, H/8, W/8]` (`1.0` = denoise, `0.0` = keep `init_latent`).
+    pub noise_mask: Option<Tensor>,
 }
 
 impl Default for SamplerOptions {
@@ -87,6 +93,9 @@ impl Default for SamplerOptions {
             cfg_end_percent: 1.0,
             fbcache: None,
             teacache: None,
+            denoise: 1.0,
+            init_latent: None,
+            noise_mask: None,
         }
     }
 }
@@ -232,7 +241,7 @@ impl<'a> SamplerRunState<'a> {
         };
 
         // Keep ODE solver latent in FP32 to prevent BF16 rounding drift across steps.
-        let x0 = seeded_gaussian_latent(opts.width, opts.height, opts.seed, device, DType::F32)?;
+        let (x0, _blend) = prepare_initial_latent(opts, 1.0, device)?;
         let (_b, _c, orig_t, orig_h, orig_w) = x0.dims5()?;
         let orig_dims = (orig_t, orig_h, orig_w);
 
@@ -560,6 +569,58 @@ fn eval_eager_fbcache(
     Ok(dit.forward_video_tail_cached(&h_last, &temb, &lora, dtype, orig_t, orig_h, orig_w)?)
 }
 
+fn prepare_initial_latent(
+    opts: &SamplerOptions,
+    sigma_start: f32,
+    device: &Device,
+) -> Result<(Tensor, Option<MaskedBlend>)> {
+    let noise = seeded_gaussian_latent(opts.width, opts.height, opts.seed, device, DType::F32)?;
+    let Some(z_clean) = &opts.init_latent else {
+        return Ok((noise, None));
+    };
+    let clean = z_clean.to_device(device)?.to_dtype(DType::F32)?;
+    let s = sigma_start as f64;
+    let x0 = if s >= 1.0 - 1e-6 {
+        noise.clone()
+    } else if s <= 1e-6 {
+        clean.clone()
+    } else {
+        ((&noise * s)? + (&clean * (1.0 - s))?)?
+    };
+
+    let blend = if let Some(mask) = &opts.noise_mask {
+        let mask_f32 = mask.to_device(device)?.to_dtype(DType::F32)?;
+        let inv_mask = (1.0 - &mask_f32)?;
+        Some(MaskedBlend {
+            clean,
+            noise,
+            mask: mask_f32,
+            inv_mask,
+        })
+    } else {
+        None
+    };
+    Ok((x0, blend))
+}
+
+/// Compute the active sigma schedule slice for img2img / inpainting denoising strength.
+pub fn slice_sigmas_for_denoise(sigmas: &[f32], denoise: f32, has_init: bool) -> &[f32] {
+    if !has_init {
+        return sigmas;
+    }
+    let d = denoise.clamp(0.0, 1.0);
+    if d >= 1.0 - 1e-6 {
+        return sigmas;
+    }
+    let full_steps = sigmas.len().saturating_sub(1);
+    if full_steps == 0 {
+        return sigmas;
+    }
+    let start_idx = ((1.0 - d) * full_steps as f32).floor().max(0.0) as usize;
+    let clamped = start_idx.min(full_steps.saturating_sub(1));
+    &sigmas[clamped..]
+}
+
 /// Run flow-matching CFG sampling on `AnimaDiT` with precomputed text embeddings,
 /// precomputed `DiTRunCache`, batched `B=2` CFG, selective CFG disabling (`B=2`/`B=1`
 /// dual CUDA Graph), and optional First-Block Cache (3-stage CUDA Graph).
@@ -576,37 +637,56 @@ where
     F: FnMut(usize, usize, f32, &Tensor) -> bool,
 {
     anima_cuda_ops::clear_nvfp4_delayed_amax_cache();
+    let denoise = opts.denoise.clamp(0.0, 1.0);
+    if let Some(init) = &opts.init_latent
+        && denoise <= 1e-6
+    {
+        return Ok(init.to_device(device)?.to_dtype(DType::F32)?);
+    }
+
     let schedule = FlowMatchingSchedule::new(1.0, opts.shift);
-    let sigmas = schedule.timesteps_with_scheduler(opts.steps, opts.scheduler);
+    let full_sigmas = schedule.timesteps_with_scheduler(opts.steps, opts.scheduler);
+    let sigmas = slice_sigmas_for_denoise(&full_sigmas, denoise, opts.init_latent.is_some());
     let total_steps = sigmas.len().saturating_sub(1);
 
-    let (mut state, x0) =
+    let (mut state, _unused_x0) =
         SamplerRunState::new(dit, positive, negative, opts, device, dtype, total_steps)?;
+    let (x0, masked_blend) = prepare_initial_latent(opts, sigmas[0], device)?;
 
-    #[cfg(feature = "cuda")]
-    let fused_result = cuda_graph::try_run_fused_loop(&mut state, &x0, &sigmas, on_step);
-    #[cfg(feature = "cuda")]
-    let result = match fused_result? {
-        cuda_graph::FusedOutcome::Completed(res) => res,
-        cuda_graph::FusedOutcome::Skipped(on_step) => integrate_flow_matching_with_seed(
+    let result = if let Some(ref blend) = masked_blend {
+        integrate_flow_matching_masked(
             x0,
-            &sigmas,
+            sigmas,
+            opts.sampler,
+            opts.seed,
+            blend,
+            |x, sigma, step_idx| state.eval_step(x, sigma, step_idx),
+            on_step,
+        )?
+    } else {
+        #[cfg(feature = "cuda")]
+        let out = match cuda_graph::try_run_fused_loop(&mut state, &x0, sigmas, on_step)? {
+            cuda_graph::FusedOutcome::Completed(res) => res,
+            cuda_graph::FusedOutcome::Skipped(on_step) => integrate_flow_matching_with_seed(
+                x0,
+                sigmas,
+                opts.sampler,
+                opts.seed,
+                |x, sigma, step_idx| state.eval_step(x, sigma, step_idx),
+                on_step,
+            )?,
+        };
+        #[cfg(not(feature = "cuda"))]
+        let out = integrate_flow_matching_with_seed(
+            x0,
+            sigmas,
             opts.sampler,
             opts.seed,
             |x, sigma, step_idx| state.eval_step(x, sigma, step_idx),
             on_step,
-        )?,
+        )?;
+        out
     };
-
-    #[cfg(not(feature = "cuda"))]
-    let result = integrate_flow_matching_with_seed(
-        x0,
-        &sigmas,
-        opts.sampler,
-        opts.seed,
-        |x, sigma, step_idx| state.eval_step(x, sigma, step_idx),
-        on_step,
-    )?;
 
     if state.teacache_cfg.is_some() || state.fbcache_cfg.is_some() || state.cfg_off_steps > 0 {
         println!(
@@ -667,6 +747,71 @@ mod tests {
                 "sampler {sampler:?} expected -1.0, got {val}"
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn denoise_slice_starts_from_partial_sigma_and_converges() -> Result<()> {
+        let full = FlowMatchingSchedule::new(1.0, 3.0).timesteps(10);
+        let active = slice_sigmas_for_denoise(&full, 0.5, true);
+        assert_eq!(active.len(), 6);
+        assert!(active[0] < 1.0 && active[0] > 0.0);
+
+        let clean = Tensor::from_vec(vec![-1.0f32], (1,), &Device::Cpu)?;
+        let noise = Tensor::from_vec(vec![2.0f32], (1,), &Device::Cpu)?;
+        let s0 = active[0] as f64;
+        let x_start = ((&noise * s0)? + (&clean * (1.0 - s0))?)?;
+        let out = integrate_flow_matching(
+            x_start,
+            active,
+            SamplerKind::DpmPlusPlus2M,
+            |_x, _sigma| Ok(Tensor::from_vec(vec![3.0f32], (1,), &Device::Cpu)?),
+            |_, _, _, _| true,
+        )?;
+        let val = out.to_vec1::<f32>()?[0];
+        assert!((val - (-1.0)).abs() < 1e-3, "expected -1.0, got {val}");
+        Ok(())
+    }
+
+    #[test]
+    fn noise_mask_preserves_unmasked_region_exactly() -> Result<()> {
+        let sigmas = FlowMatchingSchedule::new(1.0, 3.0).timesteps(8);
+        let clean = Tensor::from_vec(vec![-2.0f32, 5.0f32], (1, 2), &Device::Cpu)?;
+        let noise = Tensor::from_vec(vec![1.0f32, 1.0f32], (1, 2), &Device::Cpu)?;
+        let mask = Tensor::from_vec(vec![1.0f32, 0.0f32], (1, 2), &Device::Cpu)?;
+        let inv_mask = (1.0 - &mask)?;
+        let blend = MaskedBlend {
+            clean: clean.clone(),
+            noise: noise.clone(),
+            mask,
+            inv_mask,
+        };
+        let out = integrate_flow_matching_masked(
+            noise,
+            &sigmas,
+            SamplerKind::Euler,
+            7,
+            &blend,
+            |_x, _sigma, _| {
+                Ok(Tensor::from_vec(
+                    vec![2.0f32, -9.0f32],
+                    (1, 2),
+                    &Device::Cpu,
+                )?)
+            },
+            |_, _, _, _| true,
+        )?;
+        let vals = out.squeeze(0)?.to_vec1::<f32>()?;
+        assert!(
+            (vals[0] - (-1.0)).abs() < 1e-3,
+            "masked pixel expected -1.0, got {}",
+            vals[0]
+        );
+        assert!(
+            (vals[1] - 5.0).abs() < 1e-5,
+            "unmasked pixel expected 5.0, got {}",
+            vals[1]
+        );
         Ok(())
     }
 }

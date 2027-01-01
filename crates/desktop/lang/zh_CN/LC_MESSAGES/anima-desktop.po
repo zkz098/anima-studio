@@ -49,6 +49,9 @@ msgstr "清空"
 msgid "Custom path"
 msgstr "自定义路径"
 
+msgid "Delete"
+msgstr "删除"
+
 msgid "Delete Node"
 msgstr "删除节点"
 
@@ -76,8 +79,14 @@ msgstr "开始评估"
 msgid "Fallback to MXFP8"
 msgstr "回退到 MXFP8"
 
+msgid "Filter filename..."
+msgstr "筛选文件名..."
+
 msgid "Filter layer..."
 msgstr "筛选层名..."
+
+msgid "Fixed"
+msgstr "固定"
 
 msgid "Force CPU"
 msgstr "强制 CPU"
@@ -85,8 +94,20 @@ msgstr "强制 CPU"
 msgid "Format:"
 msgstr "格式："
 
+msgid "Gallery"
+msgstr "画廊"
+
+msgid "Gallery ({})"
+msgstr "画廊 ({})"
+
+msgid "Hardware & Memory"
+msgstr "硬件与显存"
+
 msgid "Image Quality Inspection"
 msgstr "图像质量检查"
+
+msgid "Increment"
+msgstr "递增"
 
 msgid "Input path:"
 msgstr "输入路径："
@@ -105,6 +126,15 @@ msgstr "层名"
 
 msgid "LoRAs"
 msgstr "LoRA"
+
+msgid "Load File"
+msgstr "加载文件"
+
+msgid "Loaded image {}"
+msgstr "已加载图片 {}"
+
+msgid "Loaded {}"
+msgstr "已加载 {}"
 
 msgid "MXFP8 patterns:"
 msgstr "MXFP8 模式："
@@ -136,6 +166,12 @@ msgstr "NVFP4 SVD64 混合"
 msgid "No models found"
 msgstr "未检测到模型"
 
+msgid "No output images found"
+msgstr "未找到输出图片"
+
+msgid "No preview"
+msgstr "无预览"
+
 msgid "Only blocks.*"
 msgstr "仅量化 blocks.*"
 
@@ -163,6 +199,12 @@ msgstr "预设："
 msgid "Quality"
 msgstr "质量检查"
 
+msgid "Quality Candidate"
+msgstr "设为质量候选图"
+
+msgid "Quality Reference"
+msgstr "设为质量参考图"
+
 msgid "Quantization Report"
 msgstr "量化报告"
 
@@ -175,11 +217,20 @@ msgstr "已量化"
 msgid "Queued {}"
 msgstr "已入队 {}"
 
+msgid "Queued {} jobs"
+msgstr "已入队 {} 个任务"
+
 msgid "Rand"
+msgstr "随机"
+
+msgid "Randomize"
 msgstr "随机"
 
 msgid "Ready ({} models, {})"
 msgstr "就绪（{} 个模型，{}）"
+
+msgid "Recent Workflows"
+msgstr "最近工作流"
 
 msgid "Reference"
 msgstr "参考图"
@@ -195,6 +246,9 @@ msgstr "重新扫描图片"
 
 msgid "Reset"
 msgstr "重置"
+
+msgid "Restore Workflow"
+msgstr "还原工作流"
 
 msgid "Run Workflow"
 msgstr "运行工作流"
@@ -213,6 +267,12 @@ msgstr "SVD 秩："
 
 msgid "Sampling {}/{} ({} it/s)"
 msgstr "采样 {}/{}（{} it/s）"
+
+msgid "Save / Load"
+msgstr "保存 / 加载"
+
+msgid "Save JSON"
+msgstr "保存 JSON"
 
 msgid "Save JSON Report"
 msgstr "保存 JSON 报告"
@@ -253,17 +313,38 @@ msgstr "文本编码器"
 msgid "Time (ms)"
 msgstr "耗时 (ms)"
 
+msgid "Tip: drop JSON/PNG onto window"
+msgstr "提示：可拖入 JSON/PNG 文件"
+
 msgid "Tip: right-click canvas to add nodes"
 msgstr "提示：右键画布可添加节点"
+
+msgid "Unload VRAM"
+msgstr "释放显存"
 
 msgid "Use Workflow Preview"
 msgstr "使用工作流预览"
 
+msgid "Use for Img2Img"
+msgstr "用于图生图"
+
 msgid "VAE"
 msgstr "VAE"
 
+msgid "VRAM unloaded"
+msgstr "显存已释放"
+
+msgid "VRAM:"
+msgstr "显存："
+
 msgid "Workflow"
 msgstr "工作流"
+
+msgid "Workflow File:"
+msgstr "工作流文件："
+
+msgid "Workflow only"
+msgstr "仅含工作流"
 
 msgid "Workflow reset"
 msgstr "工作流已重置"

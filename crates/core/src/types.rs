@@ -36,6 +36,7 @@ pub struct LatentTensor {
     pub tensor: Tensor,
     pub channels: usize,
     pub downscale_factor: usize,
+    pub noise_mask: Option<Tensor>,
 }
 
 impl LatentTensor {
@@ -44,7 +45,13 @@ impl LatentTensor {
             tensor,
             channels,
             downscale_factor,
+            noise_mask: None,
         }
+    }
+
+    pub fn with_noise_mask(mut self, mask: Tensor) -> Self {
+        self.noise_mask = Some(mask);
+        self
     }
 }
 

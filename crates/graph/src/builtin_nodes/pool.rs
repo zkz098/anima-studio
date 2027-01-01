@@ -36,7 +36,7 @@ struct CachedDitEntry {
 /// `cudaMemGetInfo` budget checks, automatic idle model offloading, and `LowVram`
 /// block-level streaming for `AnimaDiT`.
 pub struct ModelPool {
-    strategy: VramStrategy,
+    strategy: RwLock<VramStrategy>,
     te: Mutex<Option<(String, Arc<RwLock<Qwen3TextEncoder>>)>>,
     vae: Mutex<Option<(PathBuf, Arc<RwLock<Wan21VaeDecoder>>)>>,
     dit: Mutex<Option<CachedDitEntry>>,
@@ -45,7 +45,7 @@ pub struct ModelPool {
 impl Default for ModelPool {
     fn default() -> Self {
         Self {
-            strategy: default_vram_strategy(),
+            strategy: RwLock::new(default_vram_strategy()),
             te: Mutex::new(None),
             vae: Mutex::new(None),
             dit: Mutex::new(None),
@@ -118,6 +118,37 @@ impl AutoEncoder for ManagedVae {
 }
 
 impl ModelPool {
+    pub fn vram_strategy(&self) -> VramStrategy {
+        *self.strategy.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn set_vram_strategy(&self, strategy: VramStrategy) {
+        *self.strategy.write().unwrap_or_else(|e| e.into_inner()) = strategy;
+    }
+
+    pub fn vram_info_mb() -> Option<(usize, usize)> {
+        anima_models::cuda_mem_info()
+            .ok()
+            .and_then(|(free, total)| {
+                if total == 0 {
+                    None
+                } else {
+                    let used = total.saturating_sub(free);
+                    Some((used / (1024 * 1024), total / (1024 * 1024)))
+                }
+            })
+    }
+
+    pub fn unload_all(&self) {
+        self.offload_te_if_gpu();
+        self.offload_vae_if_gpu();
+        self.offload_dit_if_gpu();
+        *self.te.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.vae.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.dit.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let _ = anima_models::cuda_mempool_trim(0);
+    }
+
     fn free_vram_bytes() -> Option<usize> {
         let _ = anima_models::cuda_mempool_trim(0);
         anima_models::cuda_mem_info()
@@ -168,7 +199,7 @@ impl ModelPool {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .estimated_bytes();
-        if self.strategy != VramStrategy::HighVram
+        if self.vram_strategy() != VramStrategy::HighVram
             && let Some(free) = Self::free_vram_bytes()
             && free < need + VRAM_HEADROOM_BYTES
         {
@@ -194,7 +225,7 @@ impl ModelPool {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .estimated_bytes();
-        if self.strategy != VramStrategy::HighVram
+        if self.vram_strategy() != VramStrategy::HighVram
             && let Some(free) = Self::free_vram_bytes()
             && free < need + VRAM_HEADROOM_BYTES
         {
@@ -220,7 +251,8 @@ impl ModelPool {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .estimated_bytes();
-        if self.strategy != VramStrategy::HighVram
+        let strategy = self.vram_strategy();
+        if strategy != VramStrategy::HighVram
             && let Some(free) = Self::free_vram_bytes()
             && free < need + VRAM_HEADROOM_BYTES
         {
@@ -228,14 +260,14 @@ impl ModelPool {
             self.offload_vae_if_gpu();
         }
         let mut guard = inner.write().unwrap_or_else(|e| e.into_inner());
-        if self.strategy == VramStrategy::LowVram {
+        if strategy == VramStrategy::LowVram {
             if let Some(free) = Self::free_vram_bytes() {
                 let budget = free.saturating_sub(VRAM_HEADROOM_BYTES);
                 let _ = guard.configure_lowvram_budget(budget, device)?;
             }
         } else if let Some(free) = Self::free_vram_bytes()
             && !guard.is_on_gpu()
-            && self.strategy == VramStrategy::NormalVram
+            && strategy == VramStrategy::NormalVram
             && free < need + VRAM_HEADROOM_BYTES
         {
             let budget = free.saturating_sub(VRAM_HEADROOM_BYTES);
@@ -280,7 +312,7 @@ impl ModelPool {
             return Ok(Arc::clone(cached));
         }
         *slot = None;
-        if self.strategy != VramStrategy::HighVram && device.is_cuda() {
+        if self.vram_strategy() != VramStrategy::HighVram && device.is_cuda() {
             self.offload_vae_if_gpu();
             self.offload_dit_if_gpu();
         }
@@ -304,7 +336,7 @@ impl ModelPool {
             return Ok(Arc::clone(cached));
         }
         *slot = None;
-        if self.strategy != VramStrategy::HighVram && device.is_cuda() {
+        if self.vram_strategy() != VramStrategy::HighVram && device.is_cuda() {
             self.offload_te_if_gpu();
             self.offload_dit_if_gpu();
         }
@@ -354,18 +386,19 @@ impl ModelPool {
         // Drop previous DiT, clear NVFP4 delayed amax cache, and offload idle TE/VAE before loading.
         *slot = None;
         anima_models::clear_nvfp4_delayed_amax_cache();
-        if self.strategy != VramStrategy::HighVram && device.is_cuda() {
+        let strategy = self.vram_strategy();
+        if strategy != VramStrategy::HighVram && device.is_cuda() {
             self.offload_te_if_gpu();
             self.offload_vae_if_gpu();
             let _ = anima_models::cuda_mempool_trim(0);
         }
         let resident_blocks = if device.is_cuda() {
-            if self.strategy == VramStrategy::LowVram {
+            if strategy == VramStrategy::LowVram {
                 Self::free_vram_bytes().and_then(|free| {
                     let budget = free.saturating_sub(VRAM_HEADROOM_BYTES);
                     AnimaDiT::estimate_lowvram_blocks(path, budget).ok()
                 })
-            } else if self.strategy == VramStrategy::NormalVram
+            } else if strategy == VramStrategy::NormalVram
                 && let Some(free) = Self::free_vram_bytes()
                 && let Ok(meta) = std::fs::metadata(path)
                 && free < (meta.len() as usize) + VRAM_HEADROOM_BYTES

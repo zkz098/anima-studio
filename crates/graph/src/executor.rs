@@ -104,6 +104,7 @@ impl DagExecutor {
     ) -> Result<ExecutionReport> {
         let start = Instant::now();
         let (graph, order) = self.compile_order(workflow)?;
+        let workflow_json = serde_json::to_string(workflow).ok();
 
         let mut runtime_outputs: HashMap<NodeIndex, HashMap<String, Value>> = HashMap::new();
         let mut node_cache_keys: HashMap<NodeIndex, CacheKey> = HashMap::new();
@@ -174,6 +175,7 @@ impl DagExecutor {
             let ctx = ExecutionContext {
                 job_id,
                 node_id: &node.id,
+                workflow_json: workflow_json.as_deref(),
                 cancel,
                 emit,
             };

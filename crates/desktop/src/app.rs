@@ -1,17 +1,23 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use anima_core::{NodeSchema, ServerEvent};
+use anima_core::{NodeSchema, ServerEvent, VramStrategy, WorkflowGraph};
 use anima_weights::ModelInfo;
 use anyhow::Result;
-use egui::{Color32, Context, CornerRadius, Frame, Margin, Stroke, TextureHandle, TextureOptions};
+use egui::{
+    Color32, Context, CornerRadius, Frame, Margin, Pos2, Stroke, TextureHandle, TextureOptions,
+};
 use egui_snarl::Snarl;
 use egui_snarl::ui::{NodeLayout, PinPlacement, SnarlStyle, SnarlWidget};
+use uuid::Uuid;
 
 use crate::fonts;
+use crate::gallery_panel::{GalleryAction, GalleryPanelState};
 use crate::graph::{
-    NodeProgress, NodeRunState, UiNode, default_workflow, snarl_to_workflow, workflow_to_snarl,
+    NodeProgress, NodeRunState, UiNode, default_workflow, new_node_from_schema, snarl_to_workflow,
+    workflow_to_snarl,
 };
 use crate::i18n::{Language, tr, tr_fmt};
 use crate::quality_panel::{PreviewRgb, QualityPanelState};
@@ -19,13 +25,33 @@ use crate::quant_panel::QuantizePanelState;
 use crate::viewer::AnimaSnarlViewer;
 use crate::widgets;
 use crate::worker::DesktopBackend;
+use crate::workflow_io::{self, DroppedAction};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum WorkspaceTab {
     #[default]
     Workflow,
+    Gallery,
     Quantize,
     Quality,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum SeedMode {
+    Fixed,
+    #[default]
+    Increment,
+    Randomize,
+}
+
+impl SeedMode {
+    fn label(self, lang: Language) -> &'static str {
+        match self {
+            SeedMode::Fixed => tr("Fixed", lang),
+            SeedMode::Increment => tr("Increment", lang),
+            SeedMode::Randomize => tr("Randomize", lang),
+        }
+    }
 }
 
 pub struct AnimaDesktopApp {
@@ -37,10 +63,19 @@ pub struct AnimaDesktopApp {
     previews: HashMap<String, TextureHandle>,
     status_text: String,
     is_running: bool,
+    pending_jobs: usize,
     next_node_seq: u64,
     renderer_name: &'static str,
     lang: Language,
     active_tab: WorkspaceTab,
+    seed_mode: SeedMode,
+    queue_count: usize,
+    workflow_path_input: String,
+    show_workflow_io: bool,
+    saved_workflows: Vec<PathBuf>,
+    last_vram_poll: Instant,
+    cached_vram_mb: Option<(usize, usize)>,
+    gallery_panel: GalleryPanelState,
     quant_panel: QuantizePanelState,
     quality_panel: QualityPanelState,
     latest_preview_rgb: Option<PreviewRgb>,
@@ -69,6 +104,8 @@ impl AnimaDesktopApp {
         );
         let quant_panel = QuantizePanelState::new(backend.models());
         let quality_panel = QualityPanelState::new(backend.models_dir());
+        let cached_vram_mb = backend.vram_info_mb();
+        let saved_workflows = workflow_io::list_saved_workflows(std::path::Path::new("workflows"));
 
         Ok(Self {
             backend,
@@ -79,10 +116,19 @@ impl AnimaDesktopApp {
             previews: HashMap::new(),
             status_text,
             is_running: false,
+            pending_jobs: 0,
             next_node_seq: 1,
             renderer_name,
             lang,
             active_tab: WorkspaceTab::Workflow,
+            seed_mode: SeedMode::Increment,
+            queue_count: 1,
+            workflow_path_input: "workflows/default.json".to_string(),
+            show_workflow_io: false,
+            saved_workflows,
+            last_vram_poll: Instant::now(),
+            cached_vram_mb,
+            gallery_panel: GalleryPanelState::new(),
             quant_panel,
             quality_panel,
             latest_preview_rgb: None,
@@ -118,6 +164,10 @@ impl AnimaDesktopApp {
             self.refresh_models();
         }
         self.quality_panel.poll(ctx);
+        if self.last_vram_poll.elapsed() >= Duration::from_secs(1) {
+            self.cached_vram_mb = self.backend.vram_info_mb();
+            self.last_vram_poll = Instant::now();
+        }
     }
 
     fn handle_event(&mut self, ctx: &Context, event: ServerEvent) {
@@ -183,17 +233,21 @@ impl AnimaDesktopApp {
                 self.run_states.insert(node_id, NodeRunState::Done);
             }
             ServerEvent::WorkflowFinished { elapsed_ms, .. } => {
-                self.is_running = false;
+                self.pending_jobs = self.pending_jobs.saturating_sub(1);
+                self.is_running = self.pending_jobs > 0;
+                self.gallery_panel.mark_dirty();
                 self.status_text = tr_fmt("Done in {} ms", self.lang, &[&elapsed_ms]);
             }
             ServerEvent::WorkflowCancelled { .. } => {
-                self.is_running = false;
+                self.pending_jobs = self.pending_jobs.saturating_sub(1);
+                self.is_running = self.pending_jobs > 0;
                 self.status_text = tr("Cancelled", self.lang).to_string();
             }
             ServerEvent::Error {
                 node_id, message, ..
             } => {
-                self.is_running = false;
+                self.pending_jobs = self.pending_jobs.saturating_sub(1);
+                self.is_running = self.pending_jobs > 0;
                 if let Some(id) = node_id {
                     self.run_states.insert(id, NodeRunState::Error);
                 }
@@ -210,86 +264,288 @@ impl AnimaDesktopApp {
         self.status_text = tr("Workflow reset", self.lang).to_string();
     }
 
+    fn apply_seed_policy(&mut self) {
+        let mode = self.seed_mode;
+        if mode == SeedMode::Fixed {
+            return;
+        }
+        for (_id, node) in self.snarl.nodes_ids_data_mut() {
+            if node.value.node_type != "anima.KSampler" {
+                continue;
+            }
+            let next_seed = match mode {
+                SeedMode::Fixed => continue,
+                SeedMode::Increment => node
+                    .value
+                    .params
+                    .get("seed")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(42)
+                    .wrapping_add(1),
+                SeedMode::Randomize => i64::from(Uuid::new_v4().as_fields().0),
+            };
+            node.value
+                .params
+                .insert("seed".into(), serde_json::json!(next_seed));
+        }
+    }
+
+    fn load_workflow(&mut self, workflow: &WorkflowGraph, label: &str) {
+        self.snarl = workflow_to_snarl(workflow, &self.schema_map);
+        self.run_states.clear();
+        self.progress.clear();
+        self.active_tab = WorkspaceTab::Workflow;
+        self.status_text = tr_fmt("Loaded {}", self.lang, &[&label]);
+    }
+
+    fn set_or_spawn_load_image(&mut self, path: &std::path::Path) {
+        let path_str = path.to_string_lossy().to_string();
+        let mut updated = false;
+        for (_id, node) in self.snarl.nodes_ids_data_mut() {
+            if node.value.node_type == "anima.LoadImage" {
+                node.value
+                    .params
+                    .insert("image_path".into(), serde_json::json!(path_str.clone()));
+                updated = true;
+                break;
+            }
+        }
+        if !updated && let Some(schema) = self.schema_map.get("anima.LoadImage") {
+            let id = format!("load_image_{}", self.next_node_seq);
+            self.next_node_seq += 1;
+            let mut node = new_node_from_schema(schema, id);
+            node.params
+                .insert("image_path".into(), serde_json::json!(path_str));
+            self.snarl.insert_node(Pos2::new(60.0, 420.0), node);
+        }
+        self.active_tab = WorkspaceTab::Workflow;
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("image");
+        self.status_text = tr_fmt("Loaded image {}", self.lang, &[&name]);
+    }
+
+    fn handle_dropped_files(&mut self, ctx: &Context) {
+        let dropped = ctx.input(|i| i.raw.dropped_files.clone());
+        for file in dropped {
+            let path = file.path();
+            match workflow_io::inspect_dropped_file(path) {
+                Ok(DroppedAction::LoadWorkflow(wf, label)) => {
+                    self.load_workflow(&wf, &label);
+                }
+                Ok(DroppedAction::LoadImagePath(img_path)) => {
+                    self.set_or_spawn_load_image(&img_path);
+                }
+                Err(err) => {
+                    self.status_text = tr_fmt("Error: {}", self.lang, &[&err]);
+                }
+            }
+        }
+    }
+
     fn submit_workflow(&mut self) {
         self.run_states.clear();
         self.progress.clear();
-        let workflow = snarl_to_workflow(&self.snarl, &self.schema_map);
-        match self.backend.submit(workflow) {
-            Ok(job_id) => {
-                self.is_running = true;
-                let short_id = &job_id[..job_id.len().min(8)];
-                self.status_text = tr_fmt("Submitting {}", self.lang, &[&short_id]);
+        let count = self.queue_count.clamp(1, 16);
+        let mut last_id = String::new();
+        for i in 0..count {
+            if i > 0 || self.seed_mode == SeedMode::Randomize {
+                self.apply_seed_policy();
             }
-            Err(err) => {
-                self.is_running = false;
-                self.status_text = tr_fmt("Submit failed: {}", self.lang, &[&err]);
+            let workflow = snarl_to_workflow(&self.snarl, &self.schema_map);
+            match self.backend.submit(workflow) {
+                Ok(job_id) => {
+                    self.pending_jobs += 1;
+                    self.is_running = true;
+                    last_id = job_id;
+                }
+                Err(err) => {
+                    self.status_text = tr_fmt("Submit failed: {}", self.lang, &[&err]);
+                    return;
+                }
             }
+        }
+        if self.seed_mode == SeedMode::Increment {
+            self.apply_seed_policy();
+        }
+        let short_id = &last_id[..last_id.len().min(8)];
+        if count > 1 {
+            self.status_text = tr_fmt("Queued {} jobs", self.lang, &[&count]);
+        } else {
+            self.status_text = tr_fmt("Submitting {}", self.lang, &[&short_id]);
+        }
+    }
+
+    fn render_topbar_tabs(&mut self, ui: &mut egui::Ui) {
+        ui.strong("Anima Studio");
+        ui.separator();
+        ui.selectable_value(
+            &mut self.active_tab,
+            WorkspaceTab::Workflow,
+            tr("Workflow", self.lang),
+        );
+        ui.selectable_value(
+            &mut self.active_tab,
+            WorkspaceTab::Gallery,
+            tr("Gallery", self.lang),
+        );
+        ui.selectable_value(
+            &mut self.active_tab,
+            WorkspaceTab::Quantize,
+            tr("Quantize", self.lang),
+        );
+        ui.selectable_value(
+            &mut self.active_tab,
+            WorkspaceTab::Quality,
+            tr("Quality", self.lang),
+        );
+        ui.separator();
+        ui.monospace(self.renderer_name);
+        ui.separator();
+        ui.label(&self.status_text);
+    }
+
+    fn render_topbar_actions(&mut self, ui: &mut egui::Ui) {
+        let run_btn = ui.add_enabled(
+            !self.is_running,
+            egui::Button::new(tr("Run Workflow", self.lang)),
+        );
+        if run_btn.clicked() {
+            self.submit_workflow();
+        }
+        let cancel_btn =
+            ui.add_enabled(self.is_running, egui::Button::new(tr("Cancel", self.lang)));
+        if cancel_btn.clicked() && self.backend.cancel() {
+            self.status_text = tr("Cancelling...", self.lang).to_string();
+        }
+        ui.add(
+            egui::DragValue::new(&mut self.queue_count)
+                .range(1..=16)
+                .prefix("x"),
+        );
+        egui::ComboBox::from_id_salt("topbar-seed-mode")
+            .width(86.0)
+            .selected_text(self.seed_mode.label(self.lang))
+            .show_ui(ui, |ui| {
+                for mode in [SeedMode::Fixed, SeedMode::Increment, SeedMode::Randomize] {
+                    ui.selectable_value(&mut self.seed_mode, mode, mode.label(self.lang));
+                }
+            });
+        if ui.button(tr("Save / Load", self.lang)).clicked() {
+            self.show_workflow_io = !self.show_workflow_io;
+            if self.show_workflow_io {
+                self.saved_workflows =
+                    workflow_io::list_saved_workflows(std::path::Path::new("workflows"));
+            }
+        }
+        if ui.button(tr("Reset", self.lang)).clicked() {
+            self.reset_workflow();
+        }
+        if ui.button(self.lang.toggle().short_label()).clicked() {
+            self.toggle_language();
+        }
+    }
+
+    fn toggle_language(&mut self) {
+        self.lang = self.lang.toggle();
+        if !self.is_running {
+            self.status_text = tr_fmt(
+                "Ready ({} models, {})",
+                self.lang,
+                &[
+                    &self.backend.models().len(),
+                    &self.backend.models_dir().display(),
+                ],
+            );
         }
     }
 
     fn render_topbar(&mut self, ui: &mut egui::Ui) {
         egui::Panel::top("topbar").show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.strong("Anima Studio");
-                ui.separator();
-                ui.selectable_value(
-                    &mut self.active_tab,
-                    WorkspaceTab::Workflow,
-                    tr("Workflow", self.lang),
-                );
-                ui.selectable_value(
-                    &mut self.active_tab,
-                    WorkspaceTab::Quantize,
-                    tr("Quantize", self.lang),
-                );
-                ui.selectable_value(
-                    &mut self.active_tab,
-                    WorkspaceTab::Quality,
-                    tr("Quality", self.lang),
-                );
-                ui.separator();
-                ui.monospace(self.renderer_name);
-                ui.separator();
-                ui.label(&self.status_text);
-
+                self.render_topbar_tabs(ui);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let run_btn = ui.add_enabled(
-                        !self.is_running,
-                        egui::Button::new(tr("Run Workflow", self.lang)),
-                    );
-                    if run_btn.clicked() {
-                        self.submit_workflow();
-                    }
-                    let cancel_btn =
-                        ui.add_enabled(self.is_running, egui::Button::new(tr("Cancel", self.lang)));
-                    if cancel_btn.clicked() && self.backend.cancel() {
-                        self.status_text = tr("Cancelling...", self.lang).to_string();
-                    }
-                    if ui.button(tr("Reset", self.lang)).clicked() {
-                        self.reset_workflow();
-                    }
-                    if ui.button(self.lang.toggle().short_label()).clicked() {
-                        self.lang = self.lang.toggle();
-                        if !self.is_running {
-                            self.status_text = tr_fmt(
-                                "Ready ({} models, {})",
-                                self.lang,
-                                &[
-                                    &self.backend.models().len(),
-                                    &self.backend.models_dir().display(),
-                                ],
-                            );
-                        }
-                    }
+                    self.render_topbar_actions(ui);
                 });
             });
         });
     }
 
+    fn save_current_workflow(&mut self) {
+        let path = PathBuf::from(self.workflow_path_input.trim());
+        let wf = snarl_to_workflow(&self.snarl, &self.schema_map);
+        match workflow_io::save_workflow_json(&path, &wf) {
+            Ok(()) => {
+                let label = path.display().to_string();
+                self.status_text = tr_fmt("Saved {}", self.lang, &[&label]);
+                self.saved_workflows =
+                    workflow_io::list_saved_workflows(std::path::Path::new("workflows"));
+            }
+            Err(err) => {
+                self.status_text = tr_fmt("Error: {}", self.lang, &[&err]);
+            }
+        }
+    }
+
+    fn open_workflow_path(&mut self, path: &std::path::Path) {
+        match workflow_io::inspect_dropped_file(path) {
+            Ok(DroppedAction::LoadWorkflow(wf, label)) => self.load_workflow(&wf, &label),
+            Ok(DroppedAction::LoadImagePath(img)) => self.set_or_spawn_load_image(&img),
+            Err(err) => {
+                self.status_text = tr_fmt("Error: {}", self.lang, &[&err]);
+            }
+        }
+    }
+
+    fn render_workflow_io_bar(&mut self, ui: &mut egui::Ui) {
+        if !self.show_workflow_io {
+            return;
+        }
+        let lang = self.lang;
+        let mut do_save = false;
+        let mut load_path: Option<PathBuf> = None;
+        let mut close_bar = false;
+        ui.group(|ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(tr("Workflow File:", lang));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.workflow_path_input).desired_width(280.0),
+                );
+                if ui.button(tr("Save JSON", lang)).clicked() {
+                    do_save = true;
+                }
+                if ui.button(tr("Load File", lang)).clicked() {
+                    load_path = Some(PathBuf::from(self.workflow_path_input.trim()));
+                }
+                if let Some(p) = render_recent_workflows_combo(
+                    ui,
+                    &self.saved_workflows,
+                    &mut self.workflow_path_input,
+                    lang,
+                ) {
+                    load_path = Some(p);
+                }
+                if ui.small_button("×").clicked() {
+                    close_bar = true;
+                }
+            });
+        });
+        if close_bar {
+            self.show_workflow_io = false;
+        }
+        if do_save {
+            self.save_current_workflow();
+        }
+        if let Some(path) = load_path {
+            self.open_workflow_path(&path);
+        }
+    }
+
     fn render_sidebar(&mut self, ui: &mut egui::Ui) {
         let mut do_refresh = false;
+        let mut do_unload = false;
         let lang = self.lang;
-        let models = self.backend.models();
+        let backend = &self.backend;
+        let cached_vram_mb = self.cached_vram_mb;
+        let models = backend.models();
         let categories = ordered_model_categories(models);
 
         egui::Panel::left("sidebar")
@@ -324,10 +580,19 @@ impl AnimaDesktopApp {
                     }
                     ui.add_space(8.0);
                     ui.separator();
+                    do_unload = render_hardware_section(ui, backend, cached_vram_mb, lang);
+                    ui.add_space(6.0);
+                    ui.separator();
                     ui.small(tr("Tip: right-click canvas to add nodes", lang));
+                    ui.small(tr("Tip: drop JSON/PNG onto window", lang));
                 });
             });
 
+        if do_unload {
+            self.backend.unload_models();
+            self.cached_vram_mb = self.backend.vram_info_mb();
+            self.status_text = tr("VRAM unloaded", lang).to_string();
+        }
         if do_refresh {
             self.refresh_models();
         }
@@ -337,39 +602,114 @@ impl AnimaDesktopApp {
 impl eframe::App for AnimaDesktopApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.poll_events(ui.ctx());
+        self.handle_dropped_files(ui.ctx());
         self.render_topbar(ui);
         self.render_sidebar(ui);
 
         let mut refresh_from_quant = false;
-        egui::CentralPanel::default().show(ui, |ui| match self.active_tab {
-            WorkspaceTab::Workflow => {
-                let mut viewer = AnimaSnarlViewer {
-                    schemas: &self.schema_map,
-                    schema_list: self.backend.schemas(),
-                    run_states: &self.run_states,
-                    progress: &self.progress,
-                    previews: &self.previews,
-                    next_node_seq: &mut self.next_node_seq,
-                    lang: self.lang,
-                };
-                let snarl_style = build_snarl_style(ui.visuals().dark_mode);
-                SnarlWidget::new()
-                    .id(egui::Id::unique("anima-snarl"))
-                    .style(snarl_style)
-                    .show(&mut self.snarl, &mut viewer, ui);
-            }
-            WorkspaceTab::Quantize => {
-                refresh_from_quant = self.quant_panel.ui(ui, self.backend.models(), self.lang);
-            }
-            WorkspaceTab::Quality => {
-                self.quality_panel
-                    .ui(ui, self.latest_preview_rgb.as_ref(), self.lang);
+        let mut gallery_action: Option<GalleryAction> = None;
+        egui::CentralPanel::default().show(ui, |ui| {
+            self.render_workflow_io_bar(ui);
+            match self.active_tab {
+                WorkspaceTab::Workflow => {
+                    let mut viewer = AnimaSnarlViewer {
+                        schemas: &self.schema_map,
+                        schema_list: self.backend.schemas(),
+                        run_states: &self.run_states,
+                        progress: &self.progress,
+                        previews: &self.previews,
+                        next_node_seq: &mut self.next_node_seq,
+                        lang: self.lang,
+                    };
+                    let snarl_style = build_snarl_style(ui.visuals().dark_mode);
+                    SnarlWidget::new()
+                        .id(egui::Id::unique("anima-snarl"))
+                        .style(snarl_style)
+                        .show(&mut self.snarl, &mut viewer, ui);
+                }
+                WorkspaceTab::Gallery => {
+                    gallery_action = self.gallery_panel.ui(ui, self.lang);
+                }
+                WorkspaceTab::Quantize => {
+                    refresh_from_quant = self.quant_panel.ui(ui, self.backend.models(), self.lang);
+                }
+                WorkspaceTab::Quality => {
+                    self.quality_panel
+                        .ui(ui, self.latest_preview_rgb.as_ref(), self.lang);
+                }
             }
         });
         if refresh_from_quant {
             self.refresh_models();
         }
+        if let Some(action) = gallery_action {
+            match action {
+                GalleryAction::RestoreWorkflow(wf, name) => self.load_workflow(&wf, &name),
+                GalleryAction::SendToQualityRef(path) => {
+                    self.quality_panel.set_reference_file(path);
+                    self.active_tab = WorkspaceTab::Quality;
+                }
+                GalleryAction::SendToQualityCand(path) => {
+                    self.quality_panel.add_candidate_file(path);
+                    self.active_tab = WorkspaceTab::Quality;
+                }
+                GalleryAction::UseAsImg2Img(path) => self.set_or_spawn_load_image(&path),
+            }
+        }
     }
+}
+
+fn render_recent_workflows_combo(
+    ui: &mut egui::Ui,
+    saved_workflows: &[PathBuf],
+    workflow_path_input: &mut String,
+    lang: Language,
+) -> Option<PathBuf> {
+    if saved_workflows.is_empty() {
+        return None;
+    }
+    let mut picked = None;
+    egui::ComboBox::from_id_salt("saved-wf-combo")
+        .width(180.0)
+        .selected_text(tr("Recent Workflows", lang))
+        .show_ui(ui, |ui| {
+            for p in saved_workflows {
+                let name = p.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+                if ui.selectable_label(false, name).clicked() {
+                    *workflow_path_input = p.to_string_lossy().to_string();
+                    picked = Some(p.clone());
+                }
+            }
+        });
+    picked
+}
+
+fn render_hardware_section(
+    ui: &mut egui::Ui,
+    backend: &DesktopBackend,
+    cached_vram_mb: Option<(usize, usize)>,
+    lang: Language,
+) -> bool {
+    ui.strong(tr("Hardware & Memory", lang));
+    let mut strategy = backend.vram_strategy();
+    ui.horizontal(|ui| {
+        ui.label(tr("VRAM:", lang));
+        ui.selectable_value(&mut strategy, VramStrategy::HighVram, "High");
+        ui.selectable_value(&mut strategy, VramStrategy::NormalVram, "Norm");
+        ui.selectable_value(&mut strategy, VramStrategy::LowVram, "Low");
+    });
+    if strategy != backend.vram_strategy() {
+        backend.set_vram_strategy(strategy);
+    }
+    if let Some((used_mb, total_mb)) = cached_vram_mb {
+        let frac = (used_mb as f32 / total_mb.max(1) as f32).clamp(0.0, 1.0);
+        ui.add(egui::ProgressBar::new(frac).text(format!(
+            "{:.1} / {:.1} GiB",
+            used_mb as f32 / 1024.0,
+            total_mb as f32 / 1024.0
+        )));
+    }
+    ui.button(tr("Unload VRAM", lang)).clicked()
 }
 
 fn category_display_name(category: &str, lang: Language) -> &str {

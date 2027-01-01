@@ -1,14 +1,15 @@
+mod encoder;
 mod tiling;
 
 use std::path::Path;
 
 use anima_core::{AutoEncoder, Offloadable, TilingConfig};
-use anyhow::{Result, bail};
+use anyhow::{Context, Result, bail};
 use candle_core::{DType, Device, IndexOp, Tensor};
 use candle_nn::{Conv2d, Conv2dConfig, Module, VarBuilder};
 
 #[derive(Debug, Clone)]
-enum VaeConv2d {
+pub(super) enum VaeConv2d {
     CudnnNhwc {
         weight_nhwc: Tensor,
         bias: Tensor,
@@ -102,7 +103,7 @@ impl VaeConv2d {
 /// Load a 5D `CausalConv3d` weight `[C_out, C_in, kt, kh, kw]` and slice the last
 /// temporal kernel `kt - 1`, which is mathematically identical to `CausalConv3d`
 /// for single-frame (`T = 1`) image decoding with zero causal padding.
-fn load_causal_conv_as_conv2d(
+pub(super) fn load_causal_conv_as_conv2d(
     vb: VarBuilder,
     in_c: usize,
     out_c: usize,
@@ -147,7 +148,7 @@ fn load_conv2d(
 /// Channel-first (or NHWC last-dim) RMS normalization matching `RMS_norm` in `comfy/ldm/wan/vae.py`:
 /// `F.normalize(x, dim=C) * sqrt(C) * gamma`.
 #[derive(Debug, Clone)]
-enum ChannelRmsNorm {
+pub(super) enum ChannelRmsNorm {
     Nhwc { gamma: Tensor },
     Nchw { gamma: Tensor, scale: f64 },
 }
@@ -212,7 +213,7 @@ impl ChannelRmsNorm {
 }
 
 #[derive(Debug, Clone)]
-struct WanResBlock {
+pub(super) struct WanResBlock {
     norm1: ChannelRmsNorm,
     conv1: VaeConv2d,
     norm2: ChannelRmsNorm,
@@ -258,10 +259,10 @@ impl WanResBlock {
 }
 
 #[derive(Debug, Clone)]
-struct WanAttnBlock {
-    norm: ChannelRmsNorm,
-    to_qkv: VaeConv2d,
-    proj: VaeConv2d,
+pub(super) struct WanAttnBlock {
+    pub(super) norm: ChannelRmsNorm,
+    pub(super) to_qkv: VaeConv2d,
+    pub(super) proj: VaeConv2d,
     dim: usize,
     use_nhwc: bool,
 }
@@ -420,6 +421,7 @@ pub struct Wan21VaeDecoder {
     up_14: WanResBlock,
     head_norm: ChannelRmsNorm,
     head_conv: VaeConv2d,
+    encoder: Option<encoder::Wan21VaeEncoder>,
     use_nhwc: bool,
     dtype: DType,
     device: Device,
@@ -436,6 +438,7 @@ impl Wan21VaeDecoder {
         let vb = unsafe { VarBuilder::from_mmaped_safetensors(&[path], dtype, device)? };
         let dec = vb.pp("decoder");
         let ups = dec.pp("upsamples");
+        let encoder = encoder::Wan21VaeEncoder::from_var_builder(&vb).ok();
 
         Ok(Self {
             conv2: load_causal_conv_as_conv2d(vb.pp("conv2"), 16, 16, 1, 0, use_nhwc)?,
@@ -460,6 +463,7 @@ impl Wan21VaeDecoder {
             up_14: WanResBlock::new(96, 96, ups.pp("14"), use_nhwc)?,
             head_norm: ChannelRmsNorm::new(96, dec.pp("head.0"), use_nhwc)?,
             head_conv: load_causal_conv_as_conv2d(dec.pp("head.2"), 96, 3, 3, 1, use_nhwc)?,
+            encoder,
             use_nhwc,
             dtype,
             device: device.clone(),
@@ -607,8 +611,12 @@ impl AutoEncoder for Wan21VaeDecoder {
         8
     }
 
-    fn encode(&self, _image: &Tensor, _tiling: Option<TilingConfig>) -> Result<Tensor> {
-        bail!("Wan21Vae encoder (img2img) is not yet implemented in Phase 2")
+    fn encode(&self, image: &Tensor, tiling: Option<TilingConfig>) -> Result<Tensor> {
+        let enc = self
+            .encoder
+            .as_ref()
+            .context("VAE checkpoint does not contain encoder weights")?;
+        enc.encode_image(image, tiling, &self.device, self.dtype)
     }
 
     fn decode(&self, latent: &Tensor, tiling: Option<TilingConfig>) -> Result<Tensor> {
@@ -679,6 +687,11 @@ impl Offloadable for Wan21VaeDecoder {
             + self.up_14.estimated_bytes()
             + self.head_norm.estimated_bytes()
             + self.head_conv.estimated_bytes()
+            + self
+                .encoder
+                .as_ref()
+                .map(|e| e.estimated_bytes())
+                .unwrap_or(0)
     }
 
     fn is_on_gpu(&self) -> bool {
@@ -710,6 +723,9 @@ impl Offloadable for Wan21VaeDecoder {
         self.up_14.move_to_device(device)?;
         self.head_norm.move_to_device(device)?;
         self.head_conv.move_to_device(device)?;
+        if let Some(enc) = &mut self.encoder {
+            enc.move_to_device(device)?;
+        }
         self.device = device.clone();
         Ok(())
     }

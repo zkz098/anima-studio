@@ -226,13 +226,34 @@ impl UniPcState {
     }
 }
 
-/// Core generic flow-matching solver passing `step_idx` to `eval_v` with deterministic `seed`.
-/// All ODE/SDE state (`x`, `prev_x0`, `noise`) is kept in FP32.
-pub fn integrate_flow_matching_with_seed<V, F>(
+/// Optional inpainting blend state applied after every denoising step:
+/// unmasked (`mask == 0`) regions follow the exact forward-noised `clean` latent.
+pub struct MaskedBlend {
+    pub clean: Tensor,
+    pub noise: Tensor,
+    pub mask: Tensor,
+    pub inv_mask: Tensor,
+}
+
+impl MaskedBlend {
+    pub fn apply(&self, x_next: &Tensor, sigma_next: f32) -> Result<Tensor> {
+        let orig_next = if sigma_next <= 1e-6 {
+            self.clean.clone()
+        } else {
+            let s = sigma_next as f64;
+            ((&self.noise * s)? + (&self.clean * (1.0 - s))?)?
+        };
+        Ok((x_next.broadcast_mul(&self.mask)? + orig_next.broadcast_mul(&self.inv_mask)?)?)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn integrate_flow_matching_inner<V, F>(
     x: Tensor,
     sigmas: &[f32],
     sampler: SamplerKind,
     seed: u64,
+    masked_blend: Option<&MaskedBlend>,
     mut eval_v: V,
     mut on_step: F,
 ) -> Result<Tensor>
@@ -263,7 +284,7 @@ where
             v_raw.to_dtype(DType::F32)?
         };
 
-        x = match sampler {
+        let x_step = match sampler {
             SamplerKind::Euler => (&x + (&v * dt)?)?,
             SamplerKind::EulerAncestral => {
                 step_euler_ancestral(&x, &v, sigma, sigma_next, &mut rng)?
@@ -283,6 +304,10 @@ where
             )?,
             SamplerKind::UniPC => unipc.step(&x, &v, sigma, sigma_next)?,
         };
+        x = match masked_blend {
+            Some(blend) => blend.apply(&x_step, sigma_next)?,
+            None => x_step,
+        };
 
         let elapsed = step_start.elapsed().as_secs_f32().max(1e-6);
         if !on_step(i + 1, total_steps, 1.0 / elapsed, &x) {
@@ -291,6 +316,40 @@ where
     }
 
     Ok(x)
+}
+
+/// Core generic flow-matching solver passing `step_idx` to `eval_v` with deterministic `seed`.
+/// All ODE/SDE state (`x`, `prev_x0`, `noise`) is kept in FP32.
+pub fn integrate_flow_matching_with_seed<V, F>(
+    x: Tensor,
+    sigmas: &[f32],
+    sampler: SamplerKind,
+    seed: u64,
+    eval_v: V,
+    on_step: F,
+) -> Result<Tensor>
+where
+    V: FnMut(&Tensor, f32, usize) -> Result<Tensor>,
+    F: FnMut(usize, usize, f32, &Tensor) -> bool,
+{
+    integrate_flow_matching_inner(x, sigmas, sampler, seed, None, eval_v, on_step)
+}
+
+/// Flow-matching solver with per-step inpainting mask preservation.
+pub fn integrate_flow_matching_masked<V, F>(
+    x: Tensor,
+    sigmas: &[f32],
+    sampler: SamplerKind,
+    seed: u64,
+    blend: &MaskedBlend,
+    eval_v: V,
+    on_step: F,
+) -> Result<Tensor>
+where
+    V: FnMut(&Tensor, f32, usize) -> Result<Tensor>,
+    F: FnMut(usize, usize, f32, &Tensor) -> bool,
+{
+    integrate_flow_matching_inner(x, sigmas, sampler, seed, Some(blend), eval_v, on_step)
 }
 
 /// Core generic flow-matching solver passing `step_idx` to `eval_v`.

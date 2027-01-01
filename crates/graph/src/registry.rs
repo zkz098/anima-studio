@@ -9,6 +9,7 @@ use tokio_util::sync::CancellationToken;
 pub struct ExecutionContext<'a> {
     pub job_id: &'a str,
     pub node_id: &'a str,
+    pub workflow_json: Option<&'a str>,
     pub cancel: &'a CancellationToken,
     pub emit: &'a dyn Fn(ServerEvent),
 }

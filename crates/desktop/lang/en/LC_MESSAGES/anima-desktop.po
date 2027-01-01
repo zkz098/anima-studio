@@ -49,6 +49,9 @@ msgstr "Clear"
 msgid "Custom path"
 msgstr "Custom path"
 
+msgid "Delete"
+msgstr "Delete"
+
 msgid "Delete Node"
 msgstr "Delete Node"
 
@@ -76,8 +79,14 @@ msgstr "Evaluate"
 msgid "Fallback to MXFP8"
 msgstr "Fallback to MXFP8"
 
+msgid "Filter filename..."
+msgstr "Filter filename..."
+
 msgid "Filter layer..."
 msgstr "Filter layer..."
+
+msgid "Fixed"
+msgstr "Fixed"
 
 msgid "Force CPU"
 msgstr "Force CPU"
@@ -85,8 +94,20 @@ msgstr "Force CPU"
 msgid "Format:"
 msgstr "Format:"
 
+msgid "Gallery"
+msgstr "Gallery"
+
+msgid "Gallery ({})"
+msgstr "Gallery ({})"
+
+msgid "Hardware & Memory"
+msgstr "Hardware & Memory"
+
 msgid "Image Quality Inspection"
 msgstr "Image Quality Inspection"
+
+msgid "Increment"
+msgstr "Increment"
 
 msgid "Input path:"
 msgstr "Input path:"
@@ -105,6 +126,15 @@ msgstr "Layer"
 
 msgid "LoRAs"
 msgstr "LoRAs"
+
+msgid "Load File"
+msgstr "Load File"
+
+msgid "Loaded image {}"
+msgstr "Loaded image {}"
+
+msgid "Loaded {}"
+msgstr "Loaded {}"
 
 msgid "MXFP8 patterns:"
 msgstr "MXFP8 patterns:"
@@ -136,6 +166,12 @@ msgstr "NVFP4 SVD64 Hybrid"
 msgid "No models found"
 msgstr "No models found"
 
+msgid "No output images found"
+msgstr "No output images found"
+
+msgid "No preview"
+msgstr "No preview"
+
 msgid "Only blocks.*"
 msgstr "Only blocks.*"
 
@@ -163,6 +199,12 @@ msgstr "Presets:"
 msgid "Quality"
 msgstr "Quality"
 
+msgid "Quality Candidate"
+msgstr "Quality Candidate"
+
+msgid "Quality Reference"
+msgstr "Quality Reference"
+
 msgid "Quantization Report"
 msgstr "Quantization Report"
 
@@ -175,11 +217,20 @@ msgstr "Quantized"
 msgid "Queued {}"
 msgstr "Queued {}"
 
+msgid "Queued {} jobs"
+msgstr "Queued {} jobs"
+
 msgid "Rand"
 msgstr "Rand"
 
+msgid "Randomize"
+msgstr "Randomize"
+
 msgid "Ready ({} models, {})"
 msgstr "Ready ({} models, {})"
+
+msgid "Recent Workflows"
+msgstr "Recent Workflows"
 
 msgid "Reference"
 msgstr "Reference"
@@ -195,6 +246,9 @@ msgstr "Rescan Images"
 
 msgid "Reset"
 msgstr "Reset"
+
+msgid "Restore Workflow"
+msgstr "Restore Workflow"
 
 msgid "Run Workflow"
 msgstr "Run Workflow"
@@ -213,6 +267,12 @@ msgstr "SVD Rank:"
 
 msgid "Sampling {}/{} ({} it/s)"
 msgstr "Sampling {}/{} ({} it/s)"
+
+msgid "Save / Load"
+msgstr "Save / Load"
+
+msgid "Save JSON"
+msgstr "Save JSON"
 
 msgid "Save JSON Report"
 msgstr "Save JSON Report"
@@ -253,17 +313,38 @@ msgstr "Text Encoders"
 msgid "Time (ms)"
 msgstr "Time (ms)"
 
+msgid "Tip: drop JSON/PNG onto window"
+msgstr "Tip: drop JSON/PNG onto window"
+
 msgid "Tip: right-click canvas to add nodes"
 msgstr "Tip: right-click canvas to add nodes"
+
+msgid "Unload VRAM"
+msgstr "Unload VRAM"
 
 msgid "Use Workflow Preview"
 msgstr "Use Workflow Preview"
 
+msgid "Use for Img2Img"
+msgstr "Use for Img2Img"
+
 msgid "VAE"
 msgstr "VAE"
 
+msgid "VRAM unloaded"
+msgstr "VRAM unloaded"
+
+msgid "VRAM:"
+msgstr "VRAM:"
+
 msgid "Workflow"
 msgstr "Workflow"
+
+msgid "Workflow File:"
+msgstr "Workflow File:"
+
+msgid "Workflow only"
+msgstr "Workflow only"
 
 msgid "Workflow reset"
 msgstr "Workflow reset"

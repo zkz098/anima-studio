@@ -259,6 +259,7 @@ mod tests {
             fbcache: None,
             // Very large threshold forces skipping on all eligible steps 1..5
             teacache: Some(crate::anima::TeaCacheConfig::identity(1e6)),
+            ..Default::default()
         };
 
         let out = crate::anima::sample_flow_matching(

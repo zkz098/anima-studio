@@ -197,6 +197,25 @@ impl QualityPanelState {
         }
     }
 
+    pub fn set_reference_file(&mut self, path: PathBuf) {
+        let full = path.to_string_lossy().to_string();
+        self.ref_memory = None;
+        self.ref_path = full;
+        if !self.discovered_images.iter().any(|p| p == &path) {
+            self.discovered_images.push(path);
+        }
+    }
+
+    pub fn add_candidate_file(&mut self, path: PathBuf) {
+        let exists = self
+            .candidates
+            .iter()
+            .any(|c| matches!(c, ImageSource::File(p) if p == &path));
+        if !exists {
+            self.candidates.push(ImageSource::File(path));
+        }
+    }
+
     pub fn ui(&mut self, ui: &mut Ui, latest_preview: Option<&PreviewRgb>, lang: Language) {
         egui::ScrollArea::vertical()
             .id_salt("quality-panel-scroll")

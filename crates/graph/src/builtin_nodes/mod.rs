@@ -1,3 +1,5 @@
+mod image_nodes;
+mod image_schemas;
 mod nodes;
 mod pool;
 
@@ -42,9 +44,18 @@ fn select_device_and_dtype() -> (Device, DType) {
 
 /// Build a `NodeRegistry` populated with the core Anima workflow nodes.
 pub fn build_default_registry(models: &[ModelInfo], models_dir: PathBuf) -> NodeRegistry {
+    build_default_registry_with_pool(models, models_dir).0
+}
+
+/// Build a `NodeRegistry` and return the shared `ModelPool` for runtime VRAM controls.
+pub fn build_default_registry_with_pool(
+    models: &[ModelInfo],
+    models_dir: PathBuf,
+) -> (NodeRegistry, Arc<ModelPool>) {
     let mut reg = NodeRegistry::new();
     let (device, dtype) = select_device_and_dtype();
     let pool = Arc::new(ModelPool::default());
+    let pool_ret = Arc::clone(&pool);
 
     let dit_opts = combo_options(models, "diffusion_models");
     let te_opts = combo_options(models, "text_encoders");
@@ -293,6 +304,17 @@ pub fn build_default_registry(models: &[ModelInfo], models_dir: PathBuf) -> Node
                         default: 1024,
                     }),
                 },
+                PortSchema {
+                    name: "batch_size".into(),
+                    port_type: PortType::Int,
+                    optional: true,
+                    widget: Some(WidgetConfig::IntSlider {
+                        min: 1,
+                        max: 8,
+                        step: 1,
+                        default: 1,
+                    }),
+                },
             ],
             outputs: vec![PortSchema {
                 name: "latent".into(),
@@ -408,6 +430,17 @@ pub fn build_default_registry(models: &[ModelInfo], models_dir: PathBuf) -> Node
                     }),
                 },
                 PortSchema {
+                    name: "denoise".into(),
+                    port_type: PortType::Float,
+                    optional: true,
+                    widget: Some(WidgetConfig::FloatSlider {
+                        min: 0.0,
+                        max: 1.0,
+                        step: 0.05,
+                        default: 1.0,
+                    }),
+                },
+                PortSchema {
                     name: "cfg_end_percent".into(),
                     port_type: PortType::Float,
                     optional: true,
@@ -505,5 +538,7 @@ pub fn build_default_registry(models: &[ModelInfo], models_dir: PathBuf) -> Node
         },
     });
 
-    reg
+    image_schemas::register_image_and_latent_nodes(&mut reg);
+
+    (reg, pool_ret)
 }

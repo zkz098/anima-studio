@@ -230,6 +230,7 @@ fn main() -> Result<()> {
         cfg_end_percent,
         fbcache,
         teacache,
+        ..Default::default()
     };
     let t0 = Instant::now();
     let latent = sample_flow_matching(

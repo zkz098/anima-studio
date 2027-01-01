@@ -3,7 +3,7 @@ use candle_core::{DType, Device, Tensor};
 
 use super::Wan21VaeDecoder;
 
-fn tile_positions(len: usize, tile: usize, stride: usize) -> Vec<usize> {
+pub(super) fn tile_positions(len: usize, tile: usize, stride: usize) -> Vec<usize> {
     let mut positions = Vec::new();
     let mut pos = 0usize;
     loop {
@@ -16,7 +16,12 @@ fn tile_positions(len: usize, tile: usize, stride: usize) -> Vec<usize> {
     positions
 }
 
-fn feather_weights_1d(len: usize, has_start: bool, has_end: bool, feather: usize) -> Vec<f32> {
+pub(super) fn feather_weights_1d(
+    len: usize,
+    has_start: bool,
+    has_end: bool,
+    feather: usize,
+) -> Vec<f32> {
     let f = feather as f32;
     (0..len)
         .map(|d| {
