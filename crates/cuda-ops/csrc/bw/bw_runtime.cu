@@ -124,7 +124,6 @@ extern "C" int anima_cuda_slot_mark_done(int slot, void* compute_stream_ptr) {
 
 extern "C" int anima_cuda_copy_h2d_slot_async(int slot, int wait_slot_event, void* dst_dev, const void* src_host,
                                               size_t bytes) {
-    if (!dst_dev || !src_host || bytes == 0) return 0;
     if (slot < 0 || slot > 1) return -1;
     DeviceState& st = anima_bw_get_state();
     std::lock_guard<std::mutex> lock(st.mu);
@@ -133,6 +132,7 @@ extern "C" int anima_cuda_copy_h2d_slot_async(int slot, int wait_slot_event, voi
         cudaError_t e = cudaStreamWaitEvent(st.copy_stream, st.ev_slot_free[slot], 0);
         if (e != cudaSuccess) return static_cast<int>(e);
     }
+    if (!dst_dev || !src_host || bytes == 0) return 0;
     return static_cast<int>(cudaMemcpyAsync(dst_dev, src_host, bytes, cudaMemcpyHostToDevice, st.copy_stream));
 }
 

@@ -737,6 +737,21 @@ pub fn copy_h2d_slot_async_into(
     src_cpu: &Tensor,
 ) -> Result<()> {
     if src_cpu.elem_count() == 0 {
+        if wait_slot_event {
+            // SAFETY: When `bytes == 0`, `anima_cuda_copy_h2d_slot_async` only enqueues `cudaStreamWaitEvent` on `copy_stream` for `slot`.
+            let rc = unsafe {
+                anima_cuda_copy_h2d_slot_async(
+                    slot as i32,
+                    1,
+                    std::ptr::null_mut(),
+                    std::ptr::null(),
+                    0,
+                )
+            };
+            if rc != 0 {
+                bail!("anima_cuda_copy_h2d_slot_async(wait-only) failed with error code {rc}");
+            }
+        }
         return Ok(());
     }
     let Some((src_ptr, bytes)) = cpu_tensor_host_range(src_cpu) else {

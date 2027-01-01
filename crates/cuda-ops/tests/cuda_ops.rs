@@ -1403,3 +1403,89 @@ fn vae_tile_scatter_add_accuracy() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn bf16_pingpong_slot_sync_with_empty_u8_slab() -> Result<()> {
+    let _nvfp4_guard = lock_nvfp4_test();
+    let dev = Device::new_cuda(0)?;
+    let dim = 2048usize;
+    let rows = 1024usize;
+    let n_blocks = 8usize;
+
+    let empty_u8_cpu = Tensor::zeros((0,), DType::U8, &Device::Cpu)?;
+    let empty_u8_slots = [
+        Tensor::zeros((0,), DType::U8, &dev)?,
+        Tensor::zeros((0,), DType::U8, &dev)?,
+    ];
+    let bf16_slots = [
+        Tensor::zeros((dim * dim,), DType::BF16, &dev)?,
+        Tensor::zeros((dim * dim,), DType::BF16, &dev)?,
+    ];
+
+    let mut cpu_slabs = Vec::with_capacity(n_blocks);
+    let mut pins = Vec::with_capacity(n_blocks);
+    for idx in 0..n_blocks {
+        let val = (idx + 1) as f32;
+        let t = Tensor::full(val, (dim * dim,), &Device::Cpu)?.to_dtype(DType::BF16)?;
+        if let Some(g) = pin_cpu_tensor(&t) {
+            pins.push(g);
+        }
+        cpu_slabs.push(t);
+    }
+
+    let x = Tensor::ones((rows, dim), DType::BF16, &dev)?;
+
+    // Test both wait-only empty u8_slab + bf16_slab(wait=false) and direct bf16_slab(wait=true).
+    for wait_via_empty_u8 in [true, false] {
+        slot_mark_done(0, &dev)?;
+        slot_mark_done(1, &dev)?;
+
+        let prefetch = |block_idx: usize, slot: usize| -> Result<()> {
+            if wait_via_empty_u8 {
+                copy_h2d_slot_async_into(slot, true, &empty_u8_slots[slot], &empty_u8_cpu)?;
+                copy_h2d_slot_async_into(slot, false, &bf16_slots[slot], &cpu_slabs[block_idx])?;
+            } else {
+                copy_h2d_slot_async_into(slot, true, &bf16_slots[slot], &cpu_slabs[block_idx])?;
+            }
+            copy_stream_commit()?;
+            Ok(())
+        };
+
+        prefetch(0, 0)?;
+        copy_stream_wait(&dev)?;
+
+        let mut outputs = Vec::with_capacity(n_blocks);
+        for idx in 0..n_blocks {
+            let slot = idx & 1;
+            if idx + 1 < n_blocks {
+                prefetch(idx + 1, slot ^ 1)?;
+            }
+            let w = bf16_slots[slot].reshape((dim, dim))?;
+            // Issue several matmuls so compute_stream stays busy on `slot` while copy_stream
+            // tries to prefetch `idx + 1` and subsequent blocks into the ping-pong slots.
+            let mut y = x.matmul(&w)?;
+            for _ in 0..3 {
+                y = x.matmul(&w)?;
+            }
+            outputs.push(y);
+            slot_mark_done(slot, &dev)?;
+            if idx + 1 < n_blocks {
+                copy_stream_wait(&dev)?;
+            }
+        }
+        dev.synchronize()?;
+
+        for (idx, y) in outputs.iter().enumerate() {
+            let expected = (dim as f32) * ((idx + 1) as f32);
+            let vals = y.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+            let min_v = vals.iter().copied().fold(f32::INFINITY, f32::min);
+            let max_v = vals.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            assert!(
+                (min_v - expected).abs() < 1e-2 && (max_v - expected).abs() < 1e-2,
+                "slot race detected (wait_via_empty_u8={wait_via_empty_u8}, idx={idx}): expected={expected}, got range=[{min_v}, {max_v}]"
+            );
+        }
+    }
+    drop(pins);
+    Ok(())
+}

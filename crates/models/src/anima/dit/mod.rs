@@ -405,10 +405,18 @@ impl AnimaDiT {
     ) -> Result<Option<DiTBlock>> {
         let direct = match &self.offload_blocks[off_idx] {
             OffloadBlock::Packed(pb) => {
-                anima_cuda_ops::copy_h2d_slot_async_into(slot, true, &slots[slot].0, &pb.u8_slab)?;
+                let has_u8 = pb.u8_slab.elem_count() > 0;
+                if has_u8 {
+                    anima_cuda_ops::copy_h2d_slot_async_into(
+                        slot,
+                        true,
+                        &slots[slot].0,
+                        &pb.u8_slab,
+                    )?;
+                }
                 anima_cuda_ops::copy_h2d_slot_async_into(
                     slot,
-                    false,
+                    !has_u8,
                     &slots[slot].1,
                     &pb.bf16_slab,
                 )?;
