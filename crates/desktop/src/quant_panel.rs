@@ -327,26 +327,64 @@ impl QuantizePanelState {
                 ui.end_row();
 
                 ui.label(tr("Input path:", lang));
-                ui.add_enabled(
-                    !self.is_running,
-                    egui::TextEdit::singleline(&mut self.input_path).desired_width(520.0),
-                );
+                ui.add_enabled_ui(!self.is_running, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.input_path).desired_width(440.0),
+                        );
+                        if ui.button(tr("Browse...", lang)).clicked()
+                            && let Some(p) = crate::file_dialog::pick_file(
+                                &self.input_path,
+                                "Safetensors",
+                                &["safetensors"],
+                            )
+                        {
+                            self.input_path = p;
+                            self.output_path =
+                                suggest_output_path(&self.input_path, self.current_preset());
+                        }
+                    });
+                });
                 ui.end_row();
 
                 ui.label(tr("Output path:", lang));
-                ui.add_enabled(
-                    !self.is_running,
-                    egui::TextEdit::singleline(&mut self.output_path).desired_width(520.0),
-                );
+                ui.add_enabled_ui(!self.is_running, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.output_path).desired_width(440.0),
+                        );
+                        if ui.button(tr("Browse...", lang)).clicked()
+                            && let Some(p) = crate::file_dialog::save_file(
+                                &self.output_path,
+                                "Safetensors",
+                                &["safetensors"],
+                            )
+                        {
+                            self.output_path = p;
+                        }
+                    });
+                });
                 ui.end_row();
 
                 ui.label(tr("Calibration file:", lang));
-                ui.add_enabled(
-                    !self.is_running,
-                    egui::TextEdit::singleline(&mut self.calib_path)
-                        .desired_width(520.0)
-                        .hint_text(tr("Optional calib.safetensors (AWQ/GPTQ)", lang)),
-                );
+                ui.add_enabled_ui(!self.is_running, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.calib_path)
+                                .desired_width(440.0)
+                                .hint_text(tr("Optional calib.safetensors (AWQ/GPTQ)", lang)),
+                        );
+                        if ui.button(tr("Browse...", lang)).clicked()
+                            && let Some(p) = crate::file_dialog::pick_file(
+                                &self.calib_path,
+                                "Safetensors",
+                                &["safetensors"],
+                            )
+                        {
+                            self.calib_path = p;
+                        }
+                    });
+                });
                 ui.end_row();
             });
     }

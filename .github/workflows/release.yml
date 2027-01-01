@@ -179,12 +179,53 @@ jobs:
             Write-Warning "libclang.dll not found at $llvmBin"
           }
 
+      - name: Cache MiSans VF font
+        id: cache-misans
+        uses: actions/cache@v4
+        with:
+          path: C:\misans-font
+          key: misans-vf-font-v1
+
+      - name: Download MiSans VF font
+        if: steps.cache-misans.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ProgressPreference = "SilentlyContinue"
+          $fontDir = "C:\misans-font"
+          $tmpDir = Join-Path $env:RUNNER_TEMP "misans"
+          $zipPath = Join-Path $tmpDir "MiSans.zip"
+          $extractDir = Join-Path $tmpDir "extract"
+          New-Item -ItemType Directory -Force -Path $fontDir, $tmpDir | Out-Null
+
+          $url = "https://hyperos.mi.com/font-download/MiSans.zip"
+          Write-Host "Downloading MiSans archive from $url"
+          curl.exe -fsSL --retry 3 --retry-delay 5 -o $zipPath $url
+          if ($LASTEXITCODE -ne 0) {
+            throw "Failed to download MiSans.zip from $url"
+          }
+          Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+          $vf = Get-ChildItem -Path $extractDir -Recurse -File -Filter "*MiSansVF*.ttf" | Select-Object -First 1
+          if (-not $vf) {
+            $vf = Get-ChildItem -Path $extractDir -Recurse -File -Filter "*VF*.ttf" | Select-Object -First 1
+          }
+          if (-not $vf) {
+            throw "MiSansVF.ttf not found inside MiSans.zip"
+          }
+          Copy-Item -LiteralPath $vf.FullName -Destination (Join-Path $fontDir "MiSansVF.ttf") -Force
+          Remove-Item -Path $tmpDir -Recurse -Force
+
       - name: Build anima-desktop with CUDA
         shell: pwsh
         env:
           ANIMA_CUDA_ARCH: ${{ inputs.cuda_arch || 'sm_120' }}
           CUDARC_CUDA_VERSION: "13040"
+          ANIMA_MISANS_FONT: C:\misans-font\MiSansVF.ttf
         run: |
+          $ErrorActionPreference = "Stop"
+          if (-not (Test-Path -LiteralPath $env:ANIMA_MISANS_FONT -PathType Leaf)) {
+            throw "Expected MiSans VF font missing at $env:ANIMA_MISANS_FONT"
+          }
           if ("${{ inputs.renderer }}" -eq "wgpu") {
             cargo build --release -p anima-desktop --no-default-features --features wgpu,cuda
           } else {

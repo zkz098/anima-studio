@@ -66,12 +66,13 @@ git push origin v0.2.0
 ```
 
 `.github/workflows/release.yml` will:
-1. Build `anima-desktop.exe` with CUDA on `windows-latest`.
-2. Stage both variants via `packaging/scripts/stage-windows-cuda.ps1` (bundled CUDA DLLs in `dist/stage`, and `-SkipCudaDlls` in `dist/stage-nocuda`).
-3. Compile `packaging/inno/anima-studio.iss` twice with Inno Setup (`ISCC.exe`) for both installers.
-4. Sign both installers (`<installer>.hsig`) and generate `latest.hsig.json` containing `windows-x86_64` and `windows-x86_64-nocuda` assets with `sigilup`.
-5. Run `sigilup guard` against `packaging/sigilup-pins.json` for the manifest and both installers.
-6. Publish both installers, their `.hsig` signatures, and `latest.hsig.json` to GitHub Releases.
+1. Download and cache the official `MiSansVF.ttf` font (from Xiaomi's `MiSans.zip`) and embed it directly into `anima-desktop.exe` via `ANIMA_MISANS_FONT` (so both installer variants ship with MiSans VF by default).
+2. Build `anima-desktop.exe` with CUDA on `windows-latest`.
+3. Stage both variants via `packaging/scripts/stage-windows-cuda.ps1` (bundled CUDA DLLs in `dist/stage`, and `-SkipCudaDlls` in `dist/stage-nocuda`).
+4. Compile `packaging/inno/anima-studio.iss` twice with Inno Setup (`ISCC.exe`) for both installers.
+5. Sign both installers (`<installer>.hsig`) and generate `latest.hsig.json` containing `windows-x86_64` and `windows-x86_64-nocuda` assets with `sigilup`.
+6. Run `sigilup guard` against `packaging/sigilup-pins.json` for the manifest and both installers.
+7. Publish both installers, their `.hsig` signatures, and `latest.hsig.json` to GitHub Releases.
 
 You can also trigger the workflow manually with `workflow_dispatch` and specify `tag`, `cuda_version`, `cuda_arch`, `renderer`, and `security_epoch`.
 

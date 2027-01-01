@@ -1,5 +1,6 @@
 mod app;
 mod app_helpers;
+mod file_dialog;
 mod fonts;
 mod gallery_panel;
 mod graph;

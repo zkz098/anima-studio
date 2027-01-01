@@ -19,6 +19,7 @@ pub(crate) static CATALOG: &[Entry] = &[
     Entry { msgid: "Attention Backend (ANIMA_ATTN):", translations: ["注意力后端 (ANIMA_ATTN)：", "Attention Backend (ANIMA_ATTN):"] },
     Entry { msgid: "Auto (Env)", translations: ["自动（环境变量）", "Auto (Env)"] },
     Entry { msgid: "Auto (System)", translations: ["自动（跟随系统）", "Auto (System)"] },
+    Entry { msgid: "Browse...", translations: ["浏览...", "Browse..."] },
     Entry { msgid: "Cache Capacity (ANIMA_CACHE_MAX_ENTRIES):", translations: ["缓存容量 (ANIMA_CACHE_MAX_ENTRIES)：", "Cache Capacity (ANIMA_CACHE_MAX_ENTRIES):"] },
     Entry { msgid: "Calibration Prompts (one per line):", translations: ["校准提示词（每行一条）：", "Calibration Prompts (one per line):"] },
     Entry { msgid: "Calibration file:", translations: ["校准文件：", "Calibration file:"] },

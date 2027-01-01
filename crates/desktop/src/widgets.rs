@@ -28,7 +28,7 @@ pub fn render_widget(ui: &mut Ui, node: &mut UiNode, port: &PortSchema, lang: La
             default,
             placeholder,
         } => {
-            render_text(ui, node, name, default, placeholder.as_deref());
+            render_text(ui, node, name, default, placeholder.as_deref(), lang);
         }
         WidgetConfig::IntSlider {
             min,
@@ -134,6 +134,7 @@ fn render_text(
     name: &str,
     default: &str,
     placeholder: Option<&str>,
+    lang: Language,
 ) {
     let mut text = node
         .params
@@ -145,13 +146,27 @@ fn render_text(
     ui.vertical(|ui| {
         ui.label(name);
         let mut changed = false;
+        let is_image_path = name == "image_path";
+        let width = if is_image_path {
+            WIDGET_WIDTH - 58.0
+        } else {
+            WIDGET_WIDTH
+        };
         ui.horizontal(|ui| {
             ui.add_space(4.0);
-            let mut edit = egui::TextEdit::singleline(&mut text).desired_width(WIDGET_WIDTH);
+            let mut edit = egui::TextEdit::singleline(&mut text).desired_width(width);
             if let Some(hint) = placeholder {
                 edit = edit.hint_text(hint);
             }
             changed = ui.add(edit).changed();
+            if is_image_path
+                && ui.small_button(tr("Browse...", lang)).clicked()
+                && let Some(p) =
+                    crate::file_dialog::pick_file(&text, "Images", &["png", "webp", "jpg", "jpeg"])
+            {
+                text = p;
+                changed = true;
+            }
         });
         if changed {
             node.params.insert(name.to_string(), json!(text));

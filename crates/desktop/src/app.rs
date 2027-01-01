@@ -610,6 +610,15 @@ impl AnimaDesktopApp {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.workflow_path_input).desired_width(280.0),
                 );
+                if ui.button(tr("Browse...", lang)).clicked()
+                    && let Some(p) = crate::file_dialog::pick_file(
+                        &self.workflow_path_input,
+                        "Workflow / Image",
+                        &["json", "png", "webp"],
+                    )
+                {
+                    self.workflow_path_input = p;
+                }
                 if ui.button(tr("Save JSON", lang)).clicked() {
                     do_save = true;
                 }

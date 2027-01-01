@@ -294,6 +294,16 @@ impl QualityPanelState {
             if edit.changed() {
                 self.ref_memory = None;
             }
+            if ui.button(tr("Browse...", lang)).clicked()
+                && let Some(p) = crate::file_dialog::pick_file(
+                    &self.ref_path,
+                    "Images",
+                    &["png", "jpg", "jpeg", "webp"],
+                )
+            {
+                self.ref_path = p;
+                self.ref_memory = None;
+            }
             if let Some((label, rgb, w, h)) = latest_preview
                 && ui.button(tr("Use Workflow Preview", lang)).clicked()
             {
@@ -334,6 +344,15 @@ impl QualityPanelState {
                     .desired_width(260.0)
                     .hint_text(tr("Path to candidate PNG/JPG", lang)),
             );
+            if ui.button(tr("Browse...", lang)).clicked()
+                && let Some(p) = crate::file_dialog::pick_file(
+                    &self.cand_input,
+                    "Images",
+                    &["png", "jpg", "jpeg", "webp"],
+                )
+            {
+                self.cand_input = p;
+            }
             if ui.button(tr("Add Candidate", lang)).clicked() {
                 let p = self.cand_input.trim();
                 if !p.is_empty() {
@@ -355,18 +374,23 @@ impl QualityPanelState {
             }
         });
 
-        if !self.candidates.is_empty() {
-            let mut remove_idx = None;
-            ui.horizontal_wrapped(|ui| {
-                for (i, c) in self.candidates.iter().enumerate() {
-                    if ui.small_button(format!("{} ×", c.label())).clicked() {
-                        remove_idx = Some(i);
-                    }
+        self.render_candidate_chips(ui);
+    }
+
+    fn render_candidate_chips(&mut self, ui: &mut Ui) {
+        if self.candidates.is_empty() {
+            return;
+        }
+        let mut remove_idx = None;
+        ui.horizontal_wrapped(|ui| {
+            for (i, c) in self.candidates.iter().enumerate() {
+                if ui.small_button(format!("{} ×", c.label())).clicked() {
+                    remove_idx = Some(i);
                 }
-            });
-            if let Some(i) = remove_idx {
-                self.candidates.remove(i);
             }
+        });
+        if let Some(i) = remove_idx {
+            self.candidates.remove(i);
         }
     }
 
@@ -378,6 +402,12 @@ impl QualityPanelState {
                     .desired_width(340.0)
                     .hint_text(tr("Optional lpips_alex.safetensors", lang)),
             );
+            if ui.button(tr("Browse...", lang)).clicked()
+                && let Some(p) =
+                    crate::file_dialog::pick_file(&self.lpips_path, "Safetensors", &["safetensors"])
+            {
+                self.lpips_path = p;
+            }
             ui.checkbox(&mut self.force_cpu, tr("Force CPU", lang));
             let eval_btn =
                 ui.add_enabled(!self.is_running, egui::Button::new(tr("Evaluate", lang)));

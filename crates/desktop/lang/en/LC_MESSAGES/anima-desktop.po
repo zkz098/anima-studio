@@ -22,6 +22,9 @@ msgstr "All"
 msgid "Amplified Diff"
 msgstr "Amplified Diff"
 
+msgid "Browse..."
+msgstr "Browse..."
+
 msgid "Calibration Prompts (one per line):"
 msgstr "Calibration Prompts (one per line):"
 

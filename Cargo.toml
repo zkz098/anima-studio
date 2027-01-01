@@ -48,6 +48,7 @@ egui-snarl = "0.14"
 wuff = { version = "0.2", default-features = false, features = ["brotli"] }
 sigilup = { version = "0.1.5", features = ["blocking"] }
 toml = "1.2"
+rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "warn"

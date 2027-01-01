@@ -168,6 +168,14 @@ impl SettingsPanelState {
             ui.label(tr("Models Folder (ANIMA_MODELS_DIR):", lang));
             ui.horizontal(|ui| {
                 ui.add(egui::TextEdit::singleline(&mut self.models_dir_input).desired_width(420.0));
+                if ui.button(tr("Browse...", lang)).clicked()
+                    && let Some(dir) = crate::file_dialog::pick_folder(&self.models_dir_input)
+                {
+                    self.models_dir_input = dir.clone();
+                    settings.paths.models_dir = dir;
+                    action.models_dir_changed = true;
+                    action.save = true;
+                }
                 if ui.button(tr("Apply & Rescan", lang)).clicked() {
                     settings.paths.models_dir = self.models_dir_input.trim().to_string();
                     action.models_dir_changed = true;
@@ -192,6 +200,13 @@ impl SettingsPanelState {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.tokenizer_dir_input).desired_width(420.0),
                 );
+                if ui.button(tr("Browse...", lang)).clicked()
+                    && let Some(dir) = crate::file_dialog::pick_folder(&self.tokenizer_dir_input)
+                {
+                    self.tokenizer_dir_input = dir.clone();
+                    settings.paths.tokenizer_dir = dir;
+                    action.mark_runtime_save();
+                }
                 if ui.button(tr("Apply", lang)).clicked() {
                     settings.paths.tokenizer_dir = self.tokenizer_dir_input.trim().to_string();
                     action.mark_runtime_save();
