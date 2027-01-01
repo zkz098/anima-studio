@@ -23,6 +23,8 @@ pub(super) fn is_quant_meta_key(name: &str) -> bool {
         || name.ends_with(".weight_scale")
         || name.ends_with(".weight_scale_2")
         || name.ends_with(".input_scale")
+        || name.ends_with(".svd_down")
+        || name.ends_with(".svd_up")
 }
 
 /// Returns `(is_mxfp8, scale_2)` for a `.comfy_quant` layer base name.
@@ -142,7 +144,7 @@ fn load_native_blackwell_sequential(
                 Tensor::from_raw_buffer(w_view.data(), DType::U8, w_view.shape(), target_dev)?;
             let scale =
                 Tensor::from_raw_buffer(s_view.data(), DType::U8, s_view.shape(), target_dev)?;
-            let layer = if is_mxfp8 {
+            let mut layer = if is_mxfp8 {
                 LinearLayer::Mxfp8 { weight, scale }
             } else {
                 LinearLayer::Nvfp4 {
@@ -151,6 +153,21 @@ fn load_native_blackwell_sequential(
                     scale_2,
                 }
             };
+            if let (Ok(d_view), Ok(u_view)) = (
+                st.tensor(&format!("{base}.svd_down")),
+                st.tensor(&format!("{base}.svd_up")),
+            ) {
+                let down_t = view_to_tensor(&d_view, target_dev, dtype)?;
+                let up_t = view_to_tensor(&u_view, target_dev, dtype)?;
+                layer = LinearLayer::Bypass {
+                    base: Box::new(layer),
+                    lora: super::lora_bypass::LoraBypass::Dense {
+                        down_t,
+                        up_t,
+                        entries: Vec::new(),
+                    },
+                };
+            }
             quant_store.layers.insert(base.to_string(), layer);
             continue;
         }
@@ -185,6 +202,8 @@ mod cuda_loader {
         Dense,
         QuantWeight,
         QuantScale,
+        SvdDown,
+        SvdUp,
     }
 
     enum WorkItem<'a> {
@@ -207,20 +226,93 @@ mod cuda_loader {
         scale_2: f32,
         weight_gpu: Option<Tensor>,
         scale_gpu: Option<Tensor>,
+        svd_down_gpu: Option<Tensor>,
+        svd_up_gpu: Option<Tensor>,
     }
 
+    fn enqueue_svd_pair<'a>(
+        st: &'a SafeTensors<'a>,
+        base: &str,
+        to_cpu: bool,
+        device: &Device,
+        dtype: DType,
+        work: &mut Vec<WorkItem<'a>>,
+    ) -> Result<(Option<Tensor>, Option<Tensor>)> {
+        let (Ok(d_view), Ok(u_view)) = (
+            st.tensor(&format!("{base}.svd_down")),
+            st.tensor(&format!("{base}.svd_up")),
+        ) else {
+            return Ok((None, None));
+        };
+        let d_dt = st_dtype_to_candle(d_view.dtype())
+            .with_context(|| format!("unsupported svd_down dtype {:?}", d_view.dtype()))?;
+        let u_dt = st_dtype_to_candle(u_view.dtype())
+            .with_context(|| format!("unsupported svd_up dtype {:?}", u_view.dtype()))?;
+        if to_cpu {
+            if d_dt == dtype && u_dt == dtype {
+                work.push(WorkItem::CpuRaw {
+                    kind: CpuKind::SvdDown,
+                    key: base.to_string(),
+                    src: d_view.data(),
+                    shape: d_view.shape().to_vec(),
+                    dtype: d_dt,
+                });
+                work.push(WorkItem::CpuRaw {
+                    kind: CpuKind::SvdUp,
+                    key: base.to_string(),
+                    src: u_view.data(),
+                    shape: u_view.shape().to_vec(),
+                    dtype: u_dt,
+                });
+                return Ok((None, None));
+            }
+            return Ok((
+                Some(view_to_tensor(&d_view, &Device::Cpu, dtype)?),
+                Some(view_to_tensor(&u_view, &Device::Cpu, dtype)?),
+            ));
+        }
+        if d_dt == dtype && u_dt == dtype {
+            let (d_t, d_ptr) = anima_cuda_ops::ParallelUploadPool::alloc_uninit_tensor(
+                dtype,
+                d_view.shape(),
+                device,
+            )?;
+            let (u_t, u_ptr) = anima_cuda_ops::ParallelUploadPool::alloc_uninit_tensor(
+                dtype,
+                u_view.shape(),
+                device,
+            )?;
+            work.push(WorkItem::GpuUpload {
+                dst_ptr: d_ptr,
+                src: d_view.data(),
+            });
+            work.push(WorkItem::GpuUpload {
+                dst_ptr: u_ptr,
+                src: u_view.data(),
+            });
+            return Ok((Some(d_t), Some(u_t)));
+        }
+        Ok((
+            Some(view_to_tensor(&d_view, device, dtype)?),
+            Some(view_to_tensor(&u_view, device, dtype)?),
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn enqueue_quant_tensor<'a>(
         st: &'a SafeTensors<'a>,
         name: &str,
         base: &str,
         to_cpu: bool,
         device: &Device,
+        dtype: DType,
         work: &mut Vec<WorkItem<'a>>,
         pending_quants: &mut Vec<PendingQuant>,
     ) -> Result<()> {
         let (is_mxfp8, scale_2) = parse_quant_format(st, base)?;
         let w_view = st.tensor(name)?;
         let s_view = st.tensor(&format!("{base}.weight_scale"))?;
+        let (svd_down_gpu, svd_up_gpu) = enqueue_svd_pair(st, base, to_cpu, device, dtype, work)?;
 
         if to_cpu {
             work.push(WorkItem::CpuRaw {
@@ -243,6 +335,8 @@ mod cuda_loader {
                 scale_2,
                 weight_gpu: None,
                 scale_gpu: None,
+                svd_down_gpu,
+                svd_up_gpu,
             });
             return Ok(());
         }
@@ -271,6 +365,8 @@ mod cuda_loader {
             scale_2,
             weight_gpu: Some(w_t),
             scale_gpu: Some(s_t),
+            svd_down_gpu,
+            svd_up_gpu,
         });
         Ok(())
     }
@@ -386,6 +482,8 @@ mod cuda_loader {
     ) -> Result<NativeQuantWeights> {
         let mut cpu_q_weights: HashMap<String, Tensor> = HashMap::new();
         let mut cpu_q_scales: HashMap<String, Tensor> = HashMap::new();
+        let mut cpu_svd_down: HashMap<String, Tensor> = HashMap::new();
+        let mut cpu_svd_up: HashMap<String, Tensor> = HashMap::new();
         for (kind, key, t) in cpu_items {
             match kind {
                 CpuKind::Dense => {
@@ -396,6 +494,12 @@ mod cuda_loader {
                 }
                 CpuKind::QuantScale => {
                     cpu_q_scales.insert(key, t);
+                }
+                CpuKind::SvdDown => {
+                    cpu_svd_down.insert(key, t);
+                }
+                CpuKind::SvdUp => {
+                    cpu_svd_up.insert(key, t);
                 }
             }
         }
@@ -414,7 +518,7 @@ mod cuda_loader {
                     (w, s)
                 }
             };
-            let layer = if pq.is_mxfp8 {
+            let mut layer = if pq.is_mxfp8 {
                 LinearLayer::Mxfp8 { weight, scale }
             } else {
                 LinearLayer::Nvfp4 {
@@ -423,6 +527,18 @@ mod cuda_loader {
                     scale_2: pq.scale_2,
                 }
             };
+            let svd_down = pq.svd_down_gpu.or_else(|| cpu_svd_down.remove(&pq.base));
+            let svd_up = pq.svd_up_gpu.or_else(|| cpu_svd_up.remove(&pq.base));
+            if let (Some(down_t), Some(up_t)) = (svd_down, svd_up) {
+                layer = LinearLayer::Bypass {
+                    base: Box::new(layer),
+                    lora: crate::common::quant::lora_bypass::LoraBypass::Dense {
+                        down_t,
+                        up_t,
+                        entries: Vec::new(),
+                    },
+                };
+            }
             quant_store.layers.insert(pq.base, layer);
         }
         Ok(quant_store)
@@ -461,6 +577,7 @@ mod cuda_loader {
                     base,
                     to_cpu,
                     device,
+                    dtype,
                     &mut work,
                     &mut pending_quants,
                 )?;

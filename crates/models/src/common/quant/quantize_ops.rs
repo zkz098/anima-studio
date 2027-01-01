@@ -17,6 +17,10 @@ pub enum ScaleCalibration {
     Amax,
     /// Search discrete scale candidates around `amax` to minimize block reconstruction MSE.
     MseSearch,
+    /// Search discrete scale candidates weighted by activation channel RMS^2 (AWQ-style).
+    AwqMse,
+    /// Block-diagonal Cholesky GPTQ error compensation with AWQ-weighted scale search.
+    Gptq,
 }
 
 impl ScaleCalibration {
@@ -24,6 +28,20 @@ impl ScaleCalibration {
         match self {
             ScaleCalibration::Amax => "amax",
             ScaleCalibration::MseSearch => "mse_search",
+            ScaleCalibration::AwqMse => "awq_mse",
+            ScaleCalibration::Gptq => "gptq",
+        }
+    }
+
+    pub fn from_str_name(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "amax" => Ok(ScaleCalibration::Amax),
+            "mse" | "mse_search" => Ok(ScaleCalibration::MseSearch),
+            "awq" | "awq_mse" => Ok(ScaleCalibration::AwqMse),
+            "gptq" => Ok(ScaleCalibration::Gptq),
+            other => {
+                bail!("unsupported scale calibration '{other}' (expected amax, mse, awq, or gptq)")
+            }
         }
     }
 }
@@ -49,11 +67,11 @@ pub struct Nvfp4QuantizedWeight {
     pub scale_shape: [usize; 2],
 }
 
-struct RowBufs<'a> {
-    w_out: &'a mut [u8],
-    w_stride: usize,
-    s_out: &'a mut [u8],
-    s_stride: usize,
+pub(super) struct RowBufs<'a> {
+    pub(super) w_out: &'a mut [u8],
+    pub(super) w_stride: usize,
+    pub(super) s_out: &'a mut [u8],
+    pub(super) s_stride: usize,
 }
 
 fn num_threads_for(elems: usize) -> usize {
@@ -66,7 +84,7 @@ fn num_threads_for(elems: usize) -> usize {
         .min(16)
 }
 
-fn parallel_quant_rows(
+pub(super) fn parallel_quant_rows(
     weights: &[f32],
     rows: usize,
     cols: usize,

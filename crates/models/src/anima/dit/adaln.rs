@@ -102,6 +102,11 @@ pub(super) enum AdalnModSet {
     },
 }
 
+pub(super) struct AdalnRawAndHiddens {
+    pub(super) raw: (Tensor, Tensor, Tensor),
+    pub(super) hiddens: (Tensor, Tensor, Tensor),
+}
+
 impl AdalnModSet {
     pub(super) fn from_three(
         sa: AdalnLoraModulation,
@@ -165,6 +170,48 @@ impl AdalnModSet {
                 ca.forward_from_silu(emb_silu)?,
                 mlp.forward_from_silu(emb_silu)?,
             )),
+        }
+    }
+
+    pub(super) fn forward_raw_with_hiddens(&self, emb_silu: &Tensor) -> Result<AdalnRawAndHiddens> {
+        match self {
+            Self::FusedL1 {
+                l1,
+                l2_sa,
+                l2_ca,
+                l2_mlp,
+                lora_dim,
+            } => {
+                let h_all = l1.forward(emb_silu)?;
+                let last = h_all.rank() - 1;
+                let ld = *lora_dim;
+                let h_sa = h_all.narrow(last, 0, ld)?.contiguous()?;
+                let h_ca = h_all.narrow(last, ld, ld)?.contiguous()?;
+                let h_mlp = h_all.narrow(last, 2 * ld, ld)?.contiguous()?;
+                let raw = (
+                    l2_sa.forward(&h_sa)?,
+                    l2_ca.forward(&h_ca)?,
+                    l2_mlp.forward(&h_mlp)?,
+                );
+                Ok(AdalnRawAndHiddens {
+                    raw,
+                    hiddens: (h_sa, h_ca, h_mlp),
+                })
+            }
+            Self::Separate { sa, ca, mlp } => {
+                let h_sa = sa.linear_1.forward(emb_silu)?;
+                let h_ca = ca.linear_1.forward(emb_silu)?;
+                let h_mlp = mlp.linear_1.forward(emb_silu)?;
+                let raw = (
+                    sa.linear_2.forward(&h_sa)?,
+                    ca.linear_2.forward(&h_ca)?,
+                    mlp.linear_2.forward(&h_mlp)?,
+                );
+                Ok(AdalnRawAndHiddens {
+                    raw,
+                    hiddens: (h_sa, h_ca, h_mlp),
+                })
+            }
         }
     }
 

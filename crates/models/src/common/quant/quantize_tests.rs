@@ -1,4 +1,6 @@
 use super::*;
+use crate::common::quant::calibrate::{CalibrationDataset, LayerCalibration};
+use crate::common::quant::gptq::quantize_nvfp4_f32_calibrated;
 use crate::common::quant::quantize_ops::{
     ScaleCalibration, compute_weight_quant_metrics, eval_mxfp8_metrics, eval_nvfp4_metrics,
     quantize_mxfp8_f32, quantize_nvfp4_f32, quantize_nvfp4_f32_with_calibration,
@@ -7,7 +9,7 @@ use crate::common::quant::{
     LinearLayer, dequantize_mxfp8, dequantize_nvfp4, load_native_blackwell_weights_ex,
     load_safetensors_with_quant_and_lora,
 };
-use candle_core::{DType, Device};
+use candle_core::{DType, Device, Tensor};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
@@ -249,6 +251,167 @@ fn nvfp4_three_tier_mixed_precision_routing() -> Result<()> {
     assert_eq!(rep2.nvfp4_layers, 2);
     assert_eq!(rep2.mxfp8_layers, 3);
     assert_eq!(rep2.kept_dense_layers, 1);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
+#[test]
+fn calibration_dataset_safetensors_roundtrip() -> Result<()> {
+    let tmp = std::env::temp_dir().join(format!("anima_calib_rt_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp)?;
+    let path = tmp.join("calib.safetensors");
+    let x = Tensor::randn(0.0f32, 1.0, (24, 128), &Device::Cpu)?;
+    let mut ds = CalibrationDataset::new();
+    ds.record_shared(
+        &["blocks.0.self_attn.q_proj", "blocks.0.self_attn.k_proj"],
+        &x,
+    )?;
+    ds.save_safetensors(&path)?;
+
+    let loaded = CalibrationDataset::load_safetensors(&path)?;
+    let orig = ds.lookup("net.blocks.0.self_attn.q_proj").expect("orig");
+    let got = loaded.lookup("net.blocks.0.self_attn.k_proj").expect("got");
+    assert_eq!(orig.in_features, got.in_features);
+    assert_eq!(orig.tile_size, got.tile_size);
+    assert_eq!(orig.n_samples, got.n_samples);
+    for (a, b) in orig.diag_sum_sq.iter().zip(got.diag_sum_sq.iter()) {
+        assert!((a - b).abs() < 1e-3);
+    }
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
+#[test]
+fn gptq_and_awq_reduce_output_error_on_anisotropic_inputs() -> Result<()> {
+    let (n_tok, rows, cols) = (512usize, 64usize, 128usize);
+    let mut rng = StdRng::seed_from_u64(314);
+    // Anisotropic, correlated activation matrix: channels 0..8 have 10x larger amplitude
+    // and strong correlation with channels 8..16 inside each 128-wide tile.
+    let mut x_data = vec![0.0f32; n_tok * cols];
+    for t in 0..n_tok {
+        let common: f32 = rng.random_range(-1.0f32..1.0f32);
+        for c in 0..cols {
+            let noise: f32 = rng.random_range(-0.3f32..0.3f32);
+            let scale = if (c % 16) < 2 { 10.0 } else { 0.4 };
+            x_data[t * cols + c] = if c < 32 {
+                scale * (0.85 * common + 0.15 * noise)
+            } else {
+                scale * noise
+            };
+        }
+    }
+    let x_t = Tensor::from_vec(x_data, (n_tok, cols), &Device::Cpu)?;
+    let cal = LayerCalibration::from_tensor(&x_t)?;
+
+    let w_data = make_normal_like(rows, cols, 271);
+    let w_t = Tensor::from_vec(w_data.clone(), (rows, cols), &Device::Cpu)?;
+    let y_ref = x_t.matmul(&w_t.transpose(0, 1)?)?;
+
+    let out_mse = |mode: ScaleCalibration, c_opt: Option<&LayerCalibration>| -> Result<f32> {
+        let q = quantize_nvfp4_f32_calibrated(&w_data, rows, cols, mode, c_opt)?;
+        let deq = dequantize_nvfp4(
+            &q.weight,
+            &q.scale_blocked,
+            q.scale_2,
+            rows,
+            cols,
+            true,
+            &Device::Cpu,
+            DType::F32,
+        )?;
+        let y_hat = x_t.matmul(&deq.transpose(0, 1)?)?;
+        let mse = (&y_ref - &y_hat)?.sqr()?.mean_all()?.to_scalar::<f32>()?;
+        Ok(mse)
+    };
+
+    let mse_amax = out_mse(ScaleCalibration::Amax, None)?;
+    let mse_mse = out_mse(ScaleCalibration::MseSearch, None)?;
+    let mse_awq = out_mse(ScaleCalibration::AwqMse, Some(&cal))?;
+    let mse_gptq = out_mse(ScaleCalibration::Gptq, Some(&cal))?;
+    assert!(
+        mse_awq <= mse_mse && mse_awq < mse_amax,
+        "expected AWQ <= MSE and < AMAX (amax={mse_amax:.5}, mse={mse_mse:.5}, awq={mse_awq:.5}, gptq={mse_gptq:.5})"
+    );
+    assert!(
+        mse_gptq < mse_awq,
+        "expected GPTQ < AWQ (awq={mse_awq:.5}, gptq={mse_gptq:.5})"
+    );
+    Ok(())
+}
+
+#[test]
+fn svdquant_nvfp4_improves_sqnr_and_loads_as_bypass() -> Result<()> {
+    let tmp = std::env::temp_dir().join(format!("anima_svd_test_{}", std::process::id()));
+    std::fs::create_dir_all(&tmp)?;
+    let src = tmp.join("svd_src.safetensors");
+    let out_plain = tmp.join("svd_plain.safetensors");
+    let out_svd = tmp.join("svd_r16.safetensors");
+
+    let (rows, cols, true_rank) = (128usize, 128usize, 8usize);
+    let mut w_data = make_normal_like(rows, cols, 55);
+    // Add strong rank-8 outlier structure that NVFP4 alone struggles with.
+    let u = Tensor::from_vec(
+        make_normal_like(rows, true_rank, 11),
+        (rows, true_rank),
+        &Device::Cpu,
+    )?;
+    let v = Tensor::from_vec(
+        make_normal_like(true_rank, cols, 22),
+        (true_rank, cols),
+        &Device::Cpu,
+    )?;
+    let lr = (u.matmul(&v)? * 40.0)?.flatten_all()?.to_vec1::<f32>()?;
+    for (dst, s) in w_data.iter_mut().zip(lr.iter()) {
+        *dst += *s;
+    }
+
+    let mut tensors: BTreeMap<String, OutputTensor<'_>> = BTreeMap::new();
+    tensors.insert(
+        "net.blocks.0.mlp.layer1.weight".to_string(),
+        OutputTensor::owned(StDtype::BF16, vec![rows, cols], f32_to_bf16_bytes(&w_data)),
+    );
+    safetensors::tensor::serialize_to_file(tensors, None, &src)?;
+
+    let mut cfg_plain = QuantizeConfig::new(QuantFormat::Nvfp4);
+    cfg_plain.scale_calibration = ScaleCalibration::MseSearch;
+    let rep_plain = quantize_safetensors_file(&src, &out_plain, &cfg_plain)?;
+
+    let mut cfg_svd = cfg_plain.clone();
+    cfg_svd.svd_rank = 16;
+    let rep_svd = quantize_safetensors_file(&src, &out_svd, &cfg_svd)?;
+    assert!(
+        rep_svd.mean_sqnr_db >= rep_plain.mean_sqnr_db + 2.0,
+        "expected SVDQuant r16 to beat plain NVFP4 by >=2.0 dB (plain={:.2}, svd={:.2})",
+        rep_plain.mean_sqnr_db,
+        rep_svd.mean_sqnr_db
+    );
+
+    let (_dg, _dc, qs) =
+        load_native_blackwell_weights_ex(&out_svd, &Device::Cpu, DType::BF16, None)?;
+    let layer = qs
+        .layers
+        .get("net.blocks.0.mlp.layer1")
+        .expect("missing quantized layer");
+    assert!(
+        matches!(
+            layer,
+            LinearLayer::Bypass { base, .. } if matches!(base.as_ref(), LinearLayer::Nvfp4 { .. })
+        ),
+        "expected LinearLayer::Bypass wrapping LinearLayer::Nvfp4"
+    );
+
+    let deq_map =
+        load_safetensors_with_quant_and_lora(&out_svd, "net.", &[], &Device::Cpu, DType::F32)?;
+    let w_hat = deq_map["net.blocks.0.mlp.layer1.weight"]
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+    let (sqnr_deq, _, _) = compute_weight_quant_metrics(&w_data, &w_hat);
+    assert!(
+        (sqnr_deq - rep_svd.mean_sqnr_db).abs() < 0.25,
+        "dequantized SQNR {sqnr_deq:.2} dB should match report {:.2} dB",
+        rep_svd.mean_sqnr_db
+    );
 
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(())

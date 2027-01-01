@@ -681,4 +681,57 @@ impl DiTAttention {
         }
         self.forward_sdpa_fallback(q, ctx, fused_kv, cached_kv, rope, b, sq, sk, scale)
     }
+
+    /// Run attention and return `(output_proj_input, final_output)` for activation calibration.
+    pub(super) fn forward_with_out_proj_input(
+        &self,
+        x: &Tensor,
+        context: Option<&Tensor>,
+        cached_kv: Option<&(Tensor, Tensor)>,
+        rope: Option<&(Tensor, Tensor)>,
+        b_sq: (usize, usize),
+    ) -> Result<(Tensor, Tensor)> {
+        let (b, sq) = b_sq;
+        let sk = cached_kv
+            .map(|(k, _)| k.dims()[1])
+            .or_else(|| context.map(|c| c.dims()[1]))
+            .unwrap_or(sq);
+        let ctx = context.unwrap_or(x);
+        let (q, fused_kv) = self.resolve_q_and_fused_kv(x, None, cached_kv, b, sq, sk)?;
+        let scale = (self.head_dim as f64).powf(-0.5);
+        let inner = self.n_heads * self.head_dim;
+
+        let (k_normed, v_bshd) = if let Some((ck, cv)) = cached_kv
+            && !self.is_self_attn
+        {
+            (ck.clone(), cv.clone())
+        } else {
+            let (k, v) = self.resolve_kv_bshd(ctx, fused_kv, b, sk)?;
+            (apply_rms_norm(&k, &self.k_norm_w, 1e-6)?, v)
+        };
+        let v = v_bshd.transpose(1, 2)?.contiguous()?;
+        let mut q = apply_rms_norm(&q, &self.q_norm_w, 1e-6)?
+            .transpose(1, 2)?
+            .contiguous()?;
+        let mut k = k_normed.transpose(1, 2)?.contiguous()?;
+        if self.is_self_attn
+            && let Some((cos, sin)) = rope
+        {
+            q = apply_split_half_rope(&q, cos, sin)?;
+            k = apply_split_half_rope(&k, cos, sin)?;
+        }
+        let attn_out = if anima_cuda_ops::supports_flash_attn(&q) {
+            anima_cuda_ops::flash_attn_bf16(&q, &k, &v, scale as f32, false)?
+        } else {
+            let attn = (q.matmul(&k.transpose(2, 3)?)? * scale)?;
+            let attn = candle_nn::ops::softmax_last_dim(&attn)?;
+            attn.matmul(&v)?
+        };
+        let proj_in = attn_out
+            .transpose(1, 2)?
+            .contiguous()?
+            .reshape((b, sq, inner))?;
+        let final_out = self.output_proj.forward(&proj_in)?;
+        Ok((proj_in, final_out))
+    }
 }

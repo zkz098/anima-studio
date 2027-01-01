@@ -1,4 +1,6 @@
+mod calibrate;
 mod dequant;
+mod gptq;
 mod linear;
 mod loader;
 mod lora;
@@ -7,13 +9,16 @@ mod lycoris;
 mod quantize;
 mod quantize_ops;
 mod quantize_report;
+mod svdquant;
 
 use candle_core::{DType, Device, Tensor};
 
+pub use self::calibrate::{CalibrationDataset, HESSIAN_TILE, LayerCalibration};
 pub use self::dequant::{
     FP4_E2M1_LUT, dequantize_mxfp8, dequantize_nvfp4, e8m0_to_f32, f32_to_e8m0_scale,
     f32_to_fp4_e2m1, f32_to_fp8_e4m3, fp8_e4m3_to_f32, from_blocked, to_blocked,
 };
+pub use self::gptq::{quantize_mxfp8_f32_calibrated, quantize_nvfp4_f32_calibrated};
 pub use self::linear::{LinearLayer, NativeQuantWeights};
 pub use self::loader::{
     load_native_blackwell_weights, load_native_blackwell_weights_ex, tensor_block_index,
@@ -25,13 +30,14 @@ pub use self::lora::{
 pub use self::lora_bypass::{LoraAdapterEntry, LoraBypass, LoraSigmaGuard, set_active_lora_sigma};
 pub use self::quantize::{
     KeepReason, LayerQuantMetrics, LayerQuantStatus, QuantFormat, QuantizeConfig, QuantizeReport,
-    quantize_safetensors_file,
+    quantize_safetensors_file, quantize_safetensors_file_with_calibration,
 };
 pub use self::quantize_ops::{
     Mxfp8QuantizedWeight, Nvfp4QuantizedWeight, ScaleCalibration, compute_weight_quant_metrics,
     quantize_mxfp8_f32, quantize_mxfp8_f32_with_calibration, quantize_nvfp4_f32,
     quantize_nvfp4_f32_with_calibration,
 };
+pub use self::svdquant::{SvdBranch, decompose_svd_branch};
 
 /// Slab layout metadata for zero-copy typed GPU ping-pong streaming of offloaded DiT blocks.
 #[derive(Debug, Clone)]

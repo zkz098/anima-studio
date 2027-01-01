@@ -428,7 +428,7 @@ pub fn load_safetensors_with_quant_and_lora(
             let w_view = st.tensor(name)?;
             let s_view = st.tensor(&format!("{base}.weight_scale"))?;
             let rows = w_view.shape()[0];
-            let deq = if is_mxfp8 {
+            let mut deq = if is_mxfp8 {
                 let cols = w_view.shape()[1];
                 dequantize_mxfp8(
                     w_view.data(),
@@ -452,6 +452,19 @@ pub fn load_safetensors_with_quant_and_lora(
                     dtype,
                 )?
             };
+            if let (Ok(d_view), Ok(u_view)) = (
+                st.tensor(&format!("{base}.svd_down")),
+                st.tensor(&format!("{base}.svd_up")),
+            ) {
+                let down_t = view_to_tensor(&d_view, device, DType::F32)?;
+                let up_t = view_to_tensor(&u_view, device, DType::F32)?;
+                let lr = down_t
+                    .matmul(&up_t)?
+                    .transpose(0, 1)?
+                    .contiguous()?
+                    .to_dtype(dtype)?;
+                deq = (deq + lr)?;
+            }
             tensors.insert(name.clone(), deq);
             continue;
         }

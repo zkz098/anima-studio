@@ -5,15 +5,20 @@ use std::path::Path;
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
+use candle_core::{DType, Device};
 use memmap2::MmapOptions;
 use safetensors::tensor::TensorView;
 use safetensors::{Dtype as StDtype, SafeTensors, View};
 
+use super::calibrate::{CalibrationDataset, LayerCalibration};
+use super::dequant::dequantize_nvfp4;
+use super::gptq::{quantize_mxfp8_f32_calibrated, quantize_nvfp4_f32_calibrated};
 use super::loader::tensor_block_index;
 use super::quantize_ops::{
-    Mxfp8QuantizedWeight, Nvfp4QuantizedWeight, ScaleCalibration, eval_mxfp8_metrics,
-    eval_nvfp4_metrics, quantize_mxfp8_f32_with_calibration, quantize_nvfp4_f32_with_calibration,
+    Mxfp8QuantizedWeight, Nvfp4QuantizedWeight, ScaleCalibration, compute_weight_quant_metrics,
+    eval_mxfp8_metrics, eval_nvfp4_metrics,
 };
+use super::svdquant::{SvdBranch, decompose_svd_branch};
 
 const DEFAULT_KEEP_PATTERNS: &[&str] = &["x_embedder", "t_embedder", "final_layer", "llm_adapter"];
 
@@ -72,6 +77,8 @@ pub struct QuantizeConfig {
     pub mxfp8_patterns: Vec<String>,
     /// Route the first and last `N` transformer blocks directly to MXFP8 when `format == Nvfp4`.
     pub edge_blocks_mxfp8: usize,
+    /// Optional low-rank BF16 SVDQuant bypass rank for NVFP4 layers (`0` disables SVDQuant).
+    pub svd_rank: usize,
 }
 
 impl QuantizeConfig {
@@ -90,6 +97,7 @@ impl QuantizeConfig {
             fallback_to_mxfp8: false,
             mxfp8_patterns: Vec::new(),
             edge_blocks_mxfp8: 0,
+            svd_rank: 0,
         }
     }
 
@@ -306,7 +314,7 @@ impl View for OutputTensor<'_> {
 
 enum QuantizedEntry {
     Mxfp8(Mxfp8QuantizedWeight),
-    Nvfp4(Nvfp4QuantizedWeight),
+    Nvfp4(Nvfp4QuantizedWeight, Option<Box<SvdBranch>>),
 }
 
 fn quantize_and_eval(
@@ -314,18 +322,46 @@ fn quantize_and_eval(
     rows: usize,
     cols: usize,
     format: QuantFormat,
-    cal: ScaleCalibration,
+    cfg: &QuantizeConfig,
+    calib: Option<&LayerCalibration>,
+    svd_device: &Device,
 ) -> Result<(QuantizedEntry, (f32, f32, f32))> {
+    let cal = cfg.scale_calibration;
     match format {
         QuantFormat::Mxfp8 => {
-            let q = quantize_mxfp8_f32_with_calibration(weights_f32, rows, cols, cal)?;
+            let q = quantize_mxfp8_f32_calibrated(weights_f32, rows, cols, cal, calib)?;
             let metrics = eval_mxfp8_metrics(weights_f32, &q);
             Ok((QuantizedEntry::Mxfp8(q), metrics))
         }
+        QuantFormat::Nvfp4 if cfg.svd_rank > 0 && rows >= 32 && cols >= 32 => {
+            let branch =
+                decompose_svd_branch(weights_f32, rows, cols, cfg.svd_rank, calib, svd_device)?;
+            let q = quantize_nvfp4_f32_calibrated(&branch.residual_f32, rows, cols, cal, calib)?;
+            let deq_r = dequantize_nvfp4(
+                &q.weight,
+                &q.scale_blocked,
+                q.scale_2,
+                rows,
+                cols,
+                true,
+                &Device::Cpu,
+                DType::F32,
+            )?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+            let combined: Vec<f32> = branch
+                .approx_f32
+                .iter()
+                .zip(deq_r.iter())
+                .map(|(a, r)| a + r)
+                .collect();
+            let metrics = compute_weight_quant_metrics(weights_f32, &combined);
+            Ok((QuantizedEntry::Nvfp4(q, Some(Box::new(branch))), metrics))
+        }
         QuantFormat::Nvfp4 => {
-            let q = quantize_nvfp4_f32_with_calibration(weights_f32, rows, cols, cal)?;
+            let q = quantize_nvfp4_f32_calibrated(weights_f32, rows, cols, cal, calib)?;
             let metrics = eval_nvfp4_metrics(weights_f32, &q);
-            Ok((QuantizedEntry::Nvfp4(q), metrics))
+            Ok((QuantizedEntry::Nvfp4(q, None), metrics))
         }
     }
 }
@@ -354,10 +390,10 @@ fn emit_quantized_tensors(
             );
             bytes
         }
-        QuantizedEntry::Nvfp4(q) => {
+        QuantizedEntry::Nvfp4(q, svd_opt) => {
             let cq = br#"{"format":"nvfp4"}"#.to_vec();
             let s2 = q.scale_2.to_le_bytes().to_vec();
-            let bytes = q.weight.len() + q.scale_blocked.len() + s2.len() + cq.len();
+            let mut bytes = q.weight.len() + q.scale_blocked.len() + s2.len() + cq.len();
             out_tensors.insert(
                 name.to_string(),
                 OutputTensor::owned(StDtype::U8, vec![q.rows, q.cols / 2], q.weight),
@@ -374,6 +410,17 @@ fn emit_quantized_tensors(
                 format!("{base}.comfy_quant"),
                 OutputTensor::owned(StDtype::U8, vec![cq.len()], cq),
             );
+            if let Some(svd) = svd_opt {
+                bytes += svd.down_t_bf16.len() + svd.up_t_bf16.len();
+                out_tensors.insert(
+                    format!("{base}.svd_down"),
+                    OutputTensor::owned(StDtype::BF16, vec![svd.in_dim, svd.rank], svd.down_t_bf16),
+                );
+                out_tensors.insert(
+                    format!("{base}.svd_up"),
+                    OutputTensor::owned(StDtype::BF16, vec![svd.rank, svd.out_dim], svd.up_t_bf16),
+                );
+            }
             bytes
         }
     }
@@ -507,9 +554,11 @@ fn quantize_with_fallback(
     cols: usize,
     initial_fmt: QuantFormat,
     cfg: &QuantizeConfig,
+    calib: Option<&LayerCalibration>,
+    svd_device: &Device,
 ) -> Result<QuantChoice> {
     let (entry, metrics) =
-        quantize_and_eval(weights_f32, rows, cols, initial_fmt, cfg.scale_calibration)?;
+        quantize_and_eval(weights_f32, rows, cols, initial_fmt, cfg, calib, svd_device)?;
     let Some(min_sqnr) = cfg.min_sqnr_db else {
         return Ok((Some((entry, initial_fmt)), metrics));
     };
@@ -522,7 +571,9 @@ fn quantize_with_fallback(
             rows,
             cols,
             QuantFormat::Mxfp8,
-            cfg.scale_calibration,
+            cfg,
+            calib,
+            svd_device,
         )?;
         return if m8_metrics.0 >= min_sqnr {
             Ok((Some((m8_entry, QuantFormat::Mxfp8)), m8_metrics))
@@ -531,6 +582,18 @@ fn quantize_with_fallback(
         };
     }
     Ok((None, metrics))
+}
+
+fn select_svd_device(svd_rank: usize) -> Device {
+    #[cfg(feature = "cuda")]
+    if svd_rank > 0
+        && anima_cuda_ops::cuda_available()
+        && let Ok(dev) = Device::new_cuda(0)
+    {
+        return dev;
+    }
+    let _ = svd_rank;
+    Device::Cpu
 }
 
 fn write_quantized_file(
@@ -549,10 +612,11 @@ fn write_quantized_file(
     metadata.insert(
         "quantization_config".to_string(),
         format!(
-            "{{\"format\":\"{}\",\"block_size\":{},\"scale_calibration\":\"{}\",\"mxfp8_layers\":{},\"nvfp4_layers\":{},\"quantizer\":\"anima-studio\",\"version\":\"{}\"}}",
+            "{{\"format\":\"{}\",\"block_size\":{},\"scale_calibration\":\"{}\",\"svd_rank\":{},\"mxfp8_layers\":{},\"nvfp4_layers\":{},\"quantizer\":\"anima-studio\",\"version\":\"{}\"}}",
             cfg.format.as_str(),
             cfg.format.block_size(),
             cfg.scale_calibration.as_str(),
+            cfg.svd_rank,
             mxfp8_layers,
             nvfp4_layers,
             env!("CARGO_PKG_VERSION")
@@ -574,6 +638,16 @@ pub fn quantize_safetensors_file(
     output: &Path,
     cfg: &QuantizeConfig,
 ) -> Result<QuantizeReport> {
+    quantize_safetensors_file_with_calibration(input, output, cfg, None)
+}
+
+/// Quantize a safetensors checkpoint file using optional activation calibration statistics.
+pub fn quantize_safetensors_file_with_calibration(
+    input: &Path,
+    output: &Path,
+    cfg: &QuantizeConfig,
+    calibration: Option<&CalibrationDataset>,
+) -> Result<QuantizeReport> {
     let t0 = Instant::now();
     let file =
         File::open(input).with_context(|| format!("failed to open input {}", input.display()))?;
@@ -594,6 +668,7 @@ pub fn quantize_safetensors_file(
 
     let mut out_tensors: BTreeMap<String, OutputTensor<'_>> = BTreeMap::new();
     let mut stats = QuantStats::new();
+    let svd_device = select_svd_device(cfg.svd_rank);
 
     for name in &names {
         let view = st.tensor(name)?;
@@ -610,7 +685,16 @@ pub fn quantize_safetensors_file(
             };
 
         let weights_f32 = view_to_f32_vec(&view)?;
-        let (choice, metrics) = quantize_with_fallback(&weights_f32, rows, cols, initial_fmt, cfg)?;
+        let layer_calib = calibration.and_then(|ds| ds.lookup(&base));
+        let (choice, metrics) = quantize_with_fallback(
+            &weights_f32,
+            rows,
+            cols,
+            initial_fmt,
+            cfg,
+            layer_calib,
+            &svd_device,
+        )?;
         let Some((entry, final_fmt)) = choice else {
             stats.record_kept(
                 &mut out_tensors,

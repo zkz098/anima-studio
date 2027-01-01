@@ -1,6 +1,7 @@
 mod adaln;
 mod attention;
 mod block;
+mod calibrate;
 mod final_layer;
 mod loader;
 mod offload;

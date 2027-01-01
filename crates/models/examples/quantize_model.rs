@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 
 use anima_models::common::{
-    LayerQuantStatus, QuantFormat, QuantizeConfig, QuantizeReport, ScaleCalibration,
-    quantize_safetensors_file,
+    CalibrationDataset, LayerQuantStatus, QuantFormat, QuantizeConfig, QuantizeReport,
+    ScaleCalibration, quantize_safetensors_file_with_calibration,
 };
 use anyhow::{Context, Result, bail};
 
@@ -25,6 +25,7 @@ struct CliArgs {
     input: PathBuf,
     output: PathBuf,
     cfg: QuantizeConfig,
+    calib_path: Option<PathBuf>,
     top_worst: usize,
     report_json: Option<PathBuf>,
 }
@@ -47,8 +48,8 @@ fn parse_cli(args: &[String]) -> Result<CliArgs> {
     let Some(input_str) = parse_arg(args, "--input") else {
         bail!(
             "usage: quantize_model --input <in.safetensors> --output <out.safetensors> \
-             [--format mxfp8|nvfp4] [--mixed-preset anima] [--mse-search] \
-             [--min-sqnr <dB>] [--fallback-mxfp8] [--skip-adaln] \
+             [--format mxfp8|nvfp4] [--mixed-preset anima] [--cal amax|mse|awq|gptq] [--mse-search] \
+             [--calib <calib.safetensors>] [--svd-rank <R>] [--min-sqnr <dB>] [--fallback-mxfp8] [--skip-adaln] \
              [--mxfp8-layer <pattern> ...] [--edge-blocks-mxfp8 <N>] \
              [--keep <pattern> ...] [--all-linear] [--top-worst <N>] [--report-json <report.json>]"
         );
@@ -60,6 +61,9 @@ fn parse_cli(args: &[String]) -> Result<CliArgs> {
     if args.iter().any(|a| a == "--mse-search") {
         cfg.scale_calibration = ScaleCalibration::MseSearch;
     }
+    if let Some(cal_s) = parse_arg(args, "--cal") {
+        cfg.scale_calibration = ScaleCalibration::from_str_name(&cal_s)?;
+    }
     cfg.fallback_to_mxfp8 |= args.iter().any(|a| a == "--fallback-mxfp8");
     cfg.only_blocks &= !args.iter().any(|a| a == "--all-linear");
     cfg.skip_adaln |= args.iter().any(|a| a == "--skip-adaln");
@@ -70,6 +74,11 @@ fn parse_cli(args: &[String]) -> Result<CliArgs> {
         cfg.edge_blocks_mxfp8 = s
             .parse::<usize>()
             .with_context(|| format!("invalid --edge-blocks-mxfp8 value: {s}"))?;
+    }
+    if let Some(s) = parse_arg(args, "--svd-rank") {
+        cfg.svd_rank = s
+            .parse::<usize>()
+            .with_context(|| format!("invalid --svd-rank value: {s}"))?;
     }
     if let Some(s) = parse_arg(args, "--min-sqnr") {
         cfg.min_sqnr_db = Some(
@@ -87,6 +96,7 @@ fn parse_cli(args: &[String]) -> Result<CliArgs> {
         input: PathBuf::from(input_str),
         output: PathBuf::from(output_str),
         cfg,
+        calib_path: parse_arg(args, "--calib").map(PathBuf::from),
         top_worst,
         report_json: parse_arg(args, "--report-json").map(PathBuf::from),
     })
@@ -163,16 +173,29 @@ fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let cli = parse_cli(&args)?;
     println!(
-        "quantizing {} -> {} (format={}, cal={}, fallback_mxfp8={}, edge_mxfp8={}, min_sqnr={:?})",
+        "quantizing {} -> {} (format={}, cal={}, svd_rank={}, fallback_mxfp8={}, edge_mxfp8={}, min_sqnr={:?})",
         cli.input.display(),
         cli.output.display(),
         cli.cfg.format.as_str(),
         cli.cfg.scale_calibration.as_str(),
+        cli.cfg.svd_rank,
         cli.cfg.fallback_to_mxfp8,
         cli.cfg.edge_blocks_mxfp8,
         cli.cfg.min_sqnr_db
     );
-    let report = quantize_safetensors_file(&cli.input, &cli.output, &cli.cfg)?;
+    let calib = match cli.calib_path {
+        Some(ref p) => {
+            println!("loading calibration stats: {}", p.display());
+            Some(CalibrationDataset::load_safetensors(p)?)
+        }
+        None => None,
+    };
+    let report = quantize_safetensors_file_with_calibration(
+        &cli.input,
+        &cli.output,
+        &cli.cfg,
+        calib.as_ref(),
+    )?;
     print_report(&report, cli.top_worst);
     if let Some(path) = cli.report_json {
         if let Some(parent) = path.parent()
