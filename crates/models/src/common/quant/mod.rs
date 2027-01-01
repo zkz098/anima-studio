@@ -37,7 +37,7 @@ pub use self::quantize_ops::{
     quantize_mxfp8_f32, quantize_mxfp8_f32_with_calibration, quantize_nvfp4_f32,
     quantize_nvfp4_f32_with_calibration,
 };
-pub use self::svdquant::{SvdBranch, decompose_svd_branch};
+pub use self::svdquant::{SvdBranch, decompose_svd_alternating_nvfp4, decompose_svd_branch};
 
 /// Slab layout metadata for zero-copy typed GPU ping-pong streaming of offloaded DiT blocks.
 #[derive(Debug, Clone)]

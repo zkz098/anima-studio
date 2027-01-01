@@ -5,20 +5,19 @@ use std::path::Path;
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail};
-use candle_core::{DType, Device};
+use candle_core::Device;
 use memmap2::MmapOptions;
 use safetensors::tensor::TensorView;
 use safetensors::{Dtype as StDtype, SafeTensors, View};
 
 use super::calibrate::{CalibrationDataset, LayerCalibration};
-use super::dequant::dequantize_nvfp4;
 use super::gptq::{quantize_mxfp8_f32_calibrated, quantize_nvfp4_f32_calibrated};
 use super::loader::tensor_block_index;
 use super::quantize_ops::{
-    Mxfp8QuantizedWeight, Nvfp4QuantizedWeight, ScaleCalibration, compute_weight_quant_metrics,
-    eval_mxfp8_metrics, eval_nvfp4_metrics,
+    Mxfp8QuantizedWeight, Nvfp4QuantizedWeight, ScaleCalibration, eval_mxfp8_metrics,
+    eval_nvfp4_metrics,
 };
-use super::svdquant::{SvdBranch, decompose_svd_branch};
+use super::svdquant::{SvdBranch, decompose_svd_alternating_nvfp4};
 
 const DEFAULT_KEEP_PATTERNS: &[&str] = &["x_embedder", "t_embedder", "final_layer", "llm_adapter"];
 
@@ -79,6 +78,8 @@ pub struct QuantizeConfig {
     pub edge_blocks_mxfp8: usize,
     /// Optional low-rank BF16 SVDQuant bypass rank for NVFP4 layers (`0` disables SVDQuant).
     pub svd_rank: usize,
+    /// Number of alternating SVD-NVFP4 residual refinement iterations (when `svd_rank > 0`).
+    pub svd_iters: usize,
 }
 
 impl QuantizeConfig {
@@ -98,6 +99,7 @@ impl QuantizeConfig {
             mxfp8_patterns: Vec::new(),
             edge_blocks_mxfp8: 0,
             svd_rank: 0,
+            svd_iters: 3,
         }
     }
 
@@ -334,28 +336,16 @@ fn quantize_and_eval(
             Ok((QuantizedEntry::Mxfp8(q), metrics))
         }
         QuantFormat::Nvfp4 if cfg.svd_rank > 0 && rows >= 32 && cols >= 32 => {
-            let branch =
-                decompose_svd_branch(weights_f32, rows, cols, cfg.svd_rank, calib, svd_device)?;
-            let q = quantize_nvfp4_f32_calibrated(&branch.residual_f32, rows, cols, cal, calib)?;
-            let deq_r = dequantize_nvfp4(
-                &q.weight,
-                &q.scale_blocked,
-                q.scale_2,
+            let (q, branch, metrics) = decompose_svd_alternating_nvfp4(
+                weights_f32,
                 rows,
                 cols,
-                true,
-                &Device::Cpu,
-                DType::F32,
-            )?
-            .flatten_all()?
-            .to_vec1::<f32>()?;
-            let combined: Vec<f32> = branch
-                .approx_f32
-                .iter()
-                .zip(deq_r.iter())
-                .map(|(a, r)| a + r)
-                .collect();
-            let metrics = compute_weight_quant_metrics(weights_f32, &combined);
+                cfg.svd_rank,
+                cfg.svd_iters,
+                cal,
+                calib,
+                svd_device,
+            )?;
             Ok((QuantizedEntry::Nvfp4(q, Some(Box::new(branch))), metrics))
         }
         QuantFormat::Nvfp4 => {
@@ -612,11 +602,12 @@ fn write_quantized_file(
     metadata.insert(
         "quantization_config".to_string(),
         format!(
-            "{{\"format\":\"{}\",\"block_size\":{},\"scale_calibration\":\"{}\",\"svd_rank\":{},\"mxfp8_layers\":{},\"nvfp4_layers\":{},\"quantizer\":\"anima-studio\",\"version\":\"{}\"}}",
+            "{{\"format\":\"{}\",\"block_size\":{},\"scale_calibration\":\"{}\",\"svd_rank\":{},\"svd_iters\":{},\"mxfp8_layers\":{},\"nvfp4_layers\":{},\"quantizer\":\"anima-studio\",\"version\":\"{}\"}}",
             cfg.format.as_str(),
             cfg.format.block_size(),
             cfg.scale_calibration.as_str(),
             cfg.svd_rank,
+            cfg.svd_iters,
             mxfp8_layers,
             nvfp4_layers,
             env!("CARGO_PKG_VERSION")

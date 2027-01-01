@@ -4,6 +4,9 @@ use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
 use super::calibrate::LayerCalibration;
+use super::dequant::dequantize_nvfp4;
+use super::gptq::{cholesky_lower, invert_lower, quantize_nvfp4_f32_calibrated};
+use super::quantize_ops::{Nvfp4QuantizedWeight, ScaleCalibration, compute_weight_quant_metrics};
 
 /// Low-rank BF16 SVD branch paired with a quantized residual weight matrix.
 #[derive(Debug, Clone)]
@@ -117,6 +120,52 @@ fn jacobi_eigen_desc(src: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
     (eigvals, eigvecs)
 }
 
+fn cholesky_qr_cols(mat: &Tensor) -> Result<Option<Tensor>> {
+    let (_m, l) = mat.dims2()?;
+    let gram_cpu = mat
+        .transpose(0, 1)?
+        .contiguous()?
+        .matmul(mat)?
+        .flatten_all()?
+        .to_device(&Device::Cpu)?
+        .to_vec1::<f32>()?;
+    let mut gram = vec![0.0f64; l * l];
+    let mut mean_diag = 0.0f64;
+    for i in 0..l {
+        for j in 0..l {
+            gram[i * l + j] = 0.5 * (gram_cpu[i * l + j] as f64 + gram_cpu[j * l + i] as f64);
+        }
+        mean_diag += gram[i * l + i].max(0.0);
+    }
+    mean_diag /= l.max(1) as f64;
+    if mean_diag <= 1e-18 || !mean_diag.is_finite() {
+        return Ok(None);
+    }
+    let jitter = 1e-10 * mean_diag;
+    for i in 0..l {
+        gram[i * l + i] += jitter;
+    }
+    let Some(chol) = cholesky_lower(&gram, l) else {
+        return Ok(None);
+    };
+    let l_inv = invert_lower(&chol, l);
+    let mut r_inv = vec![0.0f32; l * l];
+    for i in 0..l {
+        for j in i..l {
+            r_inv[i * l + j] = l_inv[j * l + i] as f32;
+        }
+    }
+    let r_inv_t = Tensor::from_vec(r_inv, (l, l), mat.device())?;
+    Ok(Some(mat.matmul(&r_inv_t)?))
+}
+
+fn fast_orthonormalize_cols(mat: &Tensor) -> Result<Tensor> {
+    if let Some(q) = cholesky_qr_cols(mat)? {
+        return Ok(q);
+    }
+    orthonormalize_cols(mat)
+}
+
 fn orthonormalize_cols(mat: &Tensor) -> Result<Tensor> {
     let (_m, l) = mat.dims2()?;
     let mut cols: Vec<Tensor> = Vec::with_capacity(l);
@@ -202,10 +251,10 @@ pub fn decompose_svd_branch(
         0x51D_A110 ^ ((rows as u64) << 16) ^ cols as u64,
         device,
     )?;
-    let mut q = orthonormalize_cols(&w_s.matmul(&omega)?)?;
+    let mut q = fast_orthonormalize_cols(&w_s.matmul(&omega)?)?;
     for _ in 0..2 {
-        let z = orthonormalize_cols(&w_s_t.matmul(&q)?)?;
-        q = orthonormalize_cols(&w_s.matmul(&z)?)?;
+        let z = fast_orthonormalize_cols(&w_s_t.matmul(&q)?)?;
+        q = fast_orthonormalize_cols(&w_s.matmul(&z)?)?;
     }
 
     let b = q.transpose(0, 1)?.contiguous()?.matmul(&w_s)?; // [l, cols]
@@ -271,4 +320,75 @@ pub fn decompose_svd_branch(
         in_dim: cols,
         out_dim: rows,
     })
+}
+
+fn eval_svd_nvfp4_combo(
+    weights_f32: &[f32],
+    branch: &SvdBranch,
+    q: &Nvfp4QuantizedWeight,
+) -> Result<(Vec<f32>, (f32, f32, f32))> {
+    let deq_r = dequantize_nvfp4(
+        &q.weight,
+        &q.scale_blocked,
+        q.scale_2,
+        q.rows,
+        q.cols,
+        true,
+        &Device::Cpu,
+        DType::F32,
+    )?
+    .flatten_all()?
+    .to_vec1::<f32>()?;
+    let combined: Vec<f32> = branch
+        .approx_f32
+        .iter()
+        .zip(deq_r.iter())
+        .map(|(a, r)| a + r)
+        .collect();
+    let metrics = compute_weight_quant_metrics(weights_f32, &combined);
+    Ok((deq_r, metrics))
+}
+
+/// Alternating residual SVDQuant-NVFP4 decomposition minimizing `||W - (W_lr + Q(R))||_2`.
+/// Tracks the best iteration so reconstruction SQNR is monotonically non-decreasing.
+#[allow(clippy::too_many_arguments)]
+pub fn decompose_svd_alternating_nvfp4(
+    weights_f32: &[f32],
+    rows: usize,
+    cols: usize,
+    rank: usize,
+    iters: usize,
+    cal: ScaleCalibration,
+    calib: Option<&LayerCalibration>,
+    device: &Device,
+) -> Result<(Nvfp4QuantizedWeight, SvdBranch, (f32, f32, f32))> {
+    let n_iters = iters.max(1);
+    let mut best_branch = decompose_svd_branch(weights_f32, rows, cols, rank, calib, device)?;
+    let mut best_q =
+        quantize_nvfp4_f32_calibrated(&best_branch.residual_f32, rows, cols, cal, calib)?;
+    let (mut cur_deq_r, mut best_metrics) =
+        eval_svd_nvfp4_combo(weights_f32, &best_branch, &best_q)?;
+
+    for _iter in 1..n_iters {
+        let target_lr: Vec<f32> = weights_f32
+            .iter()
+            .zip(cur_deq_r.iter())
+            .map(|(w, rq)| w - rq)
+            .collect();
+        let branch = decompose_svd_branch(&target_lr, rows, cols, rank, calib, device)?;
+        let residual: Vec<f32> = weights_f32
+            .iter()
+            .zip(branch.approx_f32.iter())
+            .map(|(w, a)| w - a)
+            .collect();
+        let q = quantize_nvfp4_f32_calibrated(&residual, rows, cols, cal, calib)?;
+        let (deq_r, metrics) = eval_svd_nvfp4_combo(weights_f32, &branch, &q)?;
+        cur_deq_r = deq_r;
+        if metrics.0 > best_metrics.0 {
+            best_branch = branch;
+            best_q = q;
+            best_metrics = metrics;
+        }
+    }
+    Ok((best_q, best_branch, best_metrics))
 }

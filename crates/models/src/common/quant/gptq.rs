@@ -11,7 +11,7 @@ use super::quantize_ops::{
     quantize_nvfp4_f32_with_calibration,
 };
 
-fn cholesky_lower(mat: &[f64], n: usize) -> Option<Vec<f64>> {
+pub(super) fn cholesky_lower(mat: &[f64], n: usize) -> Option<Vec<f64>> {
     let mut l = vec![0.0f64; n * n];
     for i in 0..n {
         for j in 0..=i {
@@ -32,7 +32,7 @@ fn cholesky_lower(mat: &[f64], n: usize) -> Option<Vec<f64>> {
     Some(l)
 }
 
-fn invert_lower(l: &[f64], n: usize) -> Vec<f64> {
+pub(super) fn invert_lower(l: &[f64], n: usize) -> Vec<f64> {
     let mut inv = vec![0.0f64; n * n];
     for i in 0..n {
         inv[i * n + i] = 1.0 / l[i * n + i];

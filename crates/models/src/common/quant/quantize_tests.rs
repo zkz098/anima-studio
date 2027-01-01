@@ -5,6 +5,7 @@ use crate::common::quant::quantize_ops::{
     ScaleCalibration, compute_weight_quant_metrics, eval_mxfp8_metrics, eval_nvfp4_metrics,
     quantize_mxfp8_f32, quantize_nvfp4_f32, quantize_nvfp4_f32_with_calibration,
 };
+use crate::common::quant::svdquant::decompose_svd_alternating_nvfp4;
 use crate::common::quant::{
     LinearLayer, dequantize_mxfp8, dequantize_nvfp4, load_native_blackwell_weights_ex,
     load_safetensors_with_quant_and_lora,
@@ -414,5 +415,48 @@ fn svdquant_nvfp4_improves_sqnr_and_loads_as_bypass() -> Result<()> {
     );
 
     let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}
+
+#[test]
+fn alternating_svdquant_improves_over_single_shot() -> Result<()> {
+    let (rows, cols) = (128usize, 128usize);
+    let mut w_data = make_normal_like(rows, cols, 123);
+    for group in w_data.as_chunks_mut::<16>().0 {
+        group[0] *= 3.5;
+    }
+    let u = Tensor::from_vec(make_normal_like(rows, 16, 31), (rows, 16), &Device::Cpu)?;
+    let v = Tensor::from_vec(make_normal_like(16, cols, 47), (16, cols), &Device::Cpu)?;
+    let lr = (u.matmul(&v)? * 18.0)?.flatten_all()?.to_vec1::<f32>()?;
+    for (dst, s) in w_data.iter_mut().zip(lr.iter()) {
+        *dst += *s;
+    }
+
+    let (_, _, m1) = decompose_svd_alternating_nvfp4(
+        &w_data,
+        rows,
+        cols,
+        16,
+        1,
+        ScaleCalibration::MseSearch,
+        None,
+        &Device::Cpu,
+    )?;
+    let (_, _, m3) = decompose_svd_alternating_nvfp4(
+        &w_data,
+        rows,
+        cols,
+        16,
+        3,
+        ScaleCalibration::MseSearch,
+        None,
+        &Device::Cpu,
+    )?;
+    assert!(
+        m3.0 > m1.0,
+        "expected alternating SVDQuant (iters=3) to beat single-shot (iters=1): i1={:.3} dB, i3={:.3} dB",
+        m1.0,
+        m3.0
+    );
     Ok(())
 }

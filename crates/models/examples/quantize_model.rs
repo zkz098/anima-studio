@@ -49,7 +49,7 @@ fn parse_cli(args: &[String]) -> Result<CliArgs> {
         bail!(
             "usage: quantize_model --input <in.safetensors> --output <out.safetensors> \
              [--format mxfp8|nvfp4] [--mixed-preset anima] [--cal amax|mse|awq|gptq] [--mse-search] \
-             [--calib <calib.safetensors>] [--svd-rank <R>] [--min-sqnr <dB>] [--fallback-mxfp8] [--skip-adaln] \
+             [--calib <calib.safetensors>] [--svd-rank <R>] [--svd-iters <N>] [--min-sqnr <dB>] [--fallback-mxfp8] [--skip-adaln] \
              [--mxfp8-layer <pattern> ...] [--edge-blocks-mxfp8 <N>] \
              [--keep <pattern> ...] [--all-linear] [--top-worst <N>] [--report-json <report.json>]"
         );
@@ -79,6 +79,11 @@ fn parse_cli(args: &[String]) -> Result<CliArgs> {
         cfg.svd_rank = s
             .parse::<usize>()
             .with_context(|| format!("invalid --svd-rank value: {s}"))?;
+    }
+    if let Some(s) = parse_arg(args, "--svd-iters") {
+        cfg.svd_iters = s
+            .parse::<usize>()
+            .with_context(|| format!("invalid --svd-iters value: {s}"))?;
     }
     if let Some(s) = parse_arg(args, "--min-sqnr") {
         cfg.min_sqnr_db = Some(
@@ -173,12 +178,13 @@ fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let cli = parse_cli(&args)?;
     println!(
-        "quantizing {} -> {} (format={}, cal={}, svd_rank={}, fallback_mxfp8={}, edge_mxfp8={}, min_sqnr={:?})",
+        "quantizing {} -> {} (format={}, cal={}, svd_rank={}, svd_iters={}, fallback_mxfp8={}, edge_mxfp8={}, min_sqnr={:?})",
         cli.input.display(),
         cli.output.display(),
         cli.cfg.format.as_str(),
         cli.cfg.scale_calibration.as_str(),
         cli.cfg.svd_rank,
+        cli.cfg.svd_iters,
         cli.cfg.fallback_to_mxfp8,
         cli.cfg.edge_blocks_mxfp8,
         cli.cfg.min_sqnr_db

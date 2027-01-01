@@ -244,6 +244,41 @@ pub fn quantize_nvfp4_f32(
     quantize_nvfp4_f32_with_calibration(weights, rows, cols, ScaleCalibration::Amax)
 }
 
+fn search_nvfp4_scale_2(weights: &[f32], rows: usize, cols: usize, base_s2: f32) -> f32 {
+    let scale_cols = cols / 16;
+    let step = (rows / 32).max(1);
+    let mut best_s2 = base_s2;
+    let mut best_sse = f64::INFINITY;
+    for mult in [0.85f32, 0.92, 1.00, 1.06, 1.12] {
+        let s2 = (base_s2 * mult).max(1e-12);
+        let mut sse = 0.0f64;
+        for r in (0..rows).step_by(step) {
+            let row = &weights[r * cols..(r + 1) * cols];
+            for sc in 0..scale_cols {
+                let group = &row[sc * 16..(sc + 1) * 16];
+                let amax = group.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+                let bs = select_nvfp4_scale(group, amax, s2, ScaleCalibration::MseSearch);
+                let eff = s2 * fp8_e4m3_to_f32(bs);
+                let inv_s = if eff > 0.0 && eff.is_finite() {
+                    1.0 / eff
+                } else {
+                    0.0
+                };
+                for &v in group {
+                    let q = f32_to_fp4_e2m1(v * inv_s) & 0x0F;
+                    let diff = (v - FP4_E2M1_LUT[q as usize] * eff) as f64;
+                    sse += diff * diff;
+                }
+            }
+        }
+        if sse < best_sse {
+            best_sse = sse;
+            best_s2 = s2;
+        }
+    }
+    best_s2
+}
+
 /// Quantize a row-major `[rows, cols]` `f32` weight matrix to NVFP4 with configurable scale calibration.
 pub fn quantize_nvfp4_f32_with_calibration(
     weights: &[f32],
@@ -265,7 +300,12 @@ pub fn quantize_nvfp4_f32_with_calibration(
         .iter()
         .filter(|v| v.is_finite())
         .fold(0.0f32, |m, &v| m.max(v.abs()));
-    let scale_2 = (global_amax / (FP8_E4M3_MAX * FP4_E2M1_MAX)).max(1e-12);
+    let base_scale_2 = (global_amax / (FP8_E4M3_MAX * FP4_E2M1_MAX)).max(1e-12);
+    let scale_2 = if cal == ScaleCalibration::MseSearch {
+        search_nvfp4_scale_2(weights, rows, cols, base_scale_2)
+    } else {
+        base_scale_2
+    };
     let packed_cols = cols / 2;
     let scale_cols = cols / 16;
     let mut weight = vec![0u8; rows * packed_cols];
