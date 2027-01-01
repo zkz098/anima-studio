@@ -7,6 +7,8 @@ mod lora;
 mod lora_bypass;
 mod lycoris;
 mod quantize;
+#[cfg(feature = "cuda")]
+mod quantize_gpu;
 mod quantize_ops;
 mod quantize_report;
 mod svdquant;
@@ -33,6 +35,8 @@ pub use self::quantize::{
     QuantizeReport, quantize_safetensors_file, quantize_safetensors_file_with_calibration,
     quantize_safetensors_file_with_progress,
 };
+#[cfg(feature = "cuda")]
+pub use self::quantize_gpu::{quantize_mxfp8_f32_gpu, quantize_nvfp4_f32_gpu};
 pub use self::quantize_ops::{
     Mxfp8QuantizedWeight, Nvfp4QuantizedWeight, ScaleCalibration, compute_weight_quant_metrics,
     quantize_mxfp8_f32, quantize_mxfp8_f32_with_calibration, quantize_nvfp4_f32,

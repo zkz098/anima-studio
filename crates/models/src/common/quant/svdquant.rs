@@ -37,7 +37,7 @@ fn positive_median(vals: &[f64]) -> Option<f64> {
     Some(pos[pos.len() / 2])
 }
 
-fn tempered_diag_weights(calib: &LayerCalibration) -> Vec<f32> {
+pub(super) fn tempered_diag_weights(calib: &LayerCalibration) -> Vec<f32> {
     let rms: Vec<f64> = calib
         .channel_rms_sq()
         .into_iter()
@@ -92,7 +92,7 @@ fn jacobi_rotate(a: &mut [f64], v: &mut [f64], n: usize, p: usize, q: usize) {
 }
 
 /// Symmetric Jacobi eigendecomposition returning `(eigenvalues_desc, eigenvectors_col_major)`.
-fn jacobi_eigen_desc(src: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
+pub(super) fn jacobi_eigen_desc(src: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
     let mut a = src.to_vec();
     let mut v = vec![0.0f64; n * n];
     for i in 0..n {
@@ -159,7 +159,7 @@ fn cholesky_qr_cols(mat: &Tensor) -> Result<Option<Tensor>> {
     Ok(Some(mat.matmul(&r_inv_t)?))
 }
 
-fn fast_orthonormalize_cols(mat: &Tensor) -> Result<Tensor> {
+pub(super) fn fast_orthonormalize_cols(mat: &Tensor) -> Result<Tensor> {
     if let Some(q) = cholesky_qr_cols(mat)? {
         return Ok(q);
     }
@@ -188,7 +188,12 @@ fn orthonormalize_cols(mat: &Tensor) -> Result<Tensor> {
     Ok(Tensor::cat(&refs, 1)?.contiguous()?)
 }
 
-fn deterministic_gaussian(rows: usize, cols: usize, seed: u64, device: &Device) -> Result<Tensor> {
+pub(super) fn deterministic_gaussian(
+    rows: usize,
+    cols: usize,
+    seed: u64,
+    device: &Device,
+) -> Result<Tensor> {
     let mut rng = StdRng::seed_from_u64(seed);
     let data: Vec<f32> = (0..rows * cols)
         .map(|_| {
@@ -362,6 +367,13 @@ pub fn decompose_svd_alternating_nvfp4(
     calib: Option<&LayerCalibration>,
     device: &Device,
 ) -> Result<(Nvfp4QuantizedWeight, SvdBranch, (f32, f32, f32))> {
+    #[cfg(feature = "cuda")]
+    if device.is_cuda() {
+        let w_gpu = Tensor::from_slice(weights_f32, (rows, cols), device)?;
+        return super::quantize_gpu::decompose_svd_alternating_nvfp4_gpu(
+            &w_gpu, rank, iters, cal, calib,
+        );
+    }
     let n_iters = iters.max(1);
     let mut best_branch = decompose_svd_branch(weights_f32, rows, cols, rank, calib, device)?;
     let mut best_q =

@@ -14,6 +14,7 @@ mod linear_ops;
 mod mxfp8;
 mod nvfp4;
 mod nvfp4_qkv;
+mod quantize;
 mod runtime;
 mod sampler_ops;
 mod vae;
@@ -37,6 +38,7 @@ pub use self::linear_ops::*;
 pub use self::mxfp8::*;
 pub use self::nvfp4::*;
 pub use self::nvfp4_qkv::*;
+pub use self::quantize::*;
 pub use self::runtime::*;
 pub use self::sampler_ops::*;
 pub use self::vae::*;
@@ -80,6 +82,21 @@ pub(super) fn f32_ptr<'a>(
     candle_core::cuda_backend::cudarc::driver::SyncOnDrop<'a>,
 )> {
     let slice = s.as_cuda_slice::<f32>()?;
+    let offset = l.start_offset();
+    let (_, guard) = slice.device_ptr(stream);
+    let (ptr, _) = slice.slice(offset..).device_ptr(stream);
+    Ok((ptr, guard))
+}
+
+pub(super) fn f64_ptr<'a>(
+    s: &'a CudaStorage,
+    l: &Layout,
+    stream: &'a candle_core::cuda_backend::cudarc::driver::CudaStream,
+) -> Result<(
+    u64,
+    candle_core::cuda_backend::cudarc::driver::SyncOnDrop<'a>,
+)> {
+    let slice = s.as_cuda_slice::<f64>()?;
     let offset = l.start_offset();
     let (_, guard) = slice.device_ptr(stream);
     let (ptr, _) = slice.slice(offset..).device_ptr(stream);

@@ -62,7 +62,7 @@ fn positive_median_f64(vals: &[f64]) -> Option<f64> {
     Some(pos[pos.len() / 2])
 }
 
-fn tempered_channel_importance(calib: &LayerCalibration) -> Vec<f32> {
+pub(super) fn tempered_channel_importance(calib: &LayerCalibration) -> Vec<f32> {
     let rms: Vec<f64> = calib
         .channel_rms_sq()
         .into_iter()
@@ -197,7 +197,7 @@ fn select_nvfp4_scale_weighted(group: &[f32], weights: &[f32], amax: f32, scale_
     best_bs
 }
 
-fn precompute_tile_factors(calib: &LayerCalibration) -> Vec<Option<Vec<f64>>> {
+pub(super) fn precompute_tile_factors(calib: &LayerCalibration) -> Vec<Option<Vec<f64>>> {
     (0..calib.n_tiles())
         .map(|t| compute_gptq_cholesky_upper(&calib.normalized_tile_h(t), calib.tile_size))
         .collect()

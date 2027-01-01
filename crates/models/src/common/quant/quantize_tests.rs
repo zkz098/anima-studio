@@ -512,3 +512,224 @@ fn quantize_with_progress_reports_and_cancels() -> Result<()> {
     let _ = std::fs::remove_dir_all(&tmp);
     Ok(())
 }
+
+#[cfg(feature = "cuda")]
+#[test]
+fn gpu_quantize_matches_cpu_across_all_modes() -> Result<()> {
+    use crate::common::quant::gptq::quantize_mxfp8_f32_calibrated;
+    use crate::common::quant::quantize_gpu::{quantize_mxfp8_f32_gpu, quantize_nvfp4_f32_gpu};
+
+    if !anima_cuda_ops::cuda_available() {
+        return Ok(());
+    }
+    let dev = Device::new_cuda(0)?;
+    let (rows, cols) = (130usize, 256usize);
+    let weights = make_normal_like(rows, cols, 2027);
+
+    // Build realistic anisotropic calibration stats with >= 4 * 128 samples so GPTQ activates.
+    let n_samples = 640usize;
+    let x_data = make_normal_like(n_samples, cols, 9001);
+    let x_t = Tensor::from_vec(x_data, (n_samples, cols), &Device::Cpu)?;
+    let calib = LayerCalibration::from_tensor(&x_t)?;
+
+    for cal in [
+        ScaleCalibration::Amax,
+        ScaleCalibration::MseSearch,
+        ScaleCalibration::AwqMse,
+        ScaleCalibration::Gptq,
+    ] {
+        let cal_ref = if matches!(cal, ScaleCalibration::AwqMse | ScaleCalibration::Gptq) {
+            Some(&calib)
+        } else {
+            None
+        };
+
+        // MXFP8 parity
+        let q_cpu = quantize_mxfp8_f32_calibrated(&weights, rows, cols, cal, cal_ref)?;
+        let m_cpu = eval_mxfp8_metrics(&weights, &q_cpu);
+        let (q_gpu, m_gpu) = quantize_mxfp8_f32_gpu(&weights, rows, cols, cal, cal_ref, &dev)?;
+        let m_gpu_check = eval_mxfp8_metrics(&weights, &q_gpu);
+        assert!(
+            (m_cpu.0 - m_gpu.0).abs() < 0.05 && (m_gpu.0 - m_gpu_check.0).abs() < 1e-3,
+            "MXFP8 {cal:?} parity mismatch: cpu={m_cpu:?}, gpu={m_gpu:?}, gpu_check={m_gpu_check:?}"
+        );
+
+        // NVFP4 parity
+        let q_cpu = quantize_nvfp4_f32_calibrated(&weights, rows, cols, cal, cal_ref)?;
+        let m_cpu = eval_nvfp4_metrics(&weights, &q_cpu);
+        let (q_gpu, m_gpu) = quantize_nvfp4_f32_gpu(&weights, rows, cols, cal, cal_ref, &dev)?;
+        let m_gpu_check = eval_nvfp4_metrics(&weights, &q_gpu);
+        assert!(
+            (m_cpu.0 - m_gpu.0).abs() < 0.05 && (m_gpu.0 - m_gpu_check.0).abs() < 1e-3,
+            "NVFP4 {cal:?} parity mismatch: cpu={m_cpu:?}, gpu={m_gpu:?}, gpu_check={m_gpu_check:?}"
+        );
+    }
+
+    // SVDQuant alternating NVFP4 GPU vs CPU parity (MseSearch + Gptq)
+    for (cal, cal_ref) in [
+        (ScaleCalibration::MseSearch, None),
+        (ScaleCalibration::Gptq, Some(&calib)),
+    ] {
+        let (_, _, m_cpu) = decompose_svd_alternating_nvfp4(
+            &weights,
+            rows,
+            cols,
+            16,
+            3,
+            cal,
+            cal_ref,
+            &Device::Cpu,
+        )?;
+        let (_, _, m_gpu) =
+            decompose_svd_alternating_nvfp4(&weights, rows, cols, 16, 3, cal, cal_ref, &dev)?;
+        assert!(
+            (m_cpu.0 - m_gpu.0).abs() < 0.15,
+            "SVDQuant {cal:?} parity mismatch: cpu={m_cpu:?}, gpu={m_gpu:?}"
+        );
+    }
+
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "manual CPU vs GPU quantization benchmark"]
+fn bench_quantize_cpu_vs_gpu() -> Result<()> {
+    use std::time::Instant;
+
+    use crate::common::quant::gptq::quantize_mxfp8_f32_calibrated;
+    use crate::common::quant::quantize_gpu::{quantize_mxfp8_f32_gpu, quantize_nvfp4_f32_gpu};
+
+    let dev = Device::new_cuda(0)?;
+    let (rows, cols) = (8192usize, 2048usize);
+    let weights = make_normal_like(rows, cols, 2027);
+    let x_data = make_normal_like(512, cols, 9001);
+    let x_t = Tensor::from_vec(x_data, (512, cols), &dev)?;
+    let calib = LayerCalibration::from_tensor(&x_t)?;
+
+    // Warmup GPU
+    let _ = quantize_nvfp4_f32_gpu(
+        &weights,
+        rows,
+        cols,
+        ScaleCalibration::MseSearch,
+        None,
+        &dev,
+    )?;
+
+    let cases: &[(&str, bool, ScaleCalibration, bool)] = &[
+        (
+            "MXFP8 MseSearch (8192x2048)",
+            true,
+            ScaleCalibration::MseSearch,
+            false,
+        ),
+        (
+            "NVFP4 MseSearch (8192x2048)",
+            false,
+            ScaleCalibration::MseSearch,
+            false,
+        ),
+        (
+            "MXFP8 AwqMse    (8192x2048)",
+            true,
+            ScaleCalibration::AwqMse,
+            true,
+        ),
+        (
+            "NVFP4 AwqMse    (8192x2048)",
+            false,
+            ScaleCalibration::AwqMse,
+            true,
+        ),
+        (
+            "MXFP8 GPTQ      (8192x2048)",
+            true,
+            ScaleCalibration::Gptq,
+            true,
+        ),
+        (
+            "NVFP4 GPTQ      (8192x2048)",
+            false,
+            ScaleCalibration::Gptq,
+            true,
+        ),
+    ];
+
+    println!(
+        "\n{:<30} | {:>10} | {:>10} | {:>8} | {:>10} | {:>10}",
+        "Case", "CPU (ms)", "GPU (ms)", "Speedup", "CPU SQNR", "GPU SQNR"
+    );
+    println!("{}", "-".repeat(92));
+    for &(label, is_mxfp8, cal, use_calib) in cases {
+        let cal_ref = use_calib.then_some(&calib);
+        let t0 = Instant::now();
+        let cpu_sqnr = if is_mxfp8 {
+            let q = quantize_mxfp8_f32_calibrated(&weights, rows, cols, cal, cal_ref)?;
+            eval_mxfp8_metrics(&weights, &q).0
+        } else {
+            let q = quantize_nvfp4_f32_calibrated(&weights, rows, cols, cal, cal_ref)?;
+            eval_nvfp4_metrics(&weights, &q).0
+        };
+        let cpu_ms = t0.elapsed().as_secs_f64() * 1e3;
+
+        let t1 = Instant::now();
+        let gpu_sqnr = if is_mxfp8 {
+            quantize_mxfp8_f32_gpu(&weights, rows, cols, cal, cal_ref, &dev)?
+                .1
+                .0
+        } else {
+            quantize_nvfp4_f32_gpu(&weights, rows, cols, cal, cal_ref, &dev)?
+                .1
+                .0
+        };
+        let gpu_ms = t1.elapsed().as_secs_f64() * 1e3;
+        println!(
+            "{:<30} | {:>10.2} | {:>10.2} | {:>7.2}x | {:>10.2} | {:>10.2}",
+            label,
+            cpu_ms,
+            gpu_ms,
+            cpu_ms / gpu_ms,
+            cpu_sqnr,
+            gpu_sqnr
+        );
+    }
+
+    // SVDQuant + GPTQ (2048x2048, rank=64, iters=3)
+    let (sr, sc) = (2048usize, 2048usize);
+    let sw = make_normal_like(sr, sc, 777);
+    let t0 = Instant::now();
+    let (_, _, m_cpu) = decompose_svd_alternating_nvfp4(
+        &sw,
+        sr,
+        sc,
+        64,
+        3,
+        ScaleCalibration::Gptq,
+        Some(&calib),
+        &Device::Cpu,
+    )?;
+    let cpu_ms = t0.elapsed().as_secs_f64() * 1e3;
+    let t1 = Instant::now();
+    let (_, _, m_gpu) = decompose_svd_alternating_nvfp4(
+        &sw,
+        sr,
+        sc,
+        64,
+        3,
+        ScaleCalibration::Gptq,
+        Some(&calib),
+        &dev,
+    )?;
+    let gpu_ms = t1.elapsed().as_secs_f64() * 1e3;
+    println!(
+        "{:<30} | {:>10.2} | {:>10.2} | {:>7.2}x | {:>10.2} | {:>10.2}",
+        "SVD64+GPTQ      (2048x2048)",
+        cpu_ms,
+        gpu_ms,
+        cpu_ms / gpu_ms,
+        m_cpu.0,
+        m_gpu.0
+    );
+    Ok(())
+}

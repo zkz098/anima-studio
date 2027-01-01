@@ -119,6 +119,25 @@ int anima_residual_gate_adaln_nvfp4_linear_packed_bf16(const void* x, const void
                                                        void* out_lin, int G, int S, int N, int K, int mod_prev_stride,
                                                        int mod_next_stride, float eps, void* stream_ptr);
 
+/* bw_quantize.cu */
+int anima_quantize_weight_mxfp8_f32(const float* w_f32, const float* imp_or_null, uint8_t* out_q,
+                                    uint8_t* out_scale_blocked, double* out_metrics3_or_null, int rows, int cols,
+                                    int mode, void* stream_ptr);
+int anima_quantize_weight_nvfp4_f32(const float* w_f32, const float* imp_or_null, uint8_t* out_q,
+                                    uint8_t* out_scale_blocked, float* out_deq_or_null, double* out_metrics3_or_null,
+                                    float scale_2, float* out_scale_2_dev, int rows, int cols, int mode,
+                                    void* stream_ptr);
+int anima_eval_quant_metrics_f32(const float* orig_f32, const float* recon_a_f32, const float* recon_b_or_null,
+                                 double* out_metrics3, size_t n_elems, void* stream_ptr);
+int anima_quantize_weight_mxfp8_gptq_f32(const float* w_f32, const float* imp_f32, const float* u_tiles_f32,
+                                         const uint8_t* u_valid_u8, uint8_t* out_q, uint8_t* out_scale_blocked,
+                                         double* out_metrics3_or_null, int rows, int cols, int tile_size,
+                                         void* stream_ptr);
+int anima_quantize_weight_nvfp4_gptq_f32(const float* w_f32, const float* imp_f32, const float* u_tiles_f32,
+                                         const uint8_t* u_valid_u8, uint8_t* out_q, uint8_t* out_scale_blocked,
+                                         float* out_deq_or_null, double* out_metrics3_or_null, float scale_2,
+                                         float* out_scale_2_dev, int rows, int cols, int tile_size, void* stream_ptr);
+
 /* bw_runtime.cu */
 int anima_cuda_graph_begin_capture(void* stream_ptr);
 int anima_cuda_graph_end_capture(void* stream_ptr, void** out_exec);

@@ -314,7 +314,7 @@ impl View for OutputTensor<'_> {
     }
 }
 
-enum QuantizedEntry {
+pub(super) enum QuantizedEntry {
     Mxfp8(Mxfp8QuantizedWeight),
     Nvfp4(Nvfp4QuantizedWeight, Option<Box<SvdBranch>>),
 }
@@ -536,7 +536,7 @@ impl QuantStats {
     }
 }
 
-type QuantChoice = (Option<(QuantizedEntry, QuantFormat)>, (f32, f32, f32));
+pub(super) type QuantChoice = (Option<(QuantizedEntry, QuantFormat)>, (f32, f32, f32));
 
 fn quantize_with_fallback(
     weights_f32: &[f32],
@@ -574,15 +574,13 @@ fn quantize_with_fallback(
     Ok((None, metrics))
 }
 
-fn select_svd_device(svd_rank: usize) -> Device {
+fn select_quant_device() -> Device {
     #[cfg(feature = "cuda")]
-    if svd_rank > 0
-        && anima_cuda_ops::cuda_available()
+    if anima_cuda_ops::cuda_available()
         && let Ok(dev) = Device::new_cuda(0)
     {
         return dev;
     }
-    let _ = svd_rank;
     Device::Cpu
 }
 
@@ -687,7 +685,7 @@ where
 
     let mut out_tensors: BTreeMap<String, OutputTensor<'_>> = BTreeMap::new();
     let mut stats = QuantStats::new();
-    let svd_device = select_svd_device(cfg.svd_rank);
+    let quant_device = select_quant_device();
 
     for (idx, name) in names.iter().enumerate() {
         if !on_progress(QuantizeProgress {
@@ -713,17 +711,43 @@ where
                 }
             };
 
-        let weights_f32 = view_to_f32_vec(&view)?;
         let layer_calib = calibration.and_then(|ds| ds.lookup(&base));
-        let (choice, metrics) = quantize_with_fallback(
-            &weights_f32,
-            rows,
-            cols,
-            initial_fmt,
-            cfg,
-            layer_calib,
-            &svd_device,
-        )?;
+        #[cfg(feature = "cuda")]
+        let (choice, metrics) = if quant_device.is_cuda() {
+            let w_gpu = super::quantize_gpu::view_to_gpu_f32(&view, &quant_device)?;
+            super::quantize_gpu::quantize_with_fallback_gpu(
+                &w_gpu,
+                rows,
+                cols,
+                initial_fmt,
+                cfg,
+                layer_calib,
+            )?
+        } else {
+            let weights_f32 = view_to_f32_vec(&view)?;
+            quantize_with_fallback(
+                &weights_f32,
+                rows,
+                cols,
+                initial_fmt,
+                cfg,
+                layer_calib,
+                &quant_device,
+            )?
+        };
+        #[cfg(not(feature = "cuda"))]
+        let (choice, metrics) = {
+            let weights_f32 = view_to_f32_vec(&view)?;
+            quantize_with_fallback(
+                &weights_f32,
+                rows,
+                cols,
+                initial_fmt,
+                cfg,
+                layer_calib,
+                &quant_device,
+            )?
+        };
         let Some((entry, final_fmt)) = choice else {
             stats.record_kept(
                 &mut out_tensors,
