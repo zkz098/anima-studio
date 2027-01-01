@@ -387,3 +387,54 @@ msgstr "工作流已重置"
 
 msgid "Worst layer: {}"
 msgstr "最差层：{}"
+
+msgid "Check GitHub Releases for signed updates."
+msgstr "从 GitHub Releases 检查已签名的更新。"
+
+msgid "Check for Updates"
+msgstr "检查更新"
+
+msgid "Checking for updates..."
+msgstr "正在检查更新..."
+
+msgid "Close"
+msgstr "关闭"
+
+msgid "Current version: v{}"
+msgstr "当前版本：v{}"
+
+msgid "Download Update"
+msgstr "下载更新"
+
+msgid "Downloading v{}..."
+msgstr "正在下载 v{}..."
+
+msgid "Install & Restart"
+msgstr "安装并重启"
+
+msgid "Installing update v{}..."
+msgstr "正在安装更新 v{}..."
+
+msgid "Show Installer"
+msgstr "显示安装包"
+
+msgid "Software Updates"
+msgstr "软件更新"
+
+msgid "Update available: v{} ({} MB)"
+msgstr "发现新版本：v{}（{} MB）"
+
+msgid "Update failed: {}"
+msgstr "更新失败：{}"
+
+msgid "Update v{} verified and ready to install."
+msgstr "更新 v{} 已校验完成，可以安装。"
+
+msgid "Updates"
+msgstr "更新"
+
+msgid "Updates not configured (no trusted signing keys pinned)."
+msgstr "尚未配置更新公钥（未固定受信任的签名密钥）。"
+
+msgid "You are running the latest version."
+msgstr "当前已是最新版本。"

@@ -387,3 +387,54 @@ msgstr "Workflow reset"
 
 msgid "Worst layer: {}"
 msgstr "Worst layer: {}"
+
+msgid "Check GitHub Releases for signed updates."
+msgstr "Check GitHub Releases for signed updates."
+
+msgid "Check for Updates"
+msgstr "Check for Updates"
+
+msgid "Checking for updates..."
+msgstr "Checking for updates..."
+
+msgid "Close"
+msgstr "Close"
+
+msgid "Current version: v{}"
+msgstr "Current version: v{}"
+
+msgid "Download Update"
+msgstr "Download Update"
+
+msgid "Downloading v{}..."
+msgstr "Downloading v{}..."
+
+msgid "Install & Restart"
+msgstr "Install & Restart"
+
+msgid "Installing update v{}..."
+msgstr "Installing update v{}..."
+
+msgid "Show Installer"
+msgstr "Show Installer"
+
+msgid "Software Updates"
+msgstr "Software Updates"
+
+msgid "Update available: v{} ({} MB)"
+msgstr "Update available: v{} ({} MB)"
+
+msgid "Update failed: {}"
+msgstr "Update failed: {}"
+
+msgid "Update v{} verified and ready to install."
+msgstr "Update v{} verified and ready to install."
+
+msgid "Updates"
+msgstr "Updates"
+
+msgid "Updates not configured (no trusted signing keys pinned)."
+msgstr "Updates not configured (no trusted signing keys pinned)."
+
+msgid "You are running the latest version."
+msgstr "You are running the latest version."

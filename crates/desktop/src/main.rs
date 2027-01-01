@@ -7,6 +7,7 @@ mod i18n;
 mod quality_panel;
 mod quant_panel;
 mod teacache_panel;
+mod updater;
 mod viewer;
 mod widgets;
 mod worker;

@@ -1,0 +1,311 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v0.1.0)"
+        required: true
+        type: string
+      cuda_version:
+        description: "CUDA Toolkit version (from NVIDIA redistrib)"
+        required: false
+        default: "13.5.1"
+        type: string
+      cuda_arch:
+        description: "Target CUDA SM architecture (e.g. sm_120, sm_89)"
+        required: false
+        default: "sm_120"
+        type: string
+      renderer:
+        description: "eframe rendering backend"
+        required: false
+        default: "glow"
+        type: choice
+        options:
+          - glow
+          - wgpu
+      security_epoch:
+        description: "Monotonic sigilup security epoch (defaults to github.run_number)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-windows-installer:
+    name: Build Windows CUDA Inno Setup Installer
+    runs-on: windows-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      installer_name: ${{ steps.meta.outputs.installer_name }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version metadata
+        id: meta
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if ($env:INPUT_TAG) {
+            $tag = $env:INPUT_TAG.Trim()
+          } elseif ($env:GITHUB_REF_TYPE -eq "tag") {
+            $tag = $env:GITHUB_REF_NAME
+          } else {
+            throw "Release tag could not be determined"
+          }
+          $version = $tag -replace '^v', ''
+          $baseName = "AnimaStudio-$version-windows-x86_64-setup"
+          $installerName = "$baseName.exe"
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "installer_name=$installerName" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "APP_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "INSTALLER_BASENAME=$baseName" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Setup MSVC x64 developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Cache CUDA Toolkit redistrib
+        id: cache-cuda
+        uses: actions/cache@v4
+        with:
+          path: C:\cuda
+          key: cuda-redist-${{ inputs.cuda_version || '13.5.1' }}-windows-x64-v1
+
+      - name: Install CUDA Toolkit from NVIDIA redistrib
+        if: steps.cache-cuda.outputs.cache-hit != 'true'
+        shell: pwsh
+        env:
+          CUDA_VERSION: ${{ inputs.cuda_version || '13.5.1' }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ProgressPreference = "SilentlyContinue"
+          $baseUrl = "https://developer.download.nvidia.com/compute/cuda/redist"
+          $manifestUrl = "$baseUrl/redistrib_$env:CUDA_VERSION.json"
+          Write-Host "Fetching manifest: $manifestUrl"
+          $manifest = Invoke-RestMethod -Uri $manifestUrl
+
+          $cudaRoot = "C:\cuda"
+          $tmpDir = Join-Path $env:RUNNER_TEMP "cuda-redist"
+          New-Item -ItemType Directory -Force -Path $cudaRoot, $tmpDir | Out-Null
+
+          $packages = @(
+            "cuda_nvcc",
+            "cuda_crt",
+            "cuda_cudart",
+            "cccl",
+            "libcublas",
+            "libcurand",
+            "cuda_nvrtc",
+            "libnvvm",
+            "libnvfatbin"
+          )
+
+          foreach ($pkg in $packages) {
+            $entry = $manifest.$pkg
+            if (-not $entry -or -not $entry.'windows-x86_64') {
+              Write-Warning "Skipping unavailable package: $pkg"
+              continue
+            }
+            $relPath = $entry.'windows-x86_64'.relative_path
+            $url = "$baseUrl/$relPath"
+            $zipPath = Join-Path $tmpDir "$pkg.zip"
+            $extractDir = Join-Path $tmpDir $pkg
+            Write-Host "Downloading $pkg from $url"
+            curl.exe -fsSL --retry 3 --retry-delay 5 -o $zipPath $url
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed to download $url"
+            }
+            Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+            $topDirs = Get-ChildItem -Path $extractDir -Directory
+            if ($topDirs.Count -eq 1) {
+              Copy-Item -Path (Join-Path $topDirs[0].FullName "*") -Destination $cudaRoot -Recurse -Force
+            } else {
+              Copy-Item -Path (Join-Path $extractDir "*") -Destination $cudaRoot -Recurse -Force
+            }
+            Remove-Item -Path $zipPath, $extractDir -Recurse -Force
+          }
+
+      - name: Configure CUDA and LIBCLANG environment
+        shell: pwsh
+        env:
+          ANIMA_CUDA_ARCH: ${{ inputs.cuda_arch || 'sm_120' }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $cudaRoot = "C:\cuda"
+          "CUDA_HOME=$cudaRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CUDA_PATH=$cudaRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "$cudaRoot\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "$cudaRoot\bin\x64" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "$cudaRoot\nvvm\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+          $computeCap = $env:ANIMA_CUDA_ARCH -replace '^sm_', '' -replace '[a-z]+$', ''
+          "CUDA_COMPUTE_CAP=$computeCap" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+          $llvmBin = "C:\Program Files\LLVM\bin"
+          if (Test-Path "$llvmBin\libclang.dll") {
+            "LIBCLANG_PATH=$llvmBin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          } else {
+            Write-Warning "libclang.dll not found at $llvmBin"
+          }
+
+      - name: Build anima-desktop with CUDA
+        shell: pwsh
+        env:
+          ANIMA_CUDA_ARCH: ${{ inputs.cuda_arch || 'sm_120' }}
+          CUDARC_CUDA_VERSION: "13040"
+        run: |
+          if ("${{ inputs.renderer }}" -eq "wgpu") {
+            cargo build --release -p anima-desktop --no-default-features --features wgpu,cuda
+          } else {
+            cargo build --release -p anima-desktop --features cuda
+          }
+
+      - name: Stage Windows CUDA runtime files
+        shell: pwsh
+        run: |
+          & "packaging/scripts/stage-windows-cuda.ps1" `
+            -BinaryPath "target/release/anima-desktop.exe" `
+            -CudaRoot "C:\cuda" `
+            -StageDir "dist/stage"
+
+      - name: Build Inno Setup installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path -LiteralPath $iscc -PathType Leaf)) {
+            choco install innosetup -y --no-progress
+          }
+          if (-not (Test-Path -LiteralPath $iscc -PathType Leaf)) {
+            $cmd = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+            if ($cmd) {
+              $iscc = $cmd.Source
+            } else {
+              throw "ISCC.exe not found after attempting Inno Setup installation"
+            }
+          }
+          New-Item -ItemType Directory -Force -Path "dist" | Out-Null
+          $sourceDir = (Resolve-Path "dist/stage").Path
+          $outputDir = (Resolve-Path "dist").Path
+          & $iscc `
+            "/DAppVersion=$env:APP_VERSION" `
+            "/DSourceDir=$sourceDir" `
+            "/DOutputDir=$outputDir" `
+            "/DOutputBaseFilename=$env:INSTALLER_BASENAME" `
+            "packaging/inno/anima-studio.iss"
+          if ($LASTEXITCODE -ne 0) {
+            throw "ISCC.exe failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-installer
+          path: dist/${{ env.INSTALLER_BASENAME }}.exe
+          if-no-files-found: error
+
+  sign-and-release:
+    name: Sign with sigilup & Publish GitHub Release
+    needs: build-windows-installer
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache sigilup CLI binary
+        id: cache-sigilup
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/sigilup
+          key: sigilup-cli-0.1.5-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Install sigilup CLI
+        if: steps.cache-sigilup.outputs.cache-hit != 'true'
+        run: cargo install sigilup-cli --version 0.1.5 --locked
+
+      - name: Download Windows installer artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-installer
+          path: dist
+
+      - name: Sign installer, generate manifest, and run guard
+        shell: bash
+        env:
+          TAG: ${{ needs.build-windows-installer.outputs.tag }}
+          VERSION: ${{ needs.build-windows-installer.outputs.version }}
+          INSTALLER_NAME: ${{ needs.build-windows-installer.outputs.installer_name }}
+          SECURITY_EPOCH: ${{ inputs.security_epoch || github.run_number }}
+          SIGILUP_SIGNING_KEY: ${{ secrets.SIGILUP_SIGNING_KEY }}
+          SIGILUP_SIGNING_KEY_PASSWORD: ${{ secrets.SIGILUP_SIGNING_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${SIGILUP_SIGNING_KEY}" ]]; then
+            echo "::error::SIGILUP_SIGNING_KEY secret is not configured"
+            exit 1
+          fi
+
+          INSTALLER_PATH="dist/${INSTALLER_NAME}"
+          DOWNLOAD_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${INSTALLER_NAME}"
+
+          PW_ARGS=()
+          if [[ -n "${SIGILUP_SIGNING_KEY_PASSWORD}" ]]; then
+            PW_ARGS=(--password "${SIGILUP_SIGNING_KEY_PASSWORD}")
+          fi
+
+          sigilup sign --key "${SIGILUP_SIGNING_KEY}" "${PW_ARGS[@]}" "${INSTALLER_PATH}"
+
+          sigilup manifest \
+            --version "${VERSION}" \
+            --epoch "${SECURITY_EPOCH}" \
+            --expires-in-days 90 \
+            --asset "windows-x86_64=installer:${INSTALLER_PATH}:${DOWNLOAD_URL}" \
+            --out-file dist/latest.hsig.json \
+            --key "${SIGILUP_SIGNING_KEY}" \
+            "${PW_ARGS[@]}"
+
+          sigilup guard \
+            --pins packaging/sigilup-pins.json \
+            --manifest dist/latest.hsig.json \
+            --key "${SIGILUP_SIGNING_KEY}" \
+            "${PW_ARGS[@]}" \
+            "${INSTALLER_PATH}"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.build-windows-installer.outputs.tag }}
+          generate_release_notes: true
+          files: |
+            dist/${{ needs.build-windows-installer.outputs.installer_name }}
+            dist/${{ needs.build-windows-installer.outputs.installer_name }}.hsig
+            dist/latest.hsig.json

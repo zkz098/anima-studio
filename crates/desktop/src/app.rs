@@ -25,6 +25,7 @@ use crate::i18n::{Language, tr, tr_fmt};
 use crate::quality_panel::{PreviewRgb, QualityPanelState};
 use crate::quant_panel::QuantizePanelState;
 use crate::teacache_panel::TeaCachePanelState;
+use crate::updater::UpdaterPanelState;
 use crate::viewer::AnimaSnarlViewer;
 use crate::widgets;
 use crate::worker::DesktopBackend;
@@ -83,6 +84,7 @@ pub struct AnimaDesktopApp {
     quant_panel: QuantizePanelState,
     teacache_panel: TeaCachePanelState,
     quality_panel: QualityPanelState,
+    updater: UpdaterPanelState,
     latest_preview_rgb: Option<PreviewRgb>,
 }
 
@@ -138,6 +140,7 @@ impl AnimaDesktopApp {
             quant_panel,
             teacache_panel,
             quality_panel,
+            updater: UpdaterPanelState::new(),
             latest_preview_rgb: None,
         })
     }
@@ -172,6 +175,7 @@ impl AnimaDesktopApp {
         }
         self.teacache_panel.poll(ctx);
         self.quality_panel.poll(ctx);
+        self.updater.poll();
         if self.last_vram_poll.elapsed() >= Duration::from_secs(1) {
             self.cached_vram_mb = self.backend.vram_info_mb();
             self.last_vram_poll = Instant::now();
@@ -455,6 +459,15 @@ impl AnimaDesktopApp {
         if ui.button(self.lang.toggle().short_label()).clicked() {
             self.toggle_language();
         }
+        let updates_label = if self.updater.has_available_update() {
+            egui::RichText::new(format!("{} ●", tr("Updates", self.lang)))
+                .color(egui::Color32::from_rgb(80, 190, 120))
+        } else {
+            egui::RichText::new(tr("Updates", self.lang))
+        };
+        if ui.button(updates_label).clicked() {
+            self.updater.toggle_open();
+        }
     }
 
     fn toggle_language(&mut self) {
@@ -618,6 +631,7 @@ impl eframe::App for AnimaDesktopApp {
         self.handle_dropped_files(ui.ctx());
         self.render_topbar(ui);
         self.render_sidebar(ui);
+        self.updater.ui_window(ui.ctx(), self.lang);
 
         let mut refresh_from_quant = false;
         let mut start_teacache_calib = false;
