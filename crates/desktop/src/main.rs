@@ -11,6 +11,8 @@ mod quant_panel;
 mod settings;
 mod settings_panel;
 mod teacache_panel;
+mod theme;
+mod ui_kit;
 mod updater;
 mod viewer;
 mod widgets;
@@ -19,26 +21,6 @@ mod workflow_io;
 
 use crate::app::AnimaDesktopApp;
 
-fn select_renderer() -> (eframe::Renderer, &'static str) {
-    #[cfg(all(feature = "glow", feature = "wgpu"))]
-    {
-        if let Ok(val) = std::env::var("ANIMA_RENDERER")
-            && val.eq_ignore_ascii_case("wgpu")
-        {
-            return (eframe::Renderer::Wgpu, "wgpu");
-        }
-        return (eframe::Renderer::Glow, "glow");
-    }
-    #[cfg(all(feature = "glow", not(feature = "wgpu")))]
-    {
-        (eframe::Renderer::Glow, "glow")
-    }
-    #[cfg(all(feature = "wgpu", not(feature = "glow")))]
-    {
-        (eframe::Renderer::Wgpu, "wgpu")
-    }
-}
-
 fn main() -> eframe::Result<()> {
     let log_path = logging::init();
     anima_core::diag::stage("desktop: startup");
@@ -46,7 +28,7 @@ fn main() -> eframe::Result<()> {
     let settings = settings::AppSettings::load_or_default();
     settings.apply_runtime_overrides();
     let models_dir = settings.resolved_models_dir();
-    let (renderer, renderer_name) = select_renderer();
+    let renderer_name = "wgpu";
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
         os = std::env::consts::OS,
@@ -60,7 +42,7 @@ fn main() -> eframe::Result<()> {
     );
 
     let native_options = eframe::NativeOptions {
-        renderer,
+        renderer: eframe::Renderer::Wgpu,
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1440.0, 900.0])
             .with_min_inner_size([960.0, 600.0]),

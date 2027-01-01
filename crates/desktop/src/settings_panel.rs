@@ -113,20 +113,15 @@ impl SettingsPanelState {
             ui.horizontal(|ui| {
                 ui.label(tr("Language:", lang));
                 let prev = settings.general.language;
-                ui.selectable_value(
+                crate::ui_kit::segmented_control(
+                    ui,
+                    "settings-language",
                     &mut settings.general.language,
-                    LanguageSetting::Auto,
-                    tr("Auto (System)", lang),
-                );
-                ui.selectable_value(
-                    &mut settings.general.language,
-                    LanguageSetting::ZhCn,
-                    "中文",
-                );
-                ui.selectable_value(
-                    &mut settings.general.language,
-                    LanguageSetting::EnUs,
-                    "English",
+                    &[
+                        (LanguageSetting::Auto, tr("Auto (System)", lang)),
+                        (LanguageSetting::ZhCn, "中文"),
+                        (LanguageSetting::EnUs, "English"),
+                    ],
                 );
                 if settings.general.language != prev {
                     action.language_changed = true;
@@ -235,25 +230,16 @@ impl SettingsPanelState {
             ui.horizontal(|ui| {
                 ui.label(tr("VRAM Strategy (ANIMA_VRAM_STRATEGY):", lang));
                 let prev = settings.performance.vram_strategy;
-                ui.selectable_value(
+                crate::ui_kit::segmented_control(
+                    ui,
+                    "settings-vram-strategy",
                     &mut settings.performance.vram_strategy,
-                    VramStrategySetting::Auto,
-                    tr("Auto (Env)", lang),
-                );
-                ui.selectable_value(
-                    &mut settings.performance.vram_strategy,
-                    VramStrategySetting::High,
-                    "High",
-                );
-                ui.selectable_value(
-                    &mut settings.performance.vram_strategy,
-                    VramStrategySetting::Normal,
-                    "Norm",
-                );
-                ui.selectable_value(
-                    &mut settings.performance.vram_strategy,
-                    VramStrategySetting::Low,
-                    "Low",
+                    &[
+                        (VramStrategySetting::Auto, tr("Auto (Env)", lang)),
+                        (VramStrategySetting::High, "High"),
+                        (VramStrategySetting::Normal, "Norm"),
+                        (VramStrategySetting::Low, "Low"),
+                    ],
                 );
                 if settings.performance.vram_strategy != prev {
                     action.mark_runtime_save();
@@ -321,23 +307,26 @@ fn render_kernel_toggles(
     action: &mut SettingsAction,
 ) {
     let p = &mut settings.performance;
-    let changed = ui
-        .checkbox(
-            &mut p.vae_flash_attn,
-            tr("VAE Flash Attention (ANIMA_NO_VAE_FLASH_ATTN)", lang),
-        )
-        .changed()
-        | ui.checkbox(
+    let changed = crate::ui_kit::toggle_switch(
+        ui,
+        &mut p.vae_flash_attn,
+        tr("VAE Flash Attention (ANIMA_NO_VAE_FLASH_ATTN)", lang),
+    )
+    .changed()
+        | crate::ui_kit::toggle_switch(
+            ui,
             &mut p.nvfp4_fused_qkv,
             tr("NVFP4 Fused QKV (ANIMA_NO_NVFP4_FUSED_QKV)", lang),
         )
         .changed()
-        | ui.checkbox(
+        | crate::ui_kit::toggle_switch(
+            ui,
             &mut p.sage_qkv_rope,
             tr("Sage QKV + RoPE (ANIMA_NO_SAGE_QKV_ROPE)", lang),
         )
         .changed()
-        | ui.checkbox(
+        | crate::ui_kit::toggle_switch(
+            ui,
             &mut p.fbcache_cond_graph,
             tr("FBCache Conditional Graph (ANIMA_FBCACHE_COND_GRAPH)", lang),
         )

@@ -3,10 +3,11 @@ use std::path::PathBuf;
 
 use anima_core::VramStrategy;
 use anima_weights::ModelInfo;
-use egui::{Color32, CornerRadius, Frame, Margin, Stroke};
-use egui_snarl::ui::{NodeLayout, PinPlacement, SnarlStyle};
+use egui_snarl::ui::SnarlStyle;
 
 use crate::i18n::{Language, tr};
+use crate::theme;
+use crate::ui_kit;
 use crate::worker::DesktopBackend;
 
 pub(crate) fn render_recent_workflows_combo(
@@ -44,22 +45,25 @@ pub(crate) fn render_hardware_section(
     let mut strategy = backend.vram_strategy();
     ui.horizontal(|ui| {
         ui.label(tr("VRAM:", lang));
-        ui.selectable_value(&mut strategy, VramStrategy::HighVram, "High");
-        ui.selectable_value(&mut strategy, VramStrategy::NormalVram, "Norm");
-        ui.selectable_value(&mut strategy, VramStrategy::LowVram, "Low");
+        ui_kit::segmented_control(
+            ui,
+            "sidebar-vram-strategy",
+            &mut strategy,
+            &[
+                (VramStrategy::HighVram, "High"),
+                (VramStrategy::NormalVram, "Norm"),
+                (VramStrategy::LowVram, "Low"),
+            ],
+        );
     });
     if strategy != backend.vram_strategy() {
         backend.set_vram_strategy(strategy);
     }
     if let Some((used_mb, total_mb)) = cached_vram_mb {
-        let frac = (used_mb as f32 / total_mb.max(1) as f32).clamp(0.0, 1.0);
-        ui.add(egui::ProgressBar::new(frac).text(format!(
-            "{:.1} / {:.1} GiB",
-            used_mb as f32 / 1024.0,
-            total_mb as f32 / 1024.0
-        )));
+        ui_kit::vram_gauge(ui, used_mb, total_mb);
     }
-    ui.button(tr("Unload VRAM", lang)).clicked()
+    ui.add_space(2.0);
+    ui_kit::accent_button(ui, tr("Unload VRAM", lang), true, false).clicked()
 }
 
 pub(crate) fn category_display_name(category: &str, lang: Language) -> &str {
@@ -98,64 +102,17 @@ pub(crate) fn ordered_model_categories(models: &[ModelInfo]) -> Vec<(&str, Vec<&
 }
 
 pub(crate) fn render_model_card(ui: &mut egui::Ui, model: &ModelInfo) {
-    ui.group(|ui| {
-        ui.strong(&model.filename);
-        let mut meta = format!("{:?} · {}", model.architecture, model.dtype);
-        if let Some(anima) = &model.anima_meta {
-            meta.push_str(&format!(" · {}b", anima.num_blocks));
-            if anima.is_quantized {
-                meta.push_str(" · quant");
-            }
-        }
-        ui.small(meta);
-    });
+    ui_kit::model_card(ui, model);
 }
 
 pub(crate) fn build_snarl_style(dark_mode: bool) -> SnarlStyle {
-    let (node_fill, node_stroke, bg_fill, bg_pattern_stroke) = if dark_mode {
-        (
-            Color32::from_rgb(0x1f, 0x24, 0x30),
-            Color32::from_rgb(0x33, 0x41, 0x55),
-            Color32::from_rgb(0x0f, 0x17, 0x2a),
-            Color32::from_rgb(0x1e, 0x29, 0x3b),
-        )
-    } else {
-        (
-            Color32::from_rgb(0xff, 0xff, 0xff),
-            Color32::from_rgb(0xcb, 0xd5, 0xe1),
-            Color32::from_rgb(0xf1, 0xf5, 0xf9),
-            Color32::from_rgb(0xe2, 0xe8, 0xf0),
-        )
-    };
-
-    SnarlStyle {
-        node_layout: Some(NodeLayout::coil()),
-        pin_placement: Some(PinPlacement::Edge),
-        pin_size: Some(7.0),
-        node_frame: Some(Frame {
-            inner_margin: Margin::symmetric(12, 8),
-            outer_margin: Margin::ZERO,
-            corner_radius: CornerRadius::same(8),
-            fill: node_fill,
-            stroke: Stroke::new(1.0, node_stroke),
-            shadow: egui::Shadow::NONE,
-        }),
-        bg_frame: Some(Frame {
-            inner_margin: Margin::ZERO,
-            outer_margin: Margin::ZERO,
-            corner_radius: CornerRadius::ZERO,
-            fill: bg_fill,
-            stroke: Stroke::NONE,
-            shadow: egui::Shadow::NONE,
-        }),
-        bg_pattern_stroke: Some(Stroke::new(1.0, bg_pattern_stroke)),
-        ..SnarlStyle::new()
-    }
+    theme::build_snarl_style(dark_mode)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui::Color32;
 
     fn luma(color: Color32) -> f32 {
         0.2126 * f32::from(color.r())

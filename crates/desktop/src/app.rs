@@ -27,6 +27,8 @@ use crate::quant_panel::QuantizePanelState;
 use crate::settings::{AppSettings, VramStrategySetting};
 use crate::settings_panel::{SettingsAction, SettingsPanelState};
 use crate::teacache_panel::TeaCachePanelState;
+use crate::theme::{self, Palette};
+use crate::ui_kit::{self, TabItem};
 use crate::updater::UpdaterPanelState;
 use crate::viewer::AnimaSnarlViewer;
 use crate::widgets;
@@ -102,6 +104,7 @@ impl AnimaDesktopApp {
         settings: AppSettings,
     ) -> Result<Self> {
         fonts::install_fonts(&cc.egui_ctx);
+        theme::install_theme(&cc.egui_ctx);
         let lang = settings.resolved_language();
         let backend = DesktopBackend::new(models_dir, cc.egui_ctx.clone())?;
         if let Some(strategy) = settings.resolved_vram_strategy() {
@@ -404,57 +407,65 @@ impl AnimaDesktopApp {
     }
 
     fn render_topbar_tabs(&mut self, ui: &mut egui::Ui) {
-        ui.strong("Anima Studio");
-        ui.separator();
-        ui.selectable_value(
-            &mut self.active_tab,
-            WorkspaceTab::Workflow,
-            tr("Workflow", self.lang),
+        let p = Palette::from_ui(ui);
+        ui.label(
+            egui::RichText::new("Anima Studio")
+                .strong()
+                .size(14.5)
+                .color(p.text_primary),
         );
-        ui.selectable_value(
-            &mut self.active_tab,
-            WorkspaceTab::Gallery,
-            tr("Gallery", self.lang),
+        let dot = self.updater.has_available_update().then_some(p.success);
+        let tabs = [
+            TabItem {
+                value: WorkspaceTab::Workflow,
+                label: tr("Workflow", self.lang),
+                dot_color: None,
+            },
+            TabItem {
+                value: WorkspaceTab::Gallery,
+                label: tr("Gallery", self.lang),
+                dot_color: None,
+            },
+            TabItem {
+                value: WorkspaceTab::Quantize,
+                label: tr("Quantize", self.lang),
+                dot_color: None,
+            },
+            TabItem {
+                value: WorkspaceTab::TeaCache,
+                label: tr("TeaCache", self.lang),
+                dot_color: None,
+            },
+            TabItem {
+                value: WorkspaceTab::Quality,
+                label: tr("Quality", self.lang),
+                dot_color: None,
+            },
+            TabItem {
+                value: WorkspaceTab::Settings,
+                label: tr("Settings", self.lang),
+                dot_color: dot,
+            },
+        ];
+        ui_kit::segmented_tabs(ui, "topbar-workspace-tabs", &mut self.active_tab, &tabs);
+        ui.label(
+            egui::RichText::new(self.renderer_name)
+                .monospace()
+                .size(11.0)
+                .color(p.text_muted),
         );
-        ui.selectable_value(
-            &mut self.active_tab,
-            WorkspaceTab::Quantize,
-            tr("Quantize", self.lang),
-        );
-        ui.selectable_value(
-            &mut self.active_tab,
-            WorkspaceTab::TeaCache,
-            tr("TeaCache", self.lang),
-        );
-        ui.selectable_value(
-            &mut self.active_tab,
-            WorkspaceTab::Quality,
-            tr("Quality", self.lang),
-        );
-        let settings_label = if self.updater.has_available_update() {
-            egui::RichText::new(format!("{} ●", tr("Settings", self.lang)))
-                .color(egui::Color32::from_rgb(80, 190, 120))
-        } else {
-            egui::RichText::new(tr("Settings", self.lang))
-        };
-        ui.selectable_value(&mut self.active_tab, WorkspaceTab::Settings, settings_label);
-        ui.separator();
-        ui.monospace(self.renderer_name);
-        ui.separator();
-        ui.label(&self.status_text);
+        ui_kit::status_pill(ui, &self.status_text, self.is_running);
     }
 
     fn render_topbar_actions(&mut self, ui: &mut egui::Ui) {
-        let run_btn = ui.add_enabled(
-            !self.is_running,
-            egui::Button::new(tr("Run Workflow", self.lang)),
-        );
-        if run_btn.clicked() {
+        if ui_kit::accent_button(ui, tr("Run Workflow", self.lang), !self.is_running, true)
+            .clicked()
+        {
             self.submit_workflow();
         }
-        let cancel_btn =
-            ui.add_enabled(self.is_running, egui::Button::new(tr("Cancel", self.lang)));
-        if cancel_btn.clicked() && self.backend.cancel() {
+        if ui_kit::accent_button(ui, tr("Cancel", self.lang), self.is_running, false).clicked()
+            && self.backend.cancel()
+        {
             self.status_text = tr("Cancelling...", self.lang).to_string();
         }
         ui.add(
@@ -564,7 +575,12 @@ impl AnimaDesktopApp {
     }
 
     fn render_topbar(&mut self, ui: &mut egui::Ui) {
-        egui::Panel::top("topbar").show(ui, |ui| {
+        let p = Palette::from_ui(ui);
+        let frame = egui::Frame::new()
+            .fill(p.panel_bg)
+            .inner_margin(egui::Margin::symmetric(12, 8))
+            .stroke(egui::Stroke::new(1.0, p.border_subtle));
+        egui::Panel::top("topbar").frame(frame).show(ui, |ui| {
             ui.horizontal(|ui| {
                 self.render_topbar_tabs(ui);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

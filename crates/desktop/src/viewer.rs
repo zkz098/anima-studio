@@ -1,12 +1,18 @@
 use std::collections::HashMap;
+use std::time::Duration;
 
 use anima_core::NodeSchema;
-use egui::{Color32, CursorIcon, Pos2, Rect, Sense, Stroke, TextureHandle, Ui, Vec2};
+use egui::{
+    Color32, CornerRadius, CursorIcon, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, Ui,
+    Vec2,
+};
 use egui_snarl::ui::{PinInfo, SnarlViewer};
 use egui_snarl::{InPin, NodeId, OutPin, Snarl};
 
 use crate::graph::{NodeProgress, NodeRunState, UiNode, new_node_from_schema, port_color};
 use crate::i18n::{Language, tr};
+use crate::theme::{Palette, category_accent};
+use crate::ui_kit;
 use crate::widgets;
 
 const RESIZE_GRIP_SIZE: f32 = 14.0;
@@ -84,24 +90,59 @@ impl AnimaSnarlViewer<'_> {
     }
 
     fn paint_corner_grip(ui: &Ui, rect: Rect, active: bool) {
+        let p = Palette::from_ui(ui);
         let color = if active {
-            Color32::from_rgb(0x60, 0xa5, 0xfa)
-        } else if ui.visuals().dark_mode {
-            Color32::from_rgba_unmultiplied(0x94, 0xa3, 0xb8, 0x90)
+            p.accent
         } else {
-            Color32::from_rgba_unmultiplied(0x47, 0x55, 0x69, 0x80)
+            ui_kit::with_alpha(p.text_muted, 145)
         };
-        let stroke = Stroke::new(1.2, color);
+        let stroke = Stroke::new(1.3, color);
         let br = rect.right_bottom();
         let painter = ui.painter();
         painter.line_segment(
-            [br + Vec2::new(-10.0, -3.0), br + Vec2::new(-3.0, -10.0)],
+            [br + Vec2::new(-10.0, -3.5), br + Vec2::new(-3.5, -10.0)],
             stroke,
         );
         painter.line_segment(
-            [br + Vec2::new(-6.0, -3.0), br + Vec2::new(-3.0, -6.0)],
+            [br + Vec2::new(-6.0, -3.5), br + Vec2::new(-3.5, -6.0)],
             stroke,
         );
+    }
+
+    fn paint_node_chrome(&self, ui: &Ui, rect: Rect, node_id: &str, category: &str) {
+        let p = Palette::from_ui(ui);
+        let painter = ui.painter();
+        let stripe_col = category_accent(category, ui.visuals().dark_mode);
+        let stripe = Rect::from_min_max(
+            Pos2::new(rect.left() + 10.0, rect.top() + 0.5),
+            Pos2::new(rect.right() - 10.0, rect.top() + 3.0),
+        );
+        painter.rect_filled(stripe, CornerRadius::same(2), stripe_col);
+
+        if self.run_states.get(node_id).copied() == Some(NodeRunState::Running) {
+            let time = ui.ctx().input(|i| i.time);
+            let pulse = ((time * 4.0).sin() * 0.5 + 0.5) as f32;
+            let glow_r = CornerRadius::same(12);
+            painter.rect_stroke(
+                rect.expand(2.0 + pulse * 1.5),
+                glow_r,
+                Stroke::new(
+                    2.0,
+                    ui_kit::with_alpha(p.running, (70.0 + pulse * 70.0) as u8),
+                ),
+                StrokeKind::Outside,
+            );
+            painter.rect_stroke(
+                rect.expand(5.0 + pulse * 3.0),
+                CornerRadius::same(14),
+                Stroke::new(
+                    3.0,
+                    ui_kit::with_alpha(p.running, (22.0 + pulse * 30.0) as u8),
+                ),
+                StrokeKind::Outside,
+            );
+            ui.ctx().request_repaint_after(Duration::from_millis(33));
+        }
     }
 }
 
@@ -143,11 +184,24 @@ impl SnarlViewer<UiNode> for AnimaSnarlViewer<'_> {
             .map(|n| (self.title(n), n.id.clone()))
             .unwrap_or_default();
         let target_w = self.node_target_width(&node_id);
+        let state = self.run_states.get(&node_id).copied().unwrap_or_default();
+        let p = Palette::from_ui(ui);
         ui.horizontal(|ui| {
             // Avoid right_to_left inside egui-snarl's header: it expands against max_rect and
             // feeds back into node_state width each frame, causing runaway infinite width.
             if let Some(w) = target_w {
                 ui.set_min_width(w);
+            }
+            let dot_color = match state {
+                NodeRunState::Idle => None,
+                NodeRunState::Running => Some(p.running),
+                NodeRunState::Cached => Some(p.warning),
+                NodeRunState::Done => Some(p.success),
+                NodeRunState::Error => Some(p.error),
+            };
+            if let Some(col) = dot_color {
+                let (dr, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                ui.painter().circle_filled(dr.center(), 3.5, col);
             }
             ui.strong(title);
             ui.add_space(6.0);
@@ -270,19 +324,24 @@ impl SnarlViewer<UiNode> for AnimaSnarlViewer<'_> {
         {
             let frac = (prog.step as f32 / prog.total as f32).clamp(0.0, 1.0);
             let label = format!("{}/{} ({:.2} it/s)", prog.step, prog.total, prog.it_per_sec);
-            ui.add(
-                egui::ProgressBar::new(frac)
-                    .desired_width(footer_w)
-                    .text(label),
-            );
+            ui_kit::slim_progress_bar(ui, (node_id, "progress"), frac, &label, footer_w);
         }
 
         if let Some(tex) = self.previews.get(node_id) {
-            let mut img = egui::Image::from_texture(tex).max_width(footer_w);
+            let p = Palette::from_ui(ui);
+            let mut img = egui::Image::from_texture(tex)
+                .max_width(footer_w)
+                .corner_radius(CornerRadius::same(6));
             if extra_h > 0.0 {
                 img = img.max_height(240.0 + extra_h);
             }
-            ui.add(img);
+            let resp = ui.add(img);
+            ui.painter().rect_stroke(
+                resp.rect,
+                CornerRadius::same(6),
+                Stroke::new(1.0, p.border_subtle),
+                StrokeKind::Inside,
+            );
         } else if self
             .schemas
             .get(&ui_node.node_type)
@@ -300,9 +359,18 @@ impl SnarlViewer<UiNode> for AnimaSnarlViewer<'_> {
         ui: &mut Ui,
         snarl: &mut Snarl<UiNode>,
     ) {
-        let Some(node_id) = snarl.get_node(node).map(|n| n.id.clone()) else {
+        let Some((node_id, node_type)) = snarl
+            .get_node(node)
+            .map(|n| (n.id.clone(), n.node_type.clone()))
+        else {
             return;
         };
+        let category = self
+            .schemas
+            .get(&node_type)
+            .map(|s| s.category.as_str())
+            .unwrap_or_default();
+        self.paint_node_chrome(ui, rect, &node_id, category);
 
         let corner = Rect::from_min_max(
             rect.right_bottom() - Vec2::splat(RESIZE_GRIP_SIZE),

@@ -13,14 +13,6 @@ on:
         required: false
         default: "sm_120"
         type: string
-      renderer:
-        description: "eframe rendering backend"
-        required: false
-        default: "glow"
-        type: choice
-        options:
-          - glow
-          - wgpu
 
 permissions:
   contents: read
@@ -146,18 +138,14 @@ jobs:
           # cudarc 0.19.10 supports up to 13.4; 13040 is ABI-compatible with CUDA 13.5.1.
           CUDARC_CUDA_VERSION: "13040"
         run: |
-          if ("${{ inputs.renderer }}" -eq "wgpu") {
-            cargo build --release -p anima-desktop --no-default-features --features wgpu,cuda
-          } else {
-            cargo build --release -p anima-desktop --features cuda
-          }
+          cargo build --release -p anima-desktop --features cuda
 
       - name: Stage Windows CUDA runtime files
         id: stage
         shell: pwsh
         env:
           ANIMA_CUDA_ARCH: ${{ inputs.cuda_arch || 'sm_120' }}
-          ANIMA_RENDERER: ${{ inputs.renderer || 'glow' }}
+          ANIMA_RENDERER: wgpu
         run: |
           $ErrorActionPreference = "Stop"
           $cargoToml = Get-Content -Path "Cargo.toml" -Raw
@@ -207,13 +195,13 @@ jobs:
       - name: Upload Windows CUDA binary
         uses: actions/upload-artifact@v4
         with:
-          name: anima-desktop-windows-x64-cuda-${{ inputs.renderer || 'glow' }}
+          name: anima-desktop-windows-x64-cuda-wgpu
           path: target/release/anima-desktop.exe
           if-no-files-found: error
 
       - name: Upload Windows CUDA Inno Setup installer
         uses: actions/upload-artifact@v4
         with:
-          name: anima-studio-windows-x64-cuda-${{ inputs.cuda_arch || 'sm_120' }}-${{ inputs.renderer || 'glow' }}-setup
+          name: anima-studio-windows-x64-cuda-${{ inputs.cuda_arch || 'sm_120' }}-wgpu-setup
           path: dist/${{ env.INSTALLER_BASENAME }}.exe
           if-no-files-found: error

@@ -43,7 +43,7 @@ rand_distr = "0.5"
 bindgen = "0.71"
 proptest = "1"
 egui = "0.38"
-eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "links", "system_fonts", "wayland", "x11"] }
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "links", "system_fonts", "wayland", "wgpu", "x11"] }
 egui-snarl = "0.14"
 wuff = { version = "0.2", default-features = false, features = ["brotli"] }
 sigilup = { version = "0.1.5", features = ["blocking"] }

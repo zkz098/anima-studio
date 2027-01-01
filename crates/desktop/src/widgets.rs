@@ -232,17 +232,10 @@ fn render_int_slider(
         .and_then(serde_json::Value::as_i64)
         .unwrap_or(default);
 
-    ui.vertical(|ui| {
-        ui.spacing_mut().slider_width = (widget_width - 68.0).max(80.0);
-        ui.label(name);
-        let mut slider = egui::Slider::new(&mut val, min..=max);
-        if step > 0 {
-            slider = slider.step_by(step as f64);
-        }
-        if ui.add(slider).changed() {
-            node.params.insert(name.to_string(), json!(val));
-        }
-    });
+    let salt = format!("{}:{name}:int", node.id);
+    if crate::ui_kit::drag_slider_i64(ui, salt, name, &mut val, min, max, step, widget_width) {
+        node.params.insert(name.to_string(), json!(val));
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -262,17 +255,10 @@ fn render_float_slider(
         .and_then(serde_json::Value::as_f64)
         .unwrap_or(default);
 
-    ui.vertical(|ui| {
-        ui.spacing_mut().slider_width = (widget_width - 68.0).max(80.0);
-        ui.label(name);
-        let mut slider = egui::Slider::new(&mut val, min..=max);
-        if step > 0.0 {
-            slider = slider.step_by(step);
-        }
-        if ui.add(slider).changed() {
-            node.params.insert(name.to_string(), json!(val));
-        }
-    });
+    let salt = format!("{}:{name}:float", node.id);
+    if crate::ui_kit::drag_slider_f64(ui, salt, name, &mut val, min, max, step, widget_width) {
+        node.params.insert(name.to_string(), json!(val));
+    }
 }
 
 fn render_seed(ui: &mut Ui, node: &mut UiNode, name: &str, default: i64, lang: Language) {
@@ -315,7 +301,7 @@ fn render_toggle(ui: &mut Ui, node: &mut UiNode, name: &str, default: bool) {
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(default);
 
-    if ui.checkbox(&mut val, name).changed() {
+    if crate::ui_kit::toggle_switch(ui, &mut val, name).changed() {
         node.params.insert(name.to_string(), json!(val));
     }
 }

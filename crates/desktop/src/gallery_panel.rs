@@ -131,7 +131,11 @@ impl GalleryPanelState {
                     .desired_width(180.0)
                     .hint_text(tr("Filter filename...", lang)),
             );
-            ui.checkbox(&mut self.only_with_workflow, tr("Workflow only", lang));
+            crate::ui_kit::toggle_switch(
+                ui,
+                &mut self.only_with_workflow,
+                tr("Workflow only", lang),
+            );
         });
         if let Some(err) = &self.last_error {
             ui.colored_label(Color32::from_rgb(0xef, 0x44, 0x44), err);
@@ -209,19 +213,31 @@ impl GalleryPanelState {
         lang: Language,
     ) -> bool {
         let is_sel = self.selected_path.as_ref() == Some(&item.path);
+        let p = crate::theme::Palette::from_ui(ui);
+        let cell_id = ui.make_persistent_id(("gallery-cell", &item.path));
         let stroke = if is_sel {
-            Stroke::new(2.0, Color32::from_rgb(0x3b, 0x82, 0xf6))
+            Stroke::new(2.0, p.accent)
         } else {
-            Stroke::new(1.0, ui.visuals().widgets.noninteractive.bg_stroke.color)
+            Stroke::new(1.0, p.border_subtle)
+        };
+        let fill = if is_sel {
+            crate::ui_kit::lerp_color(p.surface_elevated, p.accent_muted, 0.25)
+        } else {
+            p.surface_elevated
         };
         let frame = egui::Frame::new()
+            .fill(fill)
             .stroke(stroke)
-            .corner_radius(CornerRadius::same(6))
+            .corner_radius(CornerRadius::same(8))
             .inner_margin(egui::Margin::same(6));
         let resp = frame.show(ui, |ui| {
             ui.set_width(cell_w - 12.0);
             if let Some(tex) = self.ensure_thumb(ctx, &item.path) {
-                ui.add(egui::Image::from_texture(tex).max_size(Vec2::new(cell_w - 16.0, 128.0)));
+                ui.add(
+                    egui::Image::from_texture(tex)
+                        .max_size(Vec2::new(cell_w - 16.0, 128.0))
+                        .corner_radius(CornerRadius::same(5)),
+                );
             } else {
                 ui.allocate_space(Vec2::new(cell_w - 16.0, 96.0));
                 ui.small(tr("No preview", lang));
@@ -232,9 +248,40 @@ impl GalleryPanelState {
                 item.filename.clone()
             };
             ui.small(short);
-            let badge = if item.has_workflow { " · WF" } else { "" };
-            ui.small(format!("{}x{}{badge}", item.width, item.height));
+            ui.horizontal(|ui| {
+                ui.small(
+                    egui::RichText::new(format!("{}x{}", item.width, item.height))
+                        .color(p.text_secondary),
+                );
+                if item.has_workflow {
+                    let (br, _) =
+                        ui.allocate_exact_size(Vec2::new(24.0, 14.0), egui::Sense::hover());
+                    ui.painter()
+                        .rect_filled(br, CornerRadius::same(4), p.accent_muted);
+                    ui.painter().text(
+                        br.center(),
+                        egui::Align2::CENTER_CENTER,
+                        "WF",
+                        egui::FontId::monospace(9.5),
+                        p.accent,
+                    );
+                }
+            });
         });
+        let hover = ui
+            .ctx()
+            .animate_bool_with_time(cell_id, resp.response.hovered(), 0.12);
+        if !is_sel && hover > 0.01 {
+            ui.painter().rect_stroke(
+                resp.response.rect,
+                CornerRadius::same(8),
+                Stroke::new(
+                    1.0,
+                    crate::ui_kit::lerp_color(p.border_subtle, p.border_strong, hover),
+                ),
+                egui::StrokeKind::Inside,
+            );
+        }
         resp.response.interact(egui::Sense::click()).clicked()
     }
 

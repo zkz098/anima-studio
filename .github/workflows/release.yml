@@ -20,14 +20,6 @@ on:
         required: false
         default: "sm_120"
         type: string
-      renderer:
-        description: "eframe rendering backend"
-        required: false
-        default: "glow"
-        type: choice
-        options:
-          - glow
-          - wgpu
       security_epoch:
         description: "Monotonic sigilup security epoch (defaults to github.run_number)"
         required: false
@@ -226,11 +218,7 @@ jobs:
           if (-not (Test-Path -LiteralPath $env:ANIMA_MISANS_FONT -PathType Leaf)) {
             throw "Expected MiSans VF font missing at $env:ANIMA_MISANS_FONT"
           }
-          if ("${{ inputs.renderer }}" -eq "wgpu") {
-            cargo build --release -p anima-desktop --no-default-features --features wgpu,cuda
-          } else {
-            cargo build --release -p anima-desktop --features cuda
-          }
+          cargo build --release -p anima-desktop --features cuda
 
       - name: Stage Windows CUDA runtime files
         shell: pwsh
