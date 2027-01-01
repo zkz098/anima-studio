@@ -10,21 +10,9 @@ mod widgets;
 mod worker;
 mod workflow_io;
 
-use std::path::PathBuf;
-
 use tracing_subscriber::EnvFilter;
 
 use crate::app::AnimaDesktopApp;
-
-fn default_models_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("ANIMA_MODELS_DIR") {
-        return PathBuf::from(dir);
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        return PathBuf::from(home).join("ComfyUI").join("models");
-    }
-    PathBuf::from("/home/zkz098/ComfyUI/models")
-}
 
 fn select_renderer() -> (eframe::Renderer, &'static str) {
     #[cfg(all(feature = "glow", feature = "wgpu"))]
@@ -54,7 +42,7 @@ fn main() -> eframe::Result<()> {
         )
         .init();
 
-    let models_dir = default_models_dir();
+    let models_dir = anima_weights::default_models_dir();
     let (renderer, renderer_name) = select_renderer();
     tracing::info!(
         models_dir = %models_dir.display(),

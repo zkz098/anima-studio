@@ -12,8 +12,6 @@ pub use vae::*;
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
-
     use anima_core::NoiseSchedule;
     use anima_weights::{ModelArchitecture, inspect_safetensors};
     use candle_core::{DType, Device, Tensor};
@@ -134,14 +132,15 @@ mod tests {
     }
 
     #[test]
-    fn inspect_real_comfyui_anima_checkpoint() -> anyhow::Result<()> {
-        let path = Path::new(
-            "/home/zkz098/ComfyUI/models/diffusion_models/miaomiaoRealskin_anima13.safetensors",
-        );
+    fn inspect_real_anima_checkpoint() -> anyhow::Result<()> {
+        let models_dir = anima_weights::default_models_dir();
+        let path = models_dir
+            .join("diffusion_models")
+            .join("miaomiaoRealskin_anima13.safetensors");
         if !path.exists() {
             return Ok(());
         }
-        let info = inspect_safetensors(path, "diffusion_models")?;
+        let info = inspect_safetensors(&path, "diffusion_models")?;
         assert_eq!(info.architecture, ModelArchitecture::AnimaDiT);
         let meta = info.anima_meta.expect("anima_meta should be present");
         assert_eq!(meta.prefix, "net.");

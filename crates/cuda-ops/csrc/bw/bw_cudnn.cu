@@ -198,17 +198,18 @@ struct CudnnState {
 #ifdef _WIN32
         return try_load_env_bin("CUDA_PATH") || try_load_env_bin("CUDNN_PATH");
 #else
-        const char* home = std::getenv("HOME");
-        if (!home) return false;
-        std::string pattern = std::string(home) + "/ComfyUI/.venv/lib/python*/site-packages/nvidia/cudnn/lib";
-        glob_t g{};
-        if (glob(pattern.c_str(), 0, nullptr, &g) != 0) return false;
-        bool loaded = false;
-        for (size_t i = 0; i < g.gl_pathc && !loaded; ++i) {
-            loaded = try_load_dir(g.gl_pathv[i]);
+        const char* env_vars[] = {"CUDNN_PATH", "CUDA_PATH", "CUDA_HOME"};
+        for (const char* var : env_vars) {
+            const char* val = std::getenv(var);
+            if (!val || val[0] == '\0') continue;
+            std::string base(val);
+            if (try_load_dir(base + "/lib64") || try_load_dir(base + "/lib")) return true;
         }
-        globfree(&g);
-        return loaded;
+        const char* std_dirs[] = {"/usr/local/cuda/lib64", "/usr/lib/x86_64-linux-gnu"};
+        for (const char* dir : std_dirs) {
+            if (try_load_dir(dir)) return true;
+        }
+        return false;
 #endif
     }
 

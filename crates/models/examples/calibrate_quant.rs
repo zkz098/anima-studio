@@ -40,10 +40,9 @@ struct CalibCli {
 
 fn parse_cli(args: &[String]) -> CalibCli {
     CalibCli {
-        models_dir: PathBuf::from(
-            parse_arg(args, "--models-dir")
-                .unwrap_or_else(|| "/home/zkz098/ComfyUI/models".to_string()),
-        ),
+        models_dir: parse_arg(args, "--models-dir")
+            .map(PathBuf::from)
+            .unwrap_or_else(anima_weights::default_models_dir),
         dit_name: parse_arg(args, "--dit")
             .unwrap_or_else(|| "miaomiaoRealskin_anima13.safetensors".to_string()),
         te_name: parse_arg(args, "--te")
@@ -99,7 +98,7 @@ fn stratified_indices(total_steps: usize, pick: usize) -> Vec<bool> {
 
 fn encode_prompts(cli: &CalibCli, device: &Device, dtype: DType) -> Result<(Vec<Tensor>, Tensor)> {
     let te_path = cli.models_dir.join("text_encoders").join(&cli.te_name);
-    let tok_dir = AnimaTokenizer::default_comfy_dir();
+    let tok_dir = AnimaTokenizer::resolve_dir(Some(&cli.models_dir));
     let te = Qwen3TextEncoder::from_safetensors(&te_path, &tok_dir, device, dtype)?;
     let neg_cond = te.encode_prompt(DEFAULT_NEG)?;
     let mut pos_conds = Vec::with_capacity(cli.n_prompts);

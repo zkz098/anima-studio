@@ -6,11 +6,9 @@ use anyhow::{Context, Result};
 use memmap2::MmapOptions;
 use safetensors::tensor::SafeTensors;
 use serde::{Deserialize, Serialize};
-use ts_rs::TS;
 
 /// High-level model family detected from `.safetensors` header metadata.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export, export_to = "../../../web/src/generated/")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ModelArchitecture {
     AnimaDiT,
     CosmosPredict2DiT,
@@ -22,8 +20,7 @@ pub enum ModelArchitecture {
 }
 
 /// Structural hyperparameters extracted from an Anima / Cosmos-Predict2 header.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export, export_to = "../../../web/src/generated/")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AnimaModelMeta {
     pub prefix: String,
     pub model_channels: usize,
@@ -35,9 +32,8 @@ pub struct AnimaModelMeta {
     pub is_quantized: bool,
 }
 
-/// Lightweight metadata summary returned by `GET /api/models`.
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
-#[ts(export, export_to = "../../../web/src/generated/")]
+/// Lightweight metadata summary returned by model scanning.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelInfo {
     pub category: String,
     pub path: String,
@@ -45,7 +41,6 @@ pub struct ModelInfo {
     pub architecture: ModelArchitecture,
     pub dtype: String,
     pub tensor_count: usize,
-    #[ts(type = "number")]
     pub file_size_bytes: u64,
     pub anima_meta: Option<AnimaModelMeta>,
 }
@@ -256,17 +251,4 @@ pub fn scan_models_dir(root: &Path) -> Vec<ModelInfo> {
     }
 
     results
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn export_weights_ts_bindings() {
-        let cfg = ts_rs::Config::from_env();
-        ModelArchitecture::export_all(&cfg).expect("export ModelArchitecture");
-        AnimaModelMeta::export_all(&cfg).expect("export AnimaModelMeta");
-        ModelInfo::export_all(&cfg).expect("export ModelInfo");
-    }
 }

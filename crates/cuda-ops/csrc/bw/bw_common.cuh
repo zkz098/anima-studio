@@ -24,7 +24,6 @@
 #include <windows.h>
 #else
 #include <dlfcn.h>
-#include <glob.h>
 #include <sys/mman.h>
 #endif
 #include <map>

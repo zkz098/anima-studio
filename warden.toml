@@ -7,12 +7,11 @@ roots = [
     "crates/weights/src",
     "crates/models/src",
     "crates/graph/src",
-    "crates/server/src",
     "crates/desktop/src",
 ]
 
 [dag.workspace]
-forbid_deps = ["anima-server", "anima-desktop"]
+forbid_deps = ["anima-desktop"]
 
 [[dag.workspace.layers]]
 name = "foundation"
@@ -33,11 +32,6 @@ allow = ["foundation", "weights"]
 name = "graph"
 crates = ["anima-graph"]
 allow = ["foundation", "weights", "models"]
-
-[[dag.workspace.layers]]
-name = "server"
-crates = ["anima-server"]
-allow = ["foundation", "weights", "models", "graph"]
 
 [[dag.workspace.layers]]
 name = "desktop"

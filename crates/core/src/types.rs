@@ -3,7 +3,6 @@ use std::sync::Arc;
 
 use candle_core::Tensor;
 use serde::{Deserialize, Serialize};
-use ts_rs::TS;
 
 pub use crate::traits::ConditioningEntry;
 use crate::traits::{AutoEncoder, DenoiserModel, TextEncoder};
@@ -19,11 +18,9 @@ pub trait ModelHandle: Send + Sync {
 }
 
 /// Scalar parameter passed between nodes or configured via UI widgets.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value")]
-#[ts(export, export_to = "../../../web/src/generated/")]
 pub enum ScalarValue {
-    #[ts(type = "number")]
     Int(i64),
     Float(f64),
     Bool(bool),
@@ -92,8 +89,7 @@ impl std::fmt::Debug for Value {
 }
 
 /// Explicit memory management strategy for NVIDIA GPU + CPU systems.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[ts(export, export_to = "../../../web/src/generated/")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VramStrategy {
     HighVram,
     NormalVram,

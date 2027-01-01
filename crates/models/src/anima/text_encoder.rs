@@ -171,14 +171,24 @@ pub struct AnimaTokenizer {
     t5: Tokenizer,
 }
 
+fn find_tokenizer_subdir(root: &Path, candidates: &[&str]) -> PathBuf {
+    for name in candidates {
+        let p = root.join(name);
+        if p.exists() {
+            return p;
+        }
+    }
+    root.join(candidates[0])
+}
+
 impl AnimaTokenizer {
-    pub fn from_comfy_dir(te_dir: &Path) -> Result<Self> {
-        let qwen_dir = te_dir.join("qwen25_tokenizer");
+    pub fn from_dir(tok_dir: &Path) -> Result<Self> {
+        let qwen_dir = find_tokenizer_subdir(tok_dir, &["qwen25_tokenizer", "qwen"]);
         let qwen_json = qwen_dir.join("tokenizer.json");
         let qwen = if qwen_json.exists() {
             Tokenizer::from_file(&qwen_json).map_err(|e| {
                 anyhow::anyhow!(
-                    "failed to load Qwen tokenizer from {}: {e}",
+                    "failed to load Qwen tokenizer from {}: {e} (place qwen25_tokenizer/ and t5_tokenizer/ under <models_dir>/tokenizers or set ANIMA_TOKENIZER_DIR)",
                     qwen_json.display()
                 )
             })?
@@ -190,7 +200,12 @@ impl AnimaTokenizer {
                 merges.to_str().context("non-utf8 qwen merges path")?,
             )
             .build()
-            .map_err(|e| anyhow::anyhow!("failed to build Qwen BPE tokenizer: {e}"))?;
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "failed to build Qwen BPE tokenizer from {}: {e} (place qwen25_tokenizer/ and t5_tokenizer/ under <models_dir>/tokenizers or set ANIMA_TOKENIZER_DIR)",
+                    qwen_dir.display()
+                )
+            })?;
             let mut tok = Tokenizer::new(bpe);
             tok.with_normalizer(Some(NFC))
                 .map_err(|e| anyhow::anyhow!("failed to set Qwen NFC normalizer: {e}"))?;
@@ -209,10 +224,11 @@ impl AnimaTokenizer {
             tok
         };
 
-        let t5_path = te_dir.join("t5_tokenizer").join("tokenizer.json");
+        let t5_dir = find_tokenizer_subdir(tok_dir, &["t5_tokenizer", "t5"]);
+        let t5_path = t5_dir.join("tokenizer.json");
         let t5 = Tokenizer::from_file(&t5_path).map_err(|e| {
             anyhow::anyhow!(
-                "failed to load T5XXL tokenizer from {}: {e}",
+                "failed to load T5XXL tokenizer from {}: {e} (place qwen25_tokenizer/ and t5_tokenizer/ under <models_dir>/tokenizers or set ANIMA_TOKENIZER_DIR)",
                 t5_path.display()
             )
         })?;
@@ -220,14 +236,47 @@ impl AnimaTokenizer {
         Ok(Self { qwen, t5 })
     }
 
-    pub fn default_comfy_dir() -> PathBuf {
+    /// Resolve the tokenizer directory independently of any external UI installation.
+    ///
+    /// Search order:
+    /// 1. `ANIMA_TOKENIZER_DIR` env var
+    /// 2. `<models_dir>/tokenizers` (if exists)
+    /// 3. `./tokenizers` (if exists)
+    /// 4. `<exe_dir>/tokenizers` (if exists)
+    /// 5. Platform data dir (`<data_dir>/tokenizers`, if exists)
+    /// 6. Fallback `<models_dir>/tokenizers` or `./tokenizers`
+    pub fn resolve_dir(models_dir: Option<&Path>) -> PathBuf {
         if let Ok(dir) = std::env::var("ANIMA_TOKENIZER_DIR") {
-            return PathBuf::from(dir);
+            let trimmed = dir.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
         }
-        if let Ok(home) = std::env::var("HOME") {
-            return PathBuf::from(home).join("ComfyUI/comfy/text_encoders");
+        if let Some(mdir) = models_dir {
+            let candidate = mdir.join("tokenizers");
+            if candidate.exists() {
+                return candidate;
+            }
         }
-        PathBuf::from("/home/zkz098/ComfyUI/comfy/text_encoders")
+        let cwd_tok = PathBuf::from("tokenizers");
+        if cwd_tok.exists() {
+            return cwd_tok;
+        }
+        if let Ok(exe) = std::env::current_exe()
+            && let Some(exe_dir) = exe.parent()
+        {
+            let exe_tok = exe_dir.join("tokenizers");
+            if exe_tok.exists() {
+                return exe_tok;
+            }
+        }
+        if let Some(data_dir) = anima_weights::platform_data_dir() {
+            let data_tok = data_dir.join("tokenizers");
+            if data_tok.exists() {
+                return data_tok;
+            }
+        }
+        models_dir.map(|d| d.join("tokenizers")).unwrap_or(cwd_tok)
     }
 
     /// Encode prompt into `(qwen_ids, t5_ids, t5_weights)`.
@@ -489,7 +538,7 @@ impl Qwen3TextEncoder {
         if !model_path.exists() {
             bail!("Qwen3 text encoder not found: {}", model_path.display());
         }
-        let tokenizer = AnimaTokenizer::from_comfy_dir(tokenizer_dir)?;
+        let tokenizer = AnimaTokenizer::from_dir(tokenizer_dir)?;
         let cfg = Qwen3Config::qwen3_06b();
         // SAFETY: read-only memory mapping of local safetensors weights.
         let vb = unsafe { VarBuilder::from_mmaped_safetensors(&[model_path], dtype, device)? };
@@ -510,7 +559,7 @@ impl Qwen3TextEncoder {
         if !model_path.exists() {
             bail!("Qwen3 text encoder not found: {}", model_path.display());
         }
-        let tokenizer = AnimaTokenizer::from_comfy_dir(tokenizer_dir)?;
+        let tokenizer = AnimaTokenizer::from_dir(tokenizer_dir)?;
         let cfg = Qwen3Config::qwen3_06b();
         let mut tensors = crate::common::load_safetensors_with_quant_and_lora(
             model_path,
@@ -741,13 +790,13 @@ mod tests {
 
     #[test]
     fn real_tokenizer_splits_digits_and_truncates_t5() -> Result<()> {
-        let te_dir = AnimaTokenizer::default_comfy_dir();
-        if !te_dir.join("qwen25_tokenizer").join("vocab.json").exists()
-            || !te_dir.join("t5_tokenizer").join("tokenizer.json").exists()
+        let tok_dir = AnimaTokenizer::resolve_dir(None);
+        if !tok_dir.join("qwen25_tokenizer").join("vocab.json").exists()
+            || !tok_dir.join("t5_tokenizer").join("tokenizer.json").exists()
         {
             return Ok(());
         }
-        let tok = AnimaTokenizer::from_comfy_dir(&te_dir)?;
+        let tok = AnimaTokenizer::from_dir(&tok_dir)?;
         let (q_ids, _, _) = tok.encode("2026")?;
         assert_eq!(
             q_ids.len(),

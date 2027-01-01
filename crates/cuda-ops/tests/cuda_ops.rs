@@ -219,18 +219,17 @@ fn cuda_graph_capture_and_replay() -> Result<()> {
     Ok(())
 }
 
+fn test_diffusion_model_path(filename: &str) -> std::path::PathBuf {
+    let root = std::env::var("ANIMA_MODELS_DIR").unwrap_or_else(|_| "models".to_string());
+    Path::new(&root).join("diffusion_models").join(filename)
+}
+
 #[test]
 fn real_blackwell_mxfp8_and_nvfp4_linear_accuracy() -> Result<()> {
     let _nvfp4_guard = lock_nvfp4_test();
-    let bf_path = Path::new(
-        "/home/zkz098/ComfyUI/models/diffusion_models/MiaoMiao RealSkin _Anima2.9b_v1_n.safetensors",
-    );
-    let mx_path = Path::new(
-        "/home/zkz098/ComfyUI/models/diffusion_models/MiaoMiao_RealSkin_Anima_mxfp8.safetensors",
-    );
-    let fp4_path = Path::new(
-        "/home/zkz098/ComfyUI/models/diffusion_models/MiaoMiao RealSkin _Anima2.9b_v1_n_nvfp4.safetensors",
-    );
+    let bf_path = test_diffusion_model_path("MiaoMiao RealSkin _Anima2.9b_v1_n.safetensors");
+    let mx_path = test_diffusion_model_path("MiaoMiao_RealSkin_Anima_mxfp8.safetensors");
+    let fp4_path = test_diffusion_model_path("MiaoMiao RealSkin _Anima2.9b_v1_n_nvfp4.safetensors");
     if !bf_path.exists() || !mx_path.exists() || !fp4_path.exists() {
         return Ok(());
     }
@@ -442,9 +441,7 @@ fn fused_bf16_ops_and_adaln_nvfp4_prequant_accuracy() -> Result<()> {
     }
 
     // 6. adaln_quantize_nvfp4_bf16 + nvfp4_linear_prequant vs fused_adaln + nvfp4_linear
-    let fp4_path = Path::new(
-        "/home/zkz098/ComfyUI/models/diffusion_models/MiaoMiao RealSkin _Anima2.9b_v1_n_nvfp4.safetensors",
-    );
+    let fp4_path = test_diffusion_model_path("MiaoMiao RealSkin _Anima2.9b_v1_n_nvfp4.safetensors");
     if fp4_path.exists() {
         let key = "net.blocks.2.self_attn.q_proj.weight";
         let f4_file = File::open(fp4_path)?;
@@ -587,9 +584,7 @@ fn fused_rmsnorm_rope_strided_v_and_gelu_adaln_nvfp4() -> Result<()> {
     }
 
     // 3. gelu_nvfp4_linear, adaln_nvfp4_linear, adaln_nvfp4_qkv
-    let fp4_path = Path::new(
-        "/home/zkz098/ComfyUI/models/diffusion_models/MiaoMiao RealSkin _Anima2.9b_v1_n_nvfp4.safetensors",
-    );
+    let fp4_path = test_diffusion_model_path("MiaoMiao RealSkin _Anima2.9b_v1_n_nvfp4.safetensors");
     if fp4_path.exists() {
         let f4_file = File::open(fp4_path)?;
         // SAFETY: read-only memory mapping of local safetensors file for test verification.
@@ -834,9 +829,7 @@ fn residual_gate_adaln_and_vae_u8_accuracy() -> Result<()> {
     println!("residual_gate_adaln_layernorm_packed: cos_x={cos_x:.6} cos_norm={cos_n:.6}");
     assert!(cos_x > 0.99999 && cos_n > 0.99999);
 
-    let fp4_path = Path::new(
-        "/home/zkz098/ComfyUI/models/diffusion_models/MiaoMiao RealSkin _Anima2.9b_v1_n_nvfp4.safetensors",
-    );
+    let fp4_path = test_diffusion_model_path("MiaoMiao RealSkin _Anima2.9b_v1_n_nvfp4.safetensors");
     if fp4_path.exists() {
         let f4_file = File::open(fp4_path)?;
         // SAFETY: read-only memory mapping of local safetensors file for test verification.
@@ -1085,9 +1078,7 @@ fn cudnn_nhwc_vae_ops_accuracy() -> Result<()> {
 #[test]
 fn fused_mxfp8_ops_accuracy() -> Result<()> {
     let dev = Device::new_cuda(0)?;
-    let mx_path = Path::new(
-        "/home/zkz098/ComfyUI/models/diffusion_models/MiaoMiao_RealSkin_Anima_mxfp8.safetensors",
-    );
+    let mx_path = test_diffusion_model_path("MiaoMiao_RealSkin_Anima_mxfp8.safetensors");
     if !mx_path.exists() {
         println!("skipping fused_mxfp8_ops_accuracy: model not found");
         return Ok(());
@@ -1197,9 +1188,7 @@ fn beta1_inplace_add_and_pinned_async_h2d() -> Result<()> {
     assert_eq!(got, data, "pinned async H2D bytes mismatch");
 
     // 2. beta=1.0 in-place add on MXFP8 (real checkpoint weights, cache-miss + cache-hit)
-    let mx_path = Path::new(
-        "/home/zkz098/ComfyUI/models/diffusion_models/MiaoMiao_RealSkin_Anima_mxfp8.safetensors",
-    );
+    let mx_path = test_diffusion_model_path("MiaoMiao_RealSkin_Anima_mxfp8.safetensors");
     if mx_path.exists() {
         let file = File::open(mx_path)?;
         // SAFETY: read-only memory mapping of local safetensors file for test verification.
@@ -1233,9 +1222,7 @@ fn beta1_inplace_add_and_pinned_async_h2d() -> Result<()> {
     }
 
     // 3. beta=1.0 in-place add on NVFP4 (real checkpoint weights, cache-miss + cache-hit)
-    let nv_path = Path::new(
-        "/home/zkz098/ComfyUI/models/diffusion_models/MiaoMiao RealSkin _Anima2.9b_v1_n_nvfp4.safetensors",
-    );
+    let nv_path = test_diffusion_model_path("MiaoMiao RealSkin _Anima2.9b_v1_n_nvfp4.safetensors");
     if nv_path.exists() {
         let file = File::open(nv_path)?;
         // SAFETY: read-only memory mapping of local safetensors file for test verification.

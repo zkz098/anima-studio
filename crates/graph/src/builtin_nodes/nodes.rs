@@ -216,7 +216,7 @@ impl NodeExecutor for LoadTextEncoderNode {
             .and_then(|v| v.as_str())
             .unwrap_or("qwen_3_06b_base.safetensors");
         let path = self.models_dir.join("text_encoders").join(name);
-        let tok_dir = AnimaTokenizer::default_comfy_dir();
+        let tok_dir = AnimaTokenizer::resolve_dir(Some(&self.models_dir));
         let inner = self
             .pool
             .get_or_load_te(&path, &tok_dir, &self.device, self.dtype)?;

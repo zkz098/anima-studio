@@ -6,7 +6,6 @@ members = [
     "crates/weights",
     "crates/models",
     "crates/graph",
-    "crates/server",
     "crates/desktop",
 ]
 
@@ -29,13 +28,9 @@ safetensors = "0.8"
 memmap2 = "0.9"
 petgraph = "0.8"
 blake3 = "1"
-axum = { version = "0.8", features = ["ws"] }
-tokio = { version = "1", features = ["full"] }
 tokio-util = "0.7"
-tower-http = { version = "0.6", features = ["cors", "fs"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-ts-rs = { version = "12", features = ["serde-compat", "serde-json-impl"] }
 anyhow = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
@@ -45,7 +40,6 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg"]
 base64 = "0.22"
 rand = "0.9"
 rand_distr = "0.5"
-futures-util = "0.3"
 bindgen = "0.71"
 proptest = "1"
 egui = "0.38"

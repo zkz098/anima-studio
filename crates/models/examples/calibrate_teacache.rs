@@ -102,10 +102,9 @@ fn eval_poly_f64(c: &[f64; 5], x: f64) -> f64 {
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
-    let models_dir = PathBuf::from(
-        parse_arg(&args, "--models-dir")
-            .unwrap_or_else(|| "/home/zkz098/ComfyUI/models".to_string()),
-    );
+    let models_dir = parse_arg(&args, "--models-dir")
+        .map(PathBuf::from)
+        .unwrap_or_else(anima_weights::default_models_dir);
     let dit_name = parse_arg(&args, "--dit")
         .unwrap_or_else(|| "miaomiaoRealskin_anima13.safetensors".to_string());
     let te_name =
@@ -150,7 +149,7 @@ fn main() -> Result<()> {
     let _ = anima_cuda_ops::cuda_mempool_set_threshold(u64::MAX);
 
     let te_path = models_dir.join("text_encoders").join(&te_name);
-    let tok_dir = AnimaTokenizer::default_comfy_dir();
+    let tok_dir = AnimaTokenizer::resolve_dir(Some(&models_dir));
     println!("loading text encoder: {}", te_path.display());
     let te = Qwen3TextEncoder::from_safetensors(&te_path, &tok_dir, &device, dtype)?;
     let neg_cond = te.encode_prompt(neg)?;

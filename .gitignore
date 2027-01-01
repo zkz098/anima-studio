@@ -1,7 +1,7 @@
 target/
-web/node_modules/
-web/dist/
 *.log
 .DS_Store
 output_*.png
+output/
+models/
 crates/desktop/assets/fonts/MiSansVF.*

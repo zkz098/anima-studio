@@ -1,11 +1,9 @@
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
-use ts_rs::TS;
 
 /// Wire type for node inputs/outputs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
-#[ts(export, export_to = "../../../web/src/generated/")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PortType {
     Model,
     TextEncoder,
@@ -20,19 +18,14 @@ pub enum PortType {
     Bool,
 }
 
-/// Declarative UI widget definition sent from backend to SolidJS frontend.
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+/// Declarative UI widget definition for node input controls.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
-#[ts(export, export_to = "../../../web/src/generated/")]
 pub enum WidgetConfig {
     IntSlider {
-        #[ts(type = "number")]
         min: i64,
-        #[ts(type = "number")]
         max: i64,
-        #[ts(type = "number")]
         step: i64,
-        #[ts(type = "number")]
         default: i64,
     },
     FloatSlider {
@@ -57,13 +50,11 @@ pub enum WidgetConfig {
         default: bool,
     },
     Seed {
-        #[ts(type = "number")]
         default: i64,
     },
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
-#[ts(export, export_to = "../../../web/src/generated/")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PortSchema {
     pub name: String,
     pub port_type: PortType,
@@ -71,8 +62,7 @@ pub struct PortSchema {
     pub widget: Option<WidgetConfig>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
-#[ts(export, export_to = "../../../web/src/generated/")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeSchema {
     pub id: String,
     pub display_name: String,
@@ -83,20 +73,17 @@ pub struct NodeSchema {
     pub custom_ui: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
-#[ts(export, export_to = "../../../web/src/generated/")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeInstance {
     pub id: String,
     pub node_type: String,
     pub title: Option<String>,
     pub x: f64,
     pub y: f64,
-    #[ts(type = "Record<string, unknown>")]
     pub params: HashMap<String, serde_json::Value>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
-#[ts(export, export_to = "../../../web/src/generated/")]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EdgeBinding {
     pub id: String,
     pub from_node: String,
@@ -105,17 +92,15 @@ pub struct EdgeBinding {
     pub to_port: String,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize, TS)]
-#[ts(export, export_to = "../../../web/src/generated/")]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WorkflowGraph {
     pub nodes: Vec<NodeInstance>,
     pub edges: Vec<EdgeBinding>,
 }
 
-/// Realtime events pushed over WebSocket from `anima-server` to SolidJS.
-#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+/// Realtime execution events emitted by the DAG executor to `anima-desktop`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event")]
-#[ts(export, export_to = "../../../web/src/generated/")]
 pub enum ServerEvent {
     JobQueued {
         job_id: String,
@@ -144,12 +129,10 @@ pub enum ServerEvent {
     NodeFinished {
         job_id: String,
         node_id: String,
-        #[ts(type = "number")]
         elapsed_ms: u64,
     },
     WorkflowFinished {
         job_id: String,
-        #[ts(type = "number")]
         elapsed_ms: u64,
     },
     WorkflowCancelled {
@@ -160,25 +143,4 @@ pub enum ServerEvent {
         node_id: Option<String>,
         message: String,
     },
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::types::{ScalarValue, VramStrategy};
-
-    #[test]
-    fn export_ts_bindings() {
-        let cfg = ts_rs::Config::from_env();
-        PortType::export_all(&cfg).expect("export PortType");
-        WidgetConfig::export_all(&cfg).expect("export WidgetConfig");
-        PortSchema::export_all(&cfg).expect("export PortSchema");
-        NodeSchema::export_all(&cfg).expect("export NodeSchema");
-        NodeInstance::export_all(&cfg).expect("export NodeInstance");
-        EdgeBinding::export_all(&cfg).expect("export EdgeBinding");
-        WorkflowGraph::export_all(&cfg).expect("export WorkflowGraph");
-        ServerEvent::export_all(&cfg).expect("export ServerEvent");
-        ScalarValue::export_all(&cfg).expect("export ScalarValue");
-        VramStrategy::export_all(&cfg).expect("export VramStrategy");
-    }
 }
