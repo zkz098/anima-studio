@@ -4,12 +4,15 @@ mod loader;
 mod lora;
 mod lora_bypass;
 mod lycoris;
+mod quantize;
+mod quantize_ops;
+mod quantize_report;
 
 use candle_core::{DType, Device, Tensor};
 
 pub use self::dequant::{
-    FP4_E2M1_LUT, dequantize_mxfp8, dequantize_nvfp4, e8m0_to_f32, f32_to_fp8_e4m3,
-    fp8_e4m3_to_f32, from_blocked,
+    FP4_E2M1_LUT, dequantize_mxfp8, dequantize_nvfp4, e8m0_to_f32, f32_to_e8m0_scale,
+    f32_to_fp4_e2m1, f32_to_fp8_e4m3, fp8_e4m3_to_f32, from_blocked, to_blocked,
 };
 pub use self::linear::{LinearLayer, NativeQuantWeights};
 pub use self::loader::{
@@ -20,6 +23,15 @@ pub use self::lora::{
     load_native_blackwell_weights_with_lora_ex, load_safetensors_with_quant_and_lora,
 };
 pub use self::lora_bypass::{LoraAdapterEntry, LoraBypass, LoraSigmaGuard, set_active_lora_sigma};
+pub use self::quantize::{
+    KeepReason, LayerQuantMetrics, LayerQuantStatus, QuantFormat, QuantizeConfig, QuantizeReport,
+    quantize_safetensors_file,
+};
+pub use self::quantize_ops::{
+    Mxfp8QuantizedWeight, Nvfp4QuantizedWeight, ScaleCalibration, compute_weight_quant_metrics,
+    quantize_mxfp8_f32, quantize_mxfp8_f32_with_calibration, quantize_nvfp4_f32,
+    quantize_nvfp4_f32_with_calibration,
+};
 
 /// Slab layout metadata for zero-copy typed GPU ping-pong streaming of offloaded DiT blocks.
 #[derive(Debug, Clone)]
@@ -159,32 +171,6 @@ mod tests {
     use candle_nn::Linear;
 
     use super::*;
-
-    fn to_blocked(input: &[u8], rows: usize, cols: usize) -> Vec<u8> {
-        let n_rb = rows.div_ceil(128);
-        let n_cb = cols.div_ceil(4);
-        let mut out = vec![0u8; n_rb * 128 * n_cb * 4];
-        for rb in 0..n_rb {
-            for r_local in 0..128 {
-                let r = rb * 128 + r_local;
-                let g = r_local / 32;
-                let r_in = r_local % 32;
-                for cb in 0..n_cb {
-                    for c_in in 0..4 {
-                        let c = cb * 4 + c_in;
-                        let val = if r < rows && c < cols {
-                            input[r * cols + c]
-                        } else {
-                            0
-                        };
-                        let dst = (((rb * n_cb + cb) * 32 + r_in) * 4 + g) * 4 + c_in;
-                        out[dst] = val;
-                    }
-                }
-            }
-        }
-        out
-    }
 
     #[test]
     fn from_blocked_roundtrip_padded_and_aligned() -> Result<()> {

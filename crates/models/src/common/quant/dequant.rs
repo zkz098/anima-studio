@@ -58,6 +58,81 @@ pub fn e8m0_to_f32(b: u8) -> f32 {
     }
 }
 
+/// Encode a group `amax` into an OCP E8M0 exponent-only scale byte (matching `bw_common.cuh`).
+pub fn f32_to_e8m0_scale(amax: f32) -> u8 {
+    if amax <= 0.0 || !amax.is_finite() {
+        return 127;
+    }
+    let ratio = amax * (1.0f32 / 448.0f32);
+    let bits = ratio.to_bits();
+    let mut exp_val = ((bits >> 23) & 0xFF) as i32;
+    if (bits & 0x007F_FFFF) != 0 {
+        exp_val += 1;
+    }
+    exp_val.clamp(1, 254) as u8
+}
+
+/// Encode a scalar into a 4-bit OCP FP4 E2M1 code (IEEE round-to-nearest-even).
+pub fn f32_to_fp4_e2m1(v: f32) -> u8 {
+    if v.is_nan() {
+        return 0;
+    }
+    let a = v.abs();
+    // Tie-breaking to even codes (0, 2, 4, 6) at midpoints 0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0.
+    let mag = if a <= 0.25 {
+        0u8
+    } else if a < 0.75 {
+        1u8
+    } else if a <= 1.25 {
+        2u8
+    } else if a < 1.75 {
+        3u8
+    } else if a <= 2.5 {
+        4u8
+    } else if a < 3.5 {
+        5u8
+    } else if a <= 5.0 {
+        6u8
+    } else {
+        7u8
+    };
+    if v.is_sign_negative() && mag != 0 {
+        0x08 | mag
+    } else {
+        mag
+    }
+}
+
+/// Forward ComfyUI `comfy/float.py::to_blocked` (cuBLAS 128×4 block-scaling swizzle).
+///
+/// Maps row-major `[rows, cols]` into a padded swizzled buffer of shape
+/// `[128*ceil_div(rows,128), 4*ceil_div(cols,4)]` (same flat layout as cuBLASLt).
+pub fn to_blocked(input: &[u8], rows: usize, cols: usize) -> Vec<u8> {
+    let n_rb = rows.div_ceil(128);
+    let n_cb = cols.div_ceil(4);
+    let mut out = vec![0u8; n_rb * 128 * n_cb * 4];
+    for rb in 0..n_rb {
+        for r_local in 0..128 {
+            let r = rb * 128 + r_local;
+            let g = r_local / 32;
+            let r_in = r_local % 32;
+            for cb in 0..n_cb {
+                for c_in in 0..4 {
+                    let c = cb * 4 + c_in;
+                    let val = if r < rows && c < cols {
+                        input[r * cols + c]
+                    } else {
+                        0
+                    };
+                    let dst = (((rb * n_cb + cb) * 32 + r_in) * 4 + g) * 4 + c_in;
+                    out[dst] = val;
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Inverse of ComfyUI `comfy/float.py::to_blocked` (cuBLAS 128×4 block-scaling swizzle).
 ///
 /// Maps a padded swizzled buffer of shape `[32*ceil_div(rows,128), 16*ceil_div(cols,4)]`
