@@ -665,6 +665,8 @@ fn run_quant_worker(
     tx: mpsc::Sender<QuantEvent>,
     ctx: egui::Context,
 ) {
+    crate::logging::ensure_thread_stack_guarantee();
+    anima_core::diag::stage("quant_panel: worker started");
     let calib = if calib_path.is_empty() {
         None
     } else {

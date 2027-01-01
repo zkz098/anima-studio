@@ -1,3 +1,4 @@
+pub mod diag;
 pub mod png_meta;
 pub mod schema;
 pub mod traits;

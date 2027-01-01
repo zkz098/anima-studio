@@ -5,6 +5,7 @@ mod fonts;
 mod gallery_panel;
 mod graph;
 mod i18n;
+mod logging;
 mod quality_panel;
 mod quant_panel;
 mod settings;
@@ -15,8 +16,6 @@ mod viewer;
 mod widgets;
 mod worker;
 mod workflow_io;
-
-use tracing_subscriber::EnvFilter;
 
 use crate::app::AnimaDesktopApp;
 
@@ -41,20 +40,22 @@ fn select_renderer() -> (eframe::Renderer, &'static str) {
 }
 
 fn main() -> eframe::Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| EnvFilter::new("anima_desktop=info,info")),
-        )
-        .init();
+    let log_path = logging::init();
+    anima_core::diag::stage("desktop: startup");
 
     let settings = settings::AppSettings::load_or_default();
     settings.apply_runtime_overrides();
     let models_dir = settings.resolved_models_dir();
     let (renderer, renderer_name) = select_renderer();
     tracing::info!(
+        version = env!("CARGO_PKG_VERSION"),
+        os = std::env::consts::OS,
+        arch = std::env::consts::ARCH,
+        log_path = %log_path.display(),
         models_dir = %models_dir.display(),
         renderer = renderer_name,
+        cuda_available = anima_cuda_ops::cuda_available(),
+        attn_backend = ?anima_cuda_ops::selected_attn_backend(),
         "starting Anima Studio desktop"
     );
 

@@ -162,15 +162,19 @@ impl TeaCachePanelState {
         let spawn_res = std::thread::Builder::new()
             .name("anima-teacache-calib".into())
             .spawn(move || {
+                crate::logging::ensure_thread_stack_guarantee();
+                anima_core::diag::stage("teacache_panel: worker started");
                 let res = calibrate_teacache_with_progress(&cfg, &worker_cancel, |p| {
                     let _ = tx.send(CalibEvent::Progress(p));
                     ctx.request_repaint();
                 });
                 match res {
                     Ok(prof) => {
+                        anima_core::diag::stage("teacache_panel: worker finished ok");
                         let _ = tx.send(CalibEvent::Finished(prof));
                     }
                     Err(err) => {
+                        anima_core::diag::stage(format!("teacache_panel: worker error: {err}"));
                         let _ = tx.send(CalibEvent::Failed(err.to_string()));
                     }
                 }

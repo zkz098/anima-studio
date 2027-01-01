@@ -183,9 +183,20 @@ impl DagExecutor {
                 cancel,
                 emit,
             };
+            anima_core::diag::stage(format!("dag: node {} ({}) start", node.id, node.node_type));
             let outputs = match executor.execute(&ctx, &inputs, &node.params) {
-                Ok(out) => out,
+                Ok(out) => {
+                    anima_core::diag::stage(format!(
+                        "dag: node {} ({}) done",
+                        node.id, node.node_type
+                    ));
+                    out
+                }
                 Err(err) => {
+                    anima_core::diag::stage(format!(
+                        "dag: node {} ({}) error",
+                        node.id, node.node_type
+                    ));
                     emit(ServerEvent::Error {
                         job_id: Some(job_id.to_string()),
                         node_id: Some(node.id.clone()),

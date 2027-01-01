@@ -90,7 +90,9 @@ pub fn load_native_blackwell_weights_ex(
         .with_context(|| format!("failed to open checkpoint {}", path.display()))?;
     // SAFETY: read-only memory mapping of local safetensors file.
     let mmap = unsafe { MmapOptions::new().map(&file)? };
+    anima_core::diag::stage("quant_loader: madvise_willneed");
     anima_cuda_ops::madvise_willneed(&mmap);
+    anima_core::diag::stage("quant_loader: SafeTensors::deserialize");
     let st = SafeTensors::deserialize(&mmap)
         .with_context(|| format!("failed to deserialize checkpoint {}", path.display()))?;
 
@@ -556,6 +558,9 @@ mod cuda_loader {
             .map(|n| n.get())
             .unwrap_or(4)
             .clamp(1, 8);
+        anima_core::diag::stage(format!(
+            "quant_loader: ParallelUploadPool::new ({n_workers})"
+        ));
         let pool = anima_cuda_ops::ParallelUploadPool::new(n_workers, 32 * 1024 * 1024)?;
 
         let mut dense_gpu: HashMap<String, Tensor> = HashMap::with_capacity(names.len());
@@ -596,11 +601,15 @@ mod cuda_loader {
         }
 
         // Record event on compute stream after ALL GPU allocations, so worker streams wait safely.
+        anima_core::diag::stage("quant_loader: pool.mark_allocs");
         pool.mark_allocs(device)?;
+        anima_core::diag::stage("quant_loader: run_upload_workers");
         let cpu_items = run_upload_workers(&pool, &work, n_workers)?;
+        anima_core::diag::stage("quant_loader: pool.finish");
         pool.finish()?;
         drop(pool);
 
+        anima_core::diag::stage("quant_loader: assemble_results");
         let quant_store = assemble_results(cpu_items, pending_quants, &mut dense_cpu)?;
         Ok((dense_gpu, dense_cpu, quant_store))
     }

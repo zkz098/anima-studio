@@ -444,6 +444,7 @@ int run_block_scaled_matmul(DeviceState& st, cudaDataType_t ab_type, cublasLtMat
         if (h_st != CUBLAS_STATUS_SUCCESS || returned == 0) {
             fprintf(stderr, "cublasLtMatmulAlgoGetHeuristic failed: status=%d returned=%d (M_pad=%d N=%d K=%d)\n",
                     static_cast<int>(h_st), returned, M_pad, N, K);
+            fflush(stderr);
             return -13;
         }
 
@@ -470,6 +471,7 @@ int run_block_scaled_matmul(DeviceState& st, cudaDataType_t ab_type, cublasLtMat
                        plan.c_desc, d_out, plan.c_desc, &plan.algo, st.workspace, WORKSPACE_BYTES, stream);
     if (m_st != CUBLAS_STATUS_SUCCESS) {
         fprintf(stderr, "cublasLtMatmul failed: status=%d (M_pad=%d N=%d K=%d)\n", static_cast<int>(m_st), M_pad, N, K);
+        fflush(stderr);
         return -15;
     }
 

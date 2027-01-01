@@ -158,6 +158,8 @@ fn run_worker_loop(
     active_cancel: Arc<Mutex<Option<CancellationToken>>>,
     egui_ctx: egui::Context,
 ) {
+    crate::logging::ensure_thread_stack_guarantee();
+    anima_core::diag::stage("worker: loop started");
     let mut executor = DagExecutor::new(registry);
     while let Ok(cmd) = job_rx.recv() {
         let job = match cmd {
@@ -189,7 +191,10 @@ fn run_worker_loop(
             egui_ctx.request_repaint();
         };
 
+        let short_id = &job.job_id[..job.job_id.len().min(8)];
+        anima_core::diag::stage(format!("worker: job {short_id} start"));
         if let Err(err) = executor.execute(&job.job_id, &job.workflow, &job.cancel, &emit) {
+            anima_core::diag::stage(format!("worker: job {short_id} error: {err}"));
             tracing::error!(job_id = %job.job_id, error = %err, "workflow failed");
             let _ = event_tx.send(ServerEvent::Error {
                 job_id: Some(job.job_id.clone()),
@@ -197,6 +202,8 @@ fn run_worker_loop(
                 message: err.to_string(),
             });
             egui_ctx.request_repaint();
+        } else {
+            anima_core::diag::stage(format!("worker: job {short_id} done"));
         }
 
         if let Ok(mut slot) = active_cancel.lock() {

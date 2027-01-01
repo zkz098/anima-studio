@@ -254,19 +254,26 @@ impl AnimaDiT {
         let prefix = meta.prefix.trim_end_matches('.');
         let keep_opt = resident_blocks.map(|k| k.max(1).min(cfg.num_blocks));
 
-        if !meta.is_quantized && patches.is_empty() {
-            return Self::load_unquantized_mmap(path, cfg, &meta, prefix, device, dtype, keep_opt);
-        }
-        if meta.is_quantized
+        let model = if !meta.is_quantized && patches.is_empty() {
+            anima_core::diag::stage("dit_loader: unquantized mmap start");
+            Self::load_unquantized_mmap(path, cfg, &meta, prefix, device, dtype, keep_opt)?
+        } else if meta.is_quantized
             && anima_cuda_ops::cuda_available()
             && device.is_cuda()
             && dtype == DType::BF16
         {
-            return Self::load_blackwell_quantized(
+            anima_core::diag::stage("dit_loader: blackwell quantized start");
+            Self::load_blackwell_quantized(
                 path, cfg, &meta, prefix, patches, device, dtype, keep_opt,
-            );
-        }
-        Self::load_dequantized_fallback(path, cfg, &meta, prefix, patches, device, dtype, keep_opt)
+            )?
+        } else {
+            anima_core::diag::stage("dit_loader: dequantized fallback start");
+            Self::load_dequantized_fallback(
+                path, cfg, &meta, prefix, patches, device, dtype, keep_opt,
+            )?
+        };
+        anima_core::diag::stage("dit_loader: done");
+        Ok(model)
     }
 
     pub fn is_streaming_offload(&self) -> bool {

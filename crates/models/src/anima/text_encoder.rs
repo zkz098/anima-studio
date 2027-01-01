@@ -185,6 +185,10 @@ impl AnimaTokenizer {
     pub fn from_dir(tok_dir: &Path) -> Result<Self> {
         let qwen_dir = find_tokenizer_subdir(tok_dir, &["qwen25_tokenizer", "qwen"]);
         let qwen_json = qwen_dir.join("tokenizer.json");
+        anima_core::diag::stage(format!(
+            "tokenizer: loading qwen from {}",
+            qwen_dir.display()
+        ));
         let qwen = if qwen_json.exists() {
             Tokenizer::from_file(&qwen_json).map_err(|e| {
                 anyhow::anyhow!(
@@ -226,6 +230,7 @@ impl AnimaTokenizer {
 
         let t5_dir = find_tokenizer_subdir(tok_dir, &["t5_tokenizer", "t5"]);
         let t5_path = t5_dir.join("tokenizer.json");
+        anima_core::diag::stage(format!("tokenizer: loading t5 from {}", t5_path.display()));
         let t5 = Tokenizer::from_file(&t5_path).map_err(|e| {
             anyhow::anyhow!(
                 "failed to load T5XXL tokenizer from {}: {e} (place qwen25_tokenizer/ and t5_tokenizer/ under <models_dir>/tokenizers or set ANIMA_TOKENIZER_DIR)",
@@ -233,6 +238,7 @@ impl AnimaTokenizer {
             )
         })?;
 
+        anima_core::diag::stage("tokenizer: loaded");
         Ok(Self { qwen, t5 })
     }
 
@@ -287,6 +293,7 @@ impl AnimaTokenizer {
     /// - Qwen gets clean un-emphasized text with `min_length = 1` (padded with `151643` if empty).
     /// - T5XXL receives emphasis weights from `(tag:1.2)` / `((tag))` syntax.
     pub fn encode(&self, text: &str) -> Result<(Vec<u32>, Vec<u32>, Vec<f32>)> {
+        anima_core::diag::stage("tokenizer: encode start");
         let segments = parse_prompt_emphasis(text);
         let clean_text = if segments.is_empty() {
             text.to_string()
@@ -325,6 +332,11 @@ impl AnimaTokenizer {
         // Append T5XXL EOS token (1) with neutral weight 1.0 (total length always <= 512).
         t5_ids.push(1);
         t5_weights.push(1.0);
+        anima_core::diag::stage(format!(
+            "tokenizer: encode done (qwen={}, t5={})",
+            qwen_ids.len(),
+            t5_ids.len()
+        ));
         Ok((qwen_ids, t5_ids, t5_weights))
     }
 }
@@ -402,6 +414,12 @@ impl Qwen3Attention {
 
         // Zero-transpose [B, S, H, D] FA2 fast path with native GQA (zero repeat_kv, zero causal mask!).
         if b == 1 && anima_cuda_ops::supports_flash_attn_bshd(&q) {
+            static FIRST_BSHD_ATTN: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(true);
+            let trace = FIRST_BSHD_ATTN.swap(false, std::sync::atomic::Ordering::Relaxed);
+            if trace {
+                anima_core::diag::stage("qwen3_attn: bshd fused_rmsnorm_rope");
+            }
             let cos_s = cos.narrow(0, 0, 1)?;
             let sin_s = sin.narrow(0, 0, 1)?;
             let q = anima_cuda_ops::fused_rmsnorm_rope_3d_bshd_bf16(
@@ -426,11 +444,23 @@ impl Qwen3Attention {
                 0,
                 self.rms_norm_eps as f32,
             )?;
+            if trace {
+                anima_core::diag::stage("qwen3_attn: bshd flash_attn_fa2_bshd");
+            }
             let out = anima_cuda_ops::flash_attn_fa2_bshd(&q, &k, &v, scale as f32, true)?;
+            if trace {
+                anima_core::diag::stage("qwen3_attn: bshd done");
+            }
             let out = out.reshape((b, s, self.n_heads * self.head_dim))?;
             return self.o_proj.forward(&out);
         }
 
+        static FIRST_FALLBACK_ATTN: std::sync::atomic::AtomicBool =
+            std::sync::atomic::AtomicBool::new(true);
+        let trace_fb = FIRST_FALLBACK_ATTN.swap(false, std::sync::atomic::Ordering::Relaxed);
+        if trace_fb {
+            anima_core::diag::stage("qwen3_attn: fallback start");
+        }
         let q = self.q_norm.forward(&q)?.transpose(1, 2)?.contiguous()?;
         let k = self.k_norm.forward(&k)?.transpose(1, 2)?.contiguous()?;
         let v = v.transpose(1, 2)?.contiguous()?;
@@ -443,8 +473,14 @@ impl Qwen3Attention {
         let v = repeat_kv(&v, n_rep)?;
 
         let out = if anima_cuda_ops::supports_flash_attn(&q) {
+            if trace_fb {
+                anima_core::diag::stage("qwen3_attn: fallback flash_attn_bf16");
+            }
             anima_cuda_ops::flash_attn_bf16(&q, &k, &v, scale as f32, true)?
         } else {
+            if trace_fb {
+                anima_core::diag::stage("qwen3_attn: fallback sdpa");
+            }
             let mut attn = (q.matmul(&k.transpose(2, 3)?)? * scale)?;
             if let Some(mask) = causal_mask {
                 attn = attn.broadcast_add(mask)?;
@@ -452,6 +488,9 @@ impl Qwen3Attention {
             let attn = candle_nn::ops::softmax_last_dim(&attn)?;
             attn.matmul(&v)?
         };
+        if trace_fb {
+            anima_core::diag::stage("qwen3_attn: fallback done");
+        }
         let out =
             out.transpose(1, 2)?
                 .contiguous()?
@@ -547,11 +586,16 @@ impl Qwen3TextEncoder {
             // SAFETY: best-effort read-only mmap to trigger async OS page-cache prefetch.
             && let Ok(mmap) = unsafe { memmap2::MmapOptions::new().map(&file) }
         {
+            anima_core::diag::stage("qwen3_te: madvise_willneed");
             anima_cuda_ops::madvise_willneed(&mmap);
         }
+        anima_core::diag::stage("qwen3_te: from_mmaped_safetensors");
         // SAFETY: read-only memory mapping of local safetensors weights.
         let vb = unsafe { VarBuilder::from_mmaped_safetensors(&[model_path], dtype, device)? };
-        Self::build_from_vb(vb.pp("model"), cfg, tokenizer, dtype, device)
+        anima_core::diag::stage("qwen3_te: build_from_vb");
+        let model = Self::build_from_vb(vb.pp("model"), cfg, tokenizer, dtype, device)?;
+        anima_core::diag::stage("qwen3_te: loaded");
+        Ok(model)
     }
 
     pub fn from_safetensors_with_patches(
@@ -631,22 +675,33 @@ impl Qwen3TextEncoder {
 
     pub fn forward_ids(&self, input_ids: &Tensor) -> Result<Tensor> {
         let (b, s) = input_ids.dims2()?;
-        let mut x = self.embed_tokens.forward(input_ids)?;
-        let (cos, sin) = self.rope.forward(b, s, x.device(), self.dtype)?;
         let use_fa2 = anima_cuda_ops::cuda_available()
-            && x.device().is_cuda()
+            && input_ids.device().is_cuda()
             && self.dtype == DType::BF16
             && anima_cuda_ops::selected_attn_backend() != anima_cuda_ops::AttnBackend::Sdpa;
+        anima_core::diag::stage(format!(
+            "qwen3_te: forward_ids start (b={b}, s={s}, use_fa2={use_fa2})"
+        ));
+        let mut x = self.embed_tokens.forward(input_ids)?;
+        let (cos, sin) = self.rope.forward(b, s, x.device(), self.dtype)?;
         let mask = if use_fa2 {
             None
         } else {
             Self::build_causal_mask(s, self.dtype, x.device())?
         };
 
-        for layer in &self.layers {
+        for (i, layer) in self.layers.iter().enumerate() {
+            if i == 0 {
+                anima_core::diag::stage("qwen3_te: layer 0 start");
+            }
             x = layer.forward(x, &cos, &sin, mask.as_ref())?;
+            if i == 0 {
+                anima_core::diag::stage("qwen3_te: layer 0 done");
+            }
         }
-        Ok(self.norm.forward(&x)?)
+        let out = self.norm.forward(&x)?;
+        anima_core::diag::stage("qwen3_te: forward_ids done");
+        Ok(out)
     }
 
     /// Encode plain prompt text directly into an `Anima` `ConditioningEntry`.
