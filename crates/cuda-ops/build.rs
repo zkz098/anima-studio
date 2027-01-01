@@ -90,7 +90,7 @@ impl BuildConfig {
 
         // Track build configuration changes in a stamp file to force rebuild only when flags change.
         let stamp_path = out_dir.join("build_stamp.txt");
-        let stamp_val = format!("v4|{is_windows}|{arch}|{bw_arch}|{ccbin:?}|{werror}|{ptxas_v}");
+        let stamp_val = format!("v5|{is_windows}|{arch}|{bw_arch}|{ccbin:?}|{werror}|{ptxas_v}");
         let prev_stamp = fs::read_to_string(&stamp_path).ok();
         let force_all = prev_stamp.as_deref() != Some(stamp_val.as_str());
         if force_all {
@@ -194,7 +194,11 @@ fn run_nvcc(cfg: &BuildConfig, mut cmd: Command, src: &str) {
 
 fn compile_single_bw(cfg: &BuildConfig, src: &str, obj_path: &Path) {
     let bw_host_flags = if cfg.is_windows {
-        if cfg.werror { "/MD,/W3,/WX" } else { "/MD,/W3" }
+        if cfg.werror {
+            "/MD,/W3,/Zc:preprocessor,/WX"
+        } else {
+            "/MD,/W3,/Zc:preprocessor"
+        }
     } else if cfg.werror {
         "-fPIC,-Wall,-Wextra,-Wno-unused-parameter,-Wreorder,-Wformat=2,-Werror"
     } else {
@@ -280,7 +284,7 @@ fn compile_sage_source(cfg: &BuildConfig) -> (PathBuf, bool) {
     }
 
     let sage_host_flags = if cfg.is_windows {
-        "/MD,/W3"
+        "/MD,/W3,/Zc:preprocessor"
     } else {
         "-fPIC,-Wall,-Wno-unused-parameter,-Wno-sign-compare"
     };
