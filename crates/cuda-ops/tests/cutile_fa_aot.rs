@@ -2,8 +2,8 @@
 
 use anima_cuda_ops::{
     capture_cuda_graph, copy_tensor_inplace, cutile_fa_aot_bhsd_bf16, cutile_fa_aot_bshd_bf16,
-    cutile_fa_aot_bshd_strided_v_bf16, cutile_fa_aot_supported, flash_attn_fa2,
-    flash_attn_fa2_bshd, flash_attn_fa2_bshd_strided_v, launch_cuda_graph,
+    cutile_fa_aot_bshd_strided_v_bf16, cutile_fa_aot_supported, flash_attn_wmma_bf16,
+    launch_cuda_graph,
 };
 use candle_core::{DType, Device, Result, Tensor};
 use std::time::Instant;
@@ -33,6 +33,47 @@ fn to_f32_vec(t: &Tensor) -> Result<Vec<f32>> {
     t.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()
 }
 
+fn repeat_kv_bhsd(x: &Tensor, repeat: usize) -> Result<Tensor> {
+    if repeat == 1 {
+        return Ok(x.clone());
+    }
+    let (b, h_k, s, d) = x.dims4()?;
+    x.unsqueeze(2)?
+        .broadcast_as((b, h_k, repeat, s, d))?
+        .contiguous()?
+        .reshape((b, h_k * repeat, s, d))
+}
+
+fn sdpa_ref_bhsd(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    scale: f32,
+    is_causal: bool,
+) -> Result<Tensor> {
+    let (_b, h, sq, _d) = q.dims4()?;
+    let (_bk, h_k, sk, _dk) = k.dims4()?;
+    let qf = q.to_dtype(DType::F32)?;
+    let kf = repeat_kv_bhsd(&k.to_dtype(DType::F32)?, h / h_k)?;
+    let vf = repeat_kv_bhsd(&v.to_dtype(DType::F32)?, h / h_k)?;
+    let mut scores = (qf.matmul(&kf.transpose(2, 3)?.contiguous()?)? * scale as f64)?;
+    if is_causal {
+        let mut mask = vec![0.0f32; sq * sk];
+        for i in 0..sq {
+            for j in (i + 1)..sk {
+                mask[i * sk + j] = f32::NEG_INFINITY;
+            }
+        }
+        let mt = Tensor::from_vec(mask, (1, 1, sq, sk), q.device())?;
+        scores = scores.broadcast_add(&mt)?;
+    }
+    let max = scores.max_keepdim(scores.rank() - 1)?;
+    let exp = scores.broadcast_sub(&max)?.exp()?;
+    let sum = exp.sum_keepdim(scores.rank() - 1)?;
+    let attn = exp.broadcast_div(&sum)?;
+    attn.matmul(&vf)
+}
+
 #[test]
 fn cutile_fa_aot_all_16_cubins_accuracy() -> Result<()> {
     let dev = Device::new_cuda(0)?;
@@ -40,7 +81,7 @@ fn cutile_fa_aot_all_16_cubins_accuracy() -> Result<()> {
         println!("SKIP: GPU does not match embedded sm_120 cubins");
         return Ok(());
     }
-    println!("\n=== Pure-Driver AOT cutile FA (16 sm_120 cubins, zero cutile runtime dep) ===");
+    println!("\n=== Pure-Driver AOT cutile FA (16 sm_120 cubins vs F32 SDPA reference) ===");
 
     for d in [64usize, 128usize] {
         for is_causal in [false, true] {
@@ -60,7 +101,15 @@ fn cutile_fa_aot_all_16_cubins_accuracy() -> Result<()> {
                 let q = Tensor::randn(0.0f32, 0.5, (b, sq, h, d), &dev)?.to_dtype(DType::BF16)?;
                 let k = Tensor::randn(0.0f32, 0.5, (b, sk, h_k, d), &dev)?.to_dtype(DType::BF16)?;
                 let v = Tensor::randn(0.0f32, 0.5, (b, sk, h_k, d), &dev)?.to_dtype(DType::BF16)?;
-                let ref_bshd = flash_attn_fa2_bshd(&q, &k, &v, scale, is_causal)?;
+                let ref_bshd = sdpa_ref_bhsd(
+                    &q.transpose(1, 2)?.contiguous()?,
+                    &k.transpose(1, 2)?.contiguous()?,
+                    &v.transpose(1, 2)?.contiguous()?,
+                    scale,
+                    is_causal,
+                )?
+                .transpose(1, 2)?
+                .contiguous()?;
                 let aot_bshd = cutile_fa_aot_bshd_bf16(&q, &k, &v, scale, is_causal)?;
                 dev.synchronize()?;
                 let cos = cosine_sim(&to_f32_vec(&aot_bshd)?, &to_f32_vec(&ref_bshd)?);
@@ -79,7 +128,7 @@ fn cutile_fa_aot_all_16_cubins_accuracy() -> Result<()> {
                     Tensor::randn(0.0f32, 0.5, (b, h_k, sk, d), &dev)?.to_dtype(DType::BF16)?;
                 let vb =
                     Tensor::randn(0.0f32, 0.5, (b, h_k, sk, d), &dev)?.to_dtype(DType::BF16)?;
-                let ref_bhsd = flash_attn_fa2(&qb, &kb, &vb, scale, is_causal)?;
+                let ref_bhsd = sdpa_ref_bhsd(&qb, &kb, &vb, scale, is_causal)?;
                 let aot_bhsd = cutile_fa_aot_bhsd_bf16(&qb, &kb, &vb, scale, is_causal)?;
                 dev.synchronize()?;
                 let cos_b = cosine_sim(&to_f32_vec(&aot_bhsd)?, &to_f32_vec(&ref_bhsd)?);
@@ -102,9 +151,20 @@ fn cutile_fa_aot_all_16_cubins_accuracy() -> Result<()> {
     let v_col_offset = 8usize;
     let row_stride = h_k * d + 24;
     let v_packed = Tensor::randn(0.0f32, 0.5, (b, sk, row_stride), &dev)?.to_dtype(DType::BF16)?;
+    let v_slice = v_packed
+        .narrow(2, v_col_offset, h_k * d)?
+        .contiguous()?
+        .reshape((b, sk, h_k, d))?;
     let scale = (d as f64).powf(-0.5) as f32;
-    let ref_sv =
-        flash_attn_fa2_bshd_strided_v(&q, &k, &v_packed, row_stride, v_col_offset, scale, false)?;
+    let ref_sv = sdpa_ref_bhsd(
+        &q.transpose(1, 2)?.contiguous()?,
+        &k.transpose(1, 2)?.contiguous()?,
+        &v_slice.transpose(1, 2)?.contiguous()?,
+        scale,
+        false,
+    )?
+    .transpose(1, 2)?
+    .contiguous()?;
     let aot_sv = cutile_fa_aot_bshd_strided_v_bf16(
         &q,
         &k,
@@ -184,7 +244,7 @@ fn cutile_fa_aot_release_bench() -> Result<()> {
         return Ok(());
     }
     let iters = 20usize;
-    println!("\n=== Pure-Driver AOT cutile FA vs FA2 Benchmark ===");
+    println!("\n=== Pure-Driver AOT cutile FA vs WMMA Benchmark ===");
 
     for &(b, s, h, d, is_bshd) in &[
         (2usize, 4096usize, 16usize, 128usize, true),
@@ -196,17 +256,20 @@ fn cutile_fa_aot_release_bench() -> Result<()> {
             let q = Tensor::randn(0.0f32, 0.5, (b, s, h, d), &dev)?.to_dtype(DType::BF16)?;
             let k = Tensor::randn(0.0f32, 0.5, (b, s, h, d), &dev)?.to_dtype(DType::BF16)?;
             let v = Tensor::randn(0.0f32, 0.5, (b, s, h, d), &dev)?.to_dtype(DType::BF16)?;
+            let qb = q.transpose(1, 2)?.contiguous()?;
+            let kb = k.transpose(1, 2)?.contiguous()?;
+            let vb = v.transpose(1, 2)?.contiguous()?;
             for _ in 0..5 {
-                let _ = flash_attn_fa2_bshd(&q, &k, &v, scale, false)?;
+                let _ = flash_attn_wmma_bf16(&qb, &kb, &vb, scale, false)?;
                 let _ = cutile_fa_aot_bshd_bf16(&q, &k, &v, scale, false)?;
             }
             dev.synchronize()?;
             let t0 = Instant::now();
             for _ in 0..iters {
-                let _ = flash_attn_fa2_bshd(&q, &k, &v, scale, false)?;
+                let _ = flash_attn_wmma_bf16(&qb, &kb, &vb, scale, false)?;
             }
             dev.synchronize()?;
-            let fa2_ms = t0.elapsed().as_secs_f64() * 1e3 / iters as f64;
+            let wmma_ms = t0.elapsed().as_secs_f64() * 1e3 / iters as f64;
             let t1 = Instant::now();
             for _ in 0..iters {
                 let _ = cutile_fa_aot_bshd_bf16(&q, &k, &v, scale, false)?;
@@ -214,24 +277,24 @@ fn cutile_fa_aot_release_bench() -> Result<()> {
             dev.synchronize()?;
             let aot_ms = t1.elapsed().as_secs_f64() * 1e3 / iters as f64;
             println!(
-                "  BSHD [{b},{s},{h},{d}]: fa2={fa2_ms:.3}ms | cutile_aot={aot_ms:.3}ms ({:.2}x)",
-                fa2_ms / aot_ms
+                "  BSHD [{b},{s},{h},{d}]: wmma_bhsd={wmma_ms:.3}ms | cutile_aot={aot_ms:.3}ms ({:.2}x)",
+                wmma_ms / aot_ms
             );
         } else {
             let q = Tensor::randn(0.0f32, 0.5, (b, h, s, d), &dev)?.to_dtype(DType::BF16)?;
             let k = Tensor::randn(0.0f32, 0.5, (b, h, s, d), &dev)?.to_dtype(DType::BF16)?;
             let v = Tensor::randn(0.0f32, 0.5, (b, h, s, d), &dev)?.to_dtype(DType::BF16)?;
             for _ in 0..5 {
-                let _ = flash_attn_fa2(&q, &k, &v, scale, false)?;
+                let _ = flash_attn_wmma_bf16(&q, &k, &v, scale, false)?;
                 let _ = cutile_fa_aot_bhsd_bf16(&q, &k, &v, scale, false)?;
             }
             dev.synchronize()?;
             let t0 = Instant::now();
             for _ in 0..iters {
-                let _ = flash_attn_fa2(&q, &k, &v, scale, false)?;
+                let _ = flash_attn_wmma_bf16(&q, &k, &v, scale, false)?;
             }
             dev.synchronize()?;
-            let fa2_ms = t0.elapsed().as_secs_f64() * 1e3 / iters as f64;
+            let wmma_ms = t0.elapsed().as_secs_f64() * 1e3 / iters as f64;
             let t1 = Instant::now();
             for _ in 0..iters {
                 let _ = cutile_fa_aot_bhsd_bf16(&q, &k, &v, scale, false)?;
@@ -239,8 +302,8 @@ fn cutile_fa_aot_release_bench() -> Result<()> {
             dev.synchronize()?;
             let aot_ms = t1.elapsed().as_secs_f64() * 1e3 / iters as f64;
             println!(
-                "  BHSD [{b},{h},{s},{d}]: fa2={fa2_ms:.3}ms | cutile_aot={aot_ms:.3}ms ({:.2}x)",
-                fa2_ms / aot_ms
+                "  BHSD [{b},{h},{s},{d}]: wmma={wmma_ms:.3}ms | cutile_aot={aot_ms:.3}ms ({:.2}x)",
+                wmma_ms / aot_ms
             );
         }
     }

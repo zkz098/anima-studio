@@ -54,10 +54,10 @@ trap 'rm -f "$MEMCHECK_LOG"' EXIT
 if "$SANITIZER" --tool memcheck --report-api-errors explicit --print-limit 50 --error-exitcode=1 "$TEST_BIN" --test-threads=1 2>&1 | tee "$MEMCHECK_LOG"; then
   "$SANITIZER" --tool synccheck --report-api-errors explicit --print-limit 50 --error-exitcode=1 "$TEST_BIN" --test-threads=1
   ANIMA_SKIP_GPU_BENCH=1 "$SANITIZER" --tool racecheck --racecheck-report=hazard --report-api-errors explicit \
-    --kernel-name "regex=_kernel" --kernel-name-exclude "regex=flash_fwd_kernel" \
+    --kernel-name "regex=_kernel" \
     --print-limit 50 --error-exitcode=1 "$TEST_BIN" --test-threads=1
   ANIMA_SKIP_GPU_BENCH=1 "$SANITIZER" --tool initcheck --initcheck-address-space all --report-api-errors explicit \
-    --kernel-name "regex=_kernel" --kernel-name-exclude "regex=flash_fwd_kernel" \
+    --kernel-name "regex=_kernel" \
     --print-limit 50 --error-exitcode=1 "$TEST_BIN" --test-threads=1
 elif [[ "$REQUIRE_SANITIZER" -eq 0 ]] && grep -q "Failed to initialize WDDM debugger interface" "$MEMCHECK_LOG"; then
   echo "WARNING: compute-sanitizer is unavailable under WSL2 (WDDM debugger interface disabled)." >&2

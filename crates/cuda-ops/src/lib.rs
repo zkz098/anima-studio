@@ -555,8 +555,9 @@ pub fn flash_attn_wmma_bf16(
     }
 }
 
-/// Official Dao-AILab FlashAttention-2 (4 vendored BF16 kernels: D=64/128, causal/non-causal)
-/// accepting contiguous `[B, H, S, D]` tensors directly with zero transpose copies.
+/// FlashAttention-2 equivalent (BF16: D=64/128, causal/non-causal) accepting contiguous
+/// `[B, H, S, D]` tensors directly. Dispatches to zero-dep AOT `cutile` cubins on `sm_120`,
+/// with WMMA fallback on other GPU architectures.
 pub fn flash_attn_fa2(
     q: &Tensor,
     k: &Tensor,
@@ -727,7 +728,8 @@ pub struct Nvfp4Quantized {
     pub k: usize,
 }
 
-/// Zero-transpose Official FlashAttention-2 operating directly on `[B, S, H, D]` BF16 tensors.
+/// Zero-transpose FlashAttention operating directly on `[B, S, H, D]` BF16 tensors.
+/// Dispatches to zero-dep AOT `cutile` cubins on `sm_120`, with WMMA fallback on other GPUs.
 pub fn flash_attn_fa2_bshd(
     q: &Tensor,
     k: &Tensor,

@@ -42,7 +42,7 @@ allow = ["foundation", "weights", "models", "graph"]
 max_lines = 800
 extensions = ["rs", "cu", "cuh", "h"]
 paths = ["crates"]
-ignore = ["target", "tests", "crates/cuda-ops/csrc/fa2", "crates/cuda-ops/csrc/sage"]
+ignore = ["target", "tests", "crates/cuda-ops/csrc/sage"]
 mode = "effective"
 respect_gitignore = true
 
@@ -50,7 +50,7 @@ respect_gitignore = true
 max = 25
 paths = ["crates"]
 ignore_tests = true
-ignore = ["target", "tests", "crates/cuda-ops/csrc/fa2", "crates/cuda-ops/csrc/sage"]
+ignore = ["target", "tests", "crates/cuda-ops/csrc/sage"]
 respect_gitignore = true
 
 [hygiene]
@@ -98,7 +98,6 @@ args = [
     "crates/cuda-ops/csrc/bw/bw_nvfp4_gelu.cu",
     "crates/cuda-ops/csrc/bw/bw_runtime.cu",
     "crates/cuda-ops/csrc/bw/bw_vae.cu",
-    "crates/cuda-ops/csrc/fa2/flash_api_bf16.cu",
     "crates/cuda-ops/csrc/sage/sage_api_bf16.cu",
 ]
 fix_args = [
@@ -115,7 +114,6 @@ fix_args = [
     "crates/cuda-ops/csrc/bw/bw_nvfp4_gelu.cu",
     "crates/cuda-ops/csrc/bw/bw_runtime.cu",
     "crates/cuda-ops/csrc/bw/bw_vae.cu",
-    "crates/cuda-ops/csrc/fa2/flash_api_bf16.cu",
     "crates/cuda-ops/csrc/sage/sage_api_bf16.cu",
 ]
 read_only = true

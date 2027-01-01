@@ -18,35 +18,6 @@ const BW_SOURCES: [&str; 10] = [
 ];
 const BW_HEADERS: [&str; 2] = ["csrc/bw/bw_common.cuh", "csrc/anima_ops_api.h"];
 
-const FA2_SOURCES: [&str; 5] = [
-    "csrc/fa2/flash_api_bf16.cu",
-    "csrc/fa2/flash_fwd_hdim64_bf16_sm80.cu",
-    "csrc/fa2/flash_fwd_hdim128_bf16_sm80.cu",
-    "csrc/fa2/flash_fwd_hdim64_bf16_causal_sm80.cu",
-    "csrc/fa2/flash_fwd_hdim128_bf16_causal_sm80.cu",
-];
-
-const FA2_HEADERS: [&str; 18] = [
-    "csrc/fa2/alibi.h",
-    "csrc/fa2/block_info.h",
-    "csrc/fa2/dropout.h",
-    "csrc/fa2/error.h",
-    "csrc/fa2/flash.h",
-    "csrc/fa2/flash_fwd_kernel.h",
-    "csrc/fa2/flash_fwd_launch_template.h",
-    "csrc/fa2/hardware_info.h",
-    "csrc/fa2/kernel_helpers.h",
-    "csrc/fa2/kernel_traits.h",
-    "csrc/fa2/kernel_traits_sm90.h",
-    "csrc/fa2/kernels.h",
-    "csrc/fa2/mask.h",
-    "csrc/fa2/philox.cuh",
-    "csrc/fa2/rotary.h",
-    "csrc/fa2/softmax.h",
-    "csrc/fa2/static_switch.h",
-    "csrc/fa2/utils.h",
-];
-
 const SAGE_SOURCE: &str = "csrc/sage/sage_api_bf16.cu";
 const SAGE_HEADERS: [&str; 10] = [
     "csrc/sage/attn_utils.cuh",
@@ -68,8 +39,6 @@ struct BuildConfig {
     ccbin: Option<String>,
     arch: String,
     bw_arch: String,
-    fa2_arch: String,
-    cutlass_include: String,
     werror: bool,
     ptxas_v: bool,
     force_all: bool,
@@ -100,15 +69,6 @@ impl BuildConfig {
                 arch.clone()
             }
         });
-        let fa2_arch = env::var("ANIMA_FA2_ARCH").unwrap_or_else(|_| arch.clone());
-        let cutlass_include = env::var("ANIMA_CUTLASS_DIR").unwrap_or_else(|_| {
-            "/home/zkz098/.cudaforge/git/checkouts/cutlass-7d49e6c7e2f8896c/include".to_string()
-        });
-        if !Path::new(&cutlass_include).join("cutlass").exists() {
-            panic!(
-                "CUTLASS include directory not found at '{cutlass_include}'. Set ANIMA_CUTLASS_DIR to a valid CUTLASS include path."
-            );
-        }
 
         let werror = matches!(
             env::var("ANIMA_NVCC_WERROR").as_deref(),
@@ -121,9 +81,7 @@ impl BuildConfig {
 
         // Track build configuration changes in a stamp file to force rebuild only when flags change.
         let stamp_path = out_dir.join("build_stamp.txt");
-        let stamp_val = format!(
-            "v2|{arch}|{bw_arch}|{fa2_arch}|{ccbin:?}|{cutlass_include}|{werror}|{ptxas_v}"
-        );
+        let stamp_val = format!("v3|{arch}|{bw_arch}|{ccbin:?}|{werror}|{ptxas_v}");
         let prev_stamp = fs::read_to_string(&stamp_path).ok();
         let force_all = prev_stamp.as_deref() != Some(stamp_val.as_str());
         if force_all {
@@ -137,8 +95,6 @@ impl BuildConfig {
             ccbin,
             arch,
             bw_arch,
-            fa2_arch,
-            cutlass_include,
             werror,
             ptxas_v,
             force_all,
@@ -170,12 +126,6 @@ fn emit_rerun_directives() {
     for hdr in BW_HEADERS {
         println!("cargo:rerun-if-changed={hdr}");
     }
-    for src in FA2_SOURCES {
-        println!("cargo:rerun-if-changed={src}");
-    }
-    for hdr in FA2_HEADERS {
-        println!("cargo:rerun-if-changed={hdr}");
-    }
     for f in SAGE_HEADERS {
         println!("cargo:rerun-if-changed={f}");
     }
@@ -185,8 +135,6 @@ fn emit_rerun_directives() {
         "CUDA_HOME",
         "ANIMA_CUDA_ARCH",
         "ANIMA_BW_ARCH",
-        "ANIMA_FA2_ARCH",
-        "ANIMA_CUTLASS_DIR",
         "ANIMA_NVCC_WERROR",
         "ANIMA_NVCC_PTXAS_V",
     ] {
@@ -278,72 +226,6 @@ fn compile_blackwell_ops(cfg: &BuildConfig) -> (Vec<PathBuf>, bool) {
     (bw_objs.into_iter().map(|(_, obj)| obj).collect(), rebuilt)
 }
 
-fn compile_single_fa2(cfg: &BuildConfig, src: &str, obj_path: &Path) {
-    let mut cmd = Command::new(&cfg.nvcc);
-    cmd.arg(format!("-arch={}", cfg.fa2_arch))
-        .arg("-O3")
-        .arg("--use_fast_math")
-        .arg("-std=c++17")
-        .arg("-U__CUDA_NO_HALF_OPERATORS__")
-        .arg("-U__CUDA_NO_HALF_CONVERSIONS__")
-        .arg("-U__CUDA_NO_HALF2_OPERATORS__")
-        .arg("-U__CUDA_NO_BFLOAT16_CONVERSIONS__")
-        .arg("--expt-relaxed-constexpr")
-        .arg("--expt-extended-lambda")
-        .arg("-Xcompiler")
-        .arg("-fPIC,-Wall,-Wno-unused-parameter,-Wno-sign-compare")
-        .arg("-Xcudafe")
-        .arg("--display_error_number")
-        .arg("-Icsrc/fa2")
-        .arg(format!("-I{}", cfg.cutlass_include))
-        .arg("-c")
-        .arg(src)
-        .arg("-o")
-        .arg(obj_path);
-    run_nvcc(cfg, cmd, src);
-}
-
-fn compile_fa2_sources(cfg: &BuildConfig) -> (Vec<PathBuf>, bool) {
-    let fa2_objs: Vec<(&str, PathBuf)> = FA2_SOURCES
-        .iter()
-        .map(|src| {
-            let stem = Path::new(src)
-                .file_stem()
-                .expect("valid filename")
-                .to_string_lossy();
-            (*src, cfg.out_dir.join(format!("{stem}.o")))
-        })
-        .collect();
-
-    let fa2_stale: Vec<(&str, PathBuf)> = fa2_objs
-        .iter()
-        .filter(|(src, obj_path)| {
-            let mut deps: Vec<&Path> = Vec::with_capacity(2 + FA2_HEADERS.len());
-            deps.push(Path::new(src));
-            deps.push(Path::new("build.rs"));
-            deps.extend(FA2_HEADERS.iter().map(Path::new));
-            needs_rebuild(obj_path, &deps, cfg.force_all)
-        })
-        .map(|(src, obj_path)| (*src, obj_path.clone()))
-        .collect();
-
-    let rebuilt = !fa2_stale.is_empty();
-    // Compile only stale FA2 BF16 files with max concurrency = 2 to stay under 5 GiB RAM.
-    for chunk in fa2_stale.chunks(2) {
-        std::thread::scope(|scope| {
-            let handles: Vec<_> = chunk
-                .iter()
-                .map(|(src, obj_path)| scope.spawn(move || compile_single_fa2(cfg, src, obj_path)))
-                .collect();
-            for handle in handles {
-                handle.join().expect("nvcc worker thread panicked");
-            }
-        });
-    }
-
-    (fa2_objs.into_iter().map(|(_, obj)| obj).collect(), rebuilt)
-}
-
 fn compile_sage_source(cfg: &BuildConfig) -> (PathBuf, bool) {
     let sage_obj = cfg.out_dir.join("sage_api_bf16.o");
     let mut deps: Vec<&Path> = Vec::with_capacity(1 + SAGE_HEADERS.len());
@@ -429,16 +311,14 @@ fn main() {
     let cfg = BuildConfig::from_env();
     generate_ffi_bindings(&cfg.out_dir);
     let (bw_objs, bw_rebuilt) = compile_blackwell_ops(&cfg);
-    let (fa2_objs, fa2_rebuilt) = compile_fa2_sources(&cfg);
     let (sage_obj, sage_rebuilt) = compile_sage_source(&cfg);
 
-    let mut obj_paths = Vec::with_capacity(1 + bw_objs.len() + fa2_objs.len());
+    let mut obj_paths = Vec::with_capacity(1 + bw_objs.len());
     obj_paths.extend(bw_objs);
-    obj_paths.extend(fa2_objs);
     obj_paths.push(sage_obj);
 
     let lib_path = cfg.out_dir.join("libanima_blackwell_ops.a");
-    if bw_rebuilt || fa2_rebuilt || sage_rebuilt || !lib_path.exists() {
+    if bw_rebuilt || sage_rebuilt || !lib_path.exists() {
         archive_static_lib(&cfg.out_dir, &obj_paths);
     }
 

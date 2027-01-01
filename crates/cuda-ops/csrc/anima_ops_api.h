@@ -164,14 +164,6 @@ int anima_vae_accum_nhwc_f32_to_image_f32(void* accum_nhwc, const void* weight_s
                                           void* stream_ptr);
 int anima_vae_attn_d384_qkv_bf16(const void* qkv_ptr, void* out_ptr, int B, int HW, float scale, void* stream_ptr);
 
-/* flash_api_bf16.cu */
-int anima_fa2_bf16(const void* q_ptr, const void* k_ptr, const void* v_ptr, void* o_ptr, int b, int h, int h_k,
-                   int seqlen_q, int seqlen_k, int d, uint32_t q_batch_stride, uint32_t k_batch_stride,
-                   uint32_t v_batch_stride, uint32_t o_batch_stride, uint32_t q_row_stride, uint32_t k_row_stride,
-                   uint32_t v_row_stride, uint32_t o_row_stride, uint32_t q_head_stride, uint32_t k_head_stride,
-                   uint32_t v_head_stride, uint32_t o_head_stride, float softmax_scale, int is_causal,
-                   void* stream_ptr);
-
 /* sage_api_bf16.cu */
 int anima_sage2pp_bshd_bf16(const void* q_ptr, const void* k_ptr, const void* v_ptr, void* o_ptr, int B, int Sq, int Sk,
                             int H, int H_k, int D, int v_row_stride, int v_col_offset, float sm_scale, int is_causal,

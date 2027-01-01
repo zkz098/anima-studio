@@ -1,4 +1,1 @@
-crates/cuda-ops/csrc/fa2/*.h
-crates/cuda-ops/csrc/fa2/*.cuh
-crates/cuda-ops/csrc/fa2/flash_fwd_hdim*.cu
 crates/cuda-ops/csrc/sage/*.cuh
