@@ -4,9 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       cuda_version:
-        description: "CUDA Toolkit version"
+        description: "CUDA Toolkit version (from NVIDIA redistrib)"
         required: false
-        default: "12.8.1"
+        default: "13.5.1"
         type: string
       cuda_arch:
         description: "Target CUDA SM architecture (e.g. sm_120, sm_89)"
@@ -51,21 +51,93 @@ jobs:
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@v2
 
-      - name: Install CUDA Toolkit
-        uses: Jimver/cuda-toolkit@v0.2.21
+      - name: Cache CUDA Toolkit redistrib
+        id: cache-cuda
+        uses: actions/cache@v4
         with:
-          cuda: ${{ inputs.cuda_version || '12.8.1' }}
-          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "curand", "curand_dev", "nvrtc", "nvrtc_dev"]'
+          path: C:\cuda
+          key: cuda-redist-${{ inputs.cuda_version || '13.5.1' }}-windows-x64-v1
 
-      - name: Configure LIBCLANG_PATH for bindgen
+      - name: Install CUDA Toolkit from NVIDIA redistrib
+        if: steps.cache-cuda.outputs.cache-hit != 'true'
         shell: pwsh
+        env:
+          CUDA_VERSION: ${{ inputs.cuda_version || '13.5.1' }}
         run: |
+          $ErrorActionPreference = "Stop"
+          $ProgressPreference = "SilentlyContinue"
+          $baseUrl = "https://developer.download.nvidia.com/compute/cuda/redist"
+          $manifestUrl = "$baseUrl/redistrib_$env:CUDA_VERSION.json"
+          Write-Host "Fetching manifest: $manifestUrl"
+          $manifest = Invoke-RestMethod -Uri $manifestUrl
+
+          $cudaRoot = "C:\cuda"
+          $tmpDir = Join-Path $env:RUNNER_TEMP "cuda-redist"
+          New-Item -ItemType Directory -Force -Path $cudaRoot, $tmpDir | Out-Null
+
+          $packages = @(
+            "cuda_nvcc",
+            "cuda_crt",
+            "cuda_cudart",
+            "cccl",
+            "libcublas",
+            "libcurand",
+            "cuda_nvrtc",
+            "libnvvm",
+            "libnvfatbin"
+          )
+
+          foreach ($pkg in $packages) {
+            $entry = $manifest.$pkg
+            if (-not $entry -or -not $entry.'windows-x86_64') {
+              Write-Warning "Skipping unavailable package: $pkg"
+              continue
+            }
+            $relPath = $entry.'windows-x86_64'.relative_path
+            $url = "$baseUrl/$relPath"
+            $zipPath = Join-Path $tmpDir "$pkg.zip"
+            $extractDir = Join-Path $tmpDir $pkg
+            Write-Host "Downloading $pkg from $url"
+            curl.exe -fsSL --retry 3 --retry-delay 5 -o $zipPath $url
+            if ($LASTEXITCODE -ne 0) {
+              throw "Failed to download $url"
+            }
+            Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+            $topDirs = Get-ChildItem -Path $extractDir -Directory
+            if ($topDirs.Count -eq 1) {
+              Copy-Item -Path (Join-Path $topDirs[0].FullName "*") -Destination $cudaRoot -Recurse -Force
+            } else {
+              Copy-Item -Path (Join-Path $extractDir "*") -Destination $cudaRoot -Recurse -Force
+            }
+            Remove-Item -Path $zipPath, $extractDir -Recurse -Force
+          }
+
+      - name: Configure CUDA and LIBCLANG environment
+        shell: pwsh
+        env:
+          ANIMA_CUDA_ARCH: ${{ inputs.cuda_arch || 'sm_120' }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $cudaRoot = "C:\cuda"
+          "CUDA_HOME=$cudaRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "CUDA_PATH=$cudaRoot" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "$cudaRoot\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "$cudaRoot\bin\x64" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          "$cudaRoot\nvvm\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+          $computeCap = $env:ANIMA_CUDA_ARCH -replace '^sm_', '' -replace '[a-z]+$', ''
+          "CUDA_COMPUTE_CAP=$computeCap" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Derived CUDA_COMPUTE_CAP=$computeCap from ANIMA_CUDA_ARCH=$env:ANIMA_CUDA_ARCH"
+
           $llvmBin = "C:\Program Files\LLVM\bin"
           if (Test-Path "$llvmBin\libclang.dll") {
             "LIBCLANG_PATH=$llvmBin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           } else {
             Write-Warning "libclang.dll not found at $llvmBin"
           }
+
+          $nvcc = if (Test-Path "$cudaRoot\bin\nvcc.exe") { "$cudaRoot\bin\nvcc.exe" } else { "$cudaRoot\bin\x64\nvcc.exe" }
+          & $nvcc --version
 
       - name: Build anima-desktop with CUDA
         shell: pwsh

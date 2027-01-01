@@ -53,18 +53,12 @@ impl BuildConfig {
             .or_else(|_| env::var("CUDA_PATH"))
             .unwrap_or_else(|_| {
                 if is_windows {
-                    r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8".to_string()
+                    r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5".to_string()
                 } else {
                     "/usr/local/cuda".to_string()
                 }
             });
-        let nvcc_name = if is_windows { "nvcc.exe" } else { "nvcc" };
-        let nvcc_candidate = Path::new(&cuda_home).join("bin").join(nvcc_name);
-        let nvcc = if nvcc_candidate.exists() {
-            nvcc_candidate
-        } else {
-            PathBuf::from(nvcc_name)
-        };
+        let nvcc = resolve_nvcc(&cuda_home, is_windows);
 
         let ccbin = env::var("NVCC_CCBIN").ok().or_else(|| {
             if is_windows {
@@ -130,6 +124,21 @@ impl BuildConfig {
     }
 }
 
+fn resolve_nvcc(cuda_home: &str, is_windows: bool) -> PathBuf {
+    let nvcc_name = if is_windows { "nvcc.exe" } else { "nvcc" };
+    let primary = Path::new(cuda_home).join("bin").join(nvcc_name);
+    if primary.exists() {
+        return primary;
+    }
+    if is_windows {
+        let x64 = Path::new(cuda_home).join("bin").join("x64").join(nvcc_name);
+        if x64.exists() {
+            return x64;
+        }
+    }
+    PathBuf::from(nvcc_name)
+}
+
 fn mtime(path: &Path) -> Option<SystemTime> {
     fs::metadata(path).ok().and_then(|m| m.modified().ok())
 }
@@ -192,6 +201,9 @@ fn compile_single_bw(cfg: &BuildConfig, src: &str, obj_path: &Path) {
         "-fPIC,-Wall,-Wextra,-Wno-unused-parameter,-Wreorder,-Wformat=2"
     };
     let mut cmd = Command::new(&cfg.nvcc);
+    if cfg.is_windows {
+        cmd.arg("-allow-unsupported-compiler");
+    }
     cmd.arg(format!("-arch={}", cfg.bw_arch))
         .arg("-O3")
         .arg("--use_fast_math")
@@ -274,6 +286,9 @@ fn compile_sage_source(cfg: &BuildConfig) -> (PathBuf, bool) {
     };
 
     let mut cmd = Command::new(&cfg.nvcc);
+    if cfg.is_windows {
+        cmd.arg("-allow-unsupported-compiler");
+    }
     cmd.arg(format!("-arch={}", cfg.arch))
         .arg("-O3")
         .arg("--use_fast_math")
@@ -343,6 +358,10 @@ fn emit_link_directives(cfg: &BuildConfig) {
     println!("cargo:rustc-link-search=native={}", cfg.out_dir.display());
     if cfg.is_windows {
         println!("cargo:rustc-link-search=native={}/lib/x64", cfg.cuda_home);
+        let lib_dir = Path::new(&cfg.cuda_home).join("lib");
+        if lib_dir.exists() {
+            println!("cargo:rustc-link-search=native={}", lib_dir.display());
+        }
         println!("cargo:rustc-link-lib=static=anima_blackwell_ops");
         println!("cargo:rustc-link-lib=cublasLt");
         println!("cargo:rustc-link-lib=cudart");
