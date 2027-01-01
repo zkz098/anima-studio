@@ -12,10 +12,91 @@ pub use cuda_impl::{
     copy_tensor_inplace, launch_cuda_graph,
 };
 
+pub fn cutile_fa_aot_supported(dev: &candle_core::Device) -> bool {
+    #[cfg(feature = "cuda")]
+    {
+        cuda_impl::cutile_fa_aot_supported(dev)
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = dev;
+        false
+    }
+}
+
+pub fn cutile_fa_aot_bhsd_bf16(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    scale: f32,
+    is_causal: bool,
+) -> Result<Tensor> {
+    #[cfg(feature = "cuda")]
+    {
+        cuda_impl::cutile_fa_aot_bhsd_bf16(q, k, v, scale, is_causal)
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (q, k, v, scale, is_causal);
+        candle_core::bail!("anima-cuda-ops compiled without `cuda` feature")
+    }
+}
+
+pub fn cutile_fa_aot_bshd_bf16(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    scale: f32,
+    is_causal: bool,
+) -> Result<Tensor> {
+    #[cfg(feature = "cuda")]
+    {
+        cuda_impl::cutile_fa_aot_bshd_bf16(q, k, v, scale, is_causal)
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (q, k, v, scale, is_causal);
+        candle_core::bail!("anima-cuda-ops compiled without `cuda` feature")
+    }
+}
+
+pub fn cutile_fa_aot_bshd_strided_v_bf16(
+    q: &Tensor,
+    k: &Tensor,
+    v_packed: &Tensor,
+    v_row_stride: usize,
+    v_col_offset: usize,
+    scale: f32,
+    is_causal: bool,
+) -> Result<Tensor> {
+    #[cfg(feature = "cuda")]
+    {
+        cuda_impl::cutile_fa_aot_bshd_strided_v_bf16(
+            q,
+            k,
+            v_packed,
+            v_row_stride,
+            v_col_offset,
+            scale,
+            is_causal,
+        )
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (q, k, v_packed, v_row_stride, v_col_offset, scale, is_causal);
+        candle_core::bail!("anima-cuda-ops compiled without `cuda` feature")
+    }
+}
+
 #[cfg(feature = "cutile")]
 pub use cuda_impl::{
+    AotFmhaBshdModule, compile_fmha_bhsd_aot_cubin, compile_fmha_bshd_aot_cubin,
     cutile_flash_attn_bf16, cutile_flash_attn_bf16_into, cutile_flash_attn_bf16_tuned_into,
+    cutile_flash_attn_bshd_bf16, cutile_flash_attn_bshd_bf16_into,
+    cutile_flash_attn_bshd_strided_v_bf16, cutile_flash_attn_bshd_strided_v_bf16_into,
     cutile_rmsnorm_bf16, cutile_rmsnorm_bf16_into, cutile_rmsnorm_bf16_tuned_into,
+    cutile_vae_attn_d384_qkv_bf16, cutile_vae_attn_d384_qkv_bf16_into,
+    cutile_vae_attn_d384_qkv_bf16_tuned_into,
 };
 
 pub fn clear_nvfp4_delayed_amax_cache() {
@@ -427,12 +508,13 @@ pub fn nvfp4_linear(
     }
 }
 
-/// Selectable BF16 attention backend controlled via `ANIMA_ATTN=sage|fa2|wmma|sdpa`
+/// Selectable BF16 attention backend controlled via `ANIMA_ATTN=sage|fa2|cutile|wmma|sdpa`
 /// (or legacy `ANIMA_DISABLE_FLASH_ATTN=1` -> `Sdpa`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttnBackend {
     Sage,
     Fa2,
+    CutileAot,
     Wmma,
     Sdpa,
 }
@@ -448,6 +530,7 @@ pub fn selected_attn_backend() -> AttnBackend {
     {
         "sage" | "sage2" | "sage2pp" | "sageattn" => AttnBackend::Sage,
         "fa2" | "flash" | "flash2" => AttnBackend::Fa2,
+        "cutile" | "cutile_aot" | "cutile-aot" => AttnBackend::CutileAot,
         "wmma" => AttnBackend::Wmma,
         "sdpa" | "cublas" | "off" => AttnBackend::Sdpa,
         _ => AttnBackend::Sage,
@@ -500,7 +583,12 @@ pub fn flash_attn_bf16(
     is_causal: bool,
 ) -> Result<Tensor> {
     match selected_attn_backend() {
-        AttnBackend::Sage | AttnBackend::Fa2 => flash_attn_fa2(q, k, v, scale, is_causal),
+        AttnBackend::CutileAot if cutile_fa_aot_supported(q.device()) => {
+            cutile_fa_aot_bhsd_bf16(q, k, v, scale, is_causal)
+        }
+        AttnBackend::Sage | AttnBackend::Fa2 | AttnBackend::CutileAot => {
+            flash_attn_fa2(q, k, v, scale, is_causal)
+        }
         AttnBackend::Wmma => flash_attn_wmma_bf16(q, k, v, scale, is_causal),
         AttnBackend::Sdpa => {
             candle_core::bail!("flash_attn_bf16 called while ANIMA_ATTN=sdpa")
@@ -518,12 +606,12 @@ pub fn supports_flash_attn(q: &Tensor) -> bool {
         && matches!(q.dims()[3], 64 | 128)
 }
 
-/// Returns true when a `[B, S, H, D]` tensor should dispatch to BSHD Sage2++ / FA2.
+/// Returns true when a `[B, S, H, D]` tensor should dispatch to BSHD Sage2++ / FA2 / CutileAot.
 pub fn supports_flash_attn_bshd(q: &Tensor) -> bool {
     cfg!(feature = "cuda")
         && matches!(
             selected_attn_backend(),
-            AttnBackend::Sage | AttnBackend::Fa2
+            AttnBackend::Sage | AttnBackend::Fa2 | AttnBackend::CutileAot
         )
         && q.device().is_cuda()
         && q.dtype() == DType::BF16
@@ -588,7 +676,10 @@ pub fn attn_bshd_auto(
 ) -> Result<Tensor> {
     let sq = q.dims()[1];
     let sk = k.dims()[1];
-    if selected_attn_backend() == AttnBackend::Sage && sq >= 2048 && sk >= 2048 {
+    let backend = selected_attn_backend();
+    if backend == AttnBackend::CutileAot && cutile_fa_aot_supported(q.device()) {
+        cutile_fa_aot_bshd_bf16(q, k, v, scale, is_causal)
+    } else if backend == AttnBackend::Sage && sq >= 2048 && sk >= 2048 {
         sage2pp_bshd_bf16(q, k, v, scale, is_causal)
     } else {
         flash_attn_fa2_bshd(q, k, v, scale, is_causal)
@@ -607,7 +698,18 @@ pub fn attn_bshd_strided_v_auto(
 ) -> Result<Tensor> {
     let sq = q.dims()[1];
     let sk = k.dims()[1];
-    if selected_attn_backend() == AttnBackend::Sage && sq >= 2048 && sk >= 2048 {
+    let backend = selected_attn_backend();
+    if backend == AttnBackend::CutileAot && cutile_fa_aot_supported(q.device()) {
+        cutile_fa_aot_bshd_strided_v_bf16(
+            q,
+            k,
+            v_packed,
+            v_row_stride,
+            v_col_offset,
+            scale,
+            is_causal,
+        )
+    } else if backend == AttnBackend::Sage && sq >= 2048 && sk >= 2048 {
         sage2pp_bshd_strided_v_bf16(q, k, v_packed, v_row_stride, v_col_offset, scale, is_causal)
     } else {
         flash_attn_fa2_bshd_strided_v(q, k, v_packed, v_row_stride, v_col_offset, scale, is_causal)

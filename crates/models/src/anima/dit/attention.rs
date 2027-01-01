@@ -175,7 +175,9 @@ impl DiTAttention {
             && x.dtype() == DType::BF16
             && matches!(
                 anima_cuda_ops::selected_attn_backend(),
-                anima_cuda_ops::AttnBackend::Sage | anima_cuda_ops::AttnBackend::Fa2
+                anima_cuda_ops::AttnBackend::Sage
+                    | anima_cuda_ops::AttnBackend::Fa2
+                    | anima_cuda_ops::AttnBackend::CutileAot
             )
             && matches!(self.head_dim, 64 | 128)
             && (self.n_heads * self.head_dim).is_multiple_of(8)

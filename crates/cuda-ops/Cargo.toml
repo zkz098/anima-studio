@@ -24,3 +24,7 @@ bindgen.workspace = true
 
 [lints]
 workspace = true
+
+[[example]]
+name = "gen_cutile_fa_cubins"
+required-features = ["cutile"]
