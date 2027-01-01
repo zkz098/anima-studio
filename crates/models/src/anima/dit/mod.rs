@@ -354,8 +354,16 @@ impl AnimaDiT {
         let b = hidden.dim(0)?;
         let mod_inp_b1 = if b > 1 {
             let x_b1 = hidden.narrow(0, 0, 1)?.contiguous()?;
-            let emb_b1 = t_emb_silu.narrow(0, 0, 1)?.contiguous()?;
-            let lora_b1 = adaln_lora.narrow(0, 0, 1)?.contiguous()?;
+            let emb_b1 = if t_emb_silu.dim(0)? > 1 {
+                t_emb_silu.narrow(0, 0, 1)?.contiguous()?
+            } else {
+                t_emb_silu.clone()
+            };
+            let lora_b1 = if adaln_lora.dim(0)? > 1 {
+                adaln_lora.narrow(0, 0, 1)?.contiguous()?
+            } else {
+                adaln_lora.clone()
+            };
             self.blocks[0].compute_sa_modulated_input(&x_b1, &emb_b1, &lora_b1)?
         } else {
             self.blocks[0].compute_sa_modulated_input(&hidden, &t_emb_silu, &adaln_lora)?
@@ -444,7 +452,9 @@ impl AnimaDiT {
 
         for off_idx in 0..n_offload {
             let slot = off_idx & 1;
-            gpu.synchronize()?;
+            if matches!(self.offload_blocks[off_idx], OffloadBlock::Direct) {
+                gpu.synchronize()?;
+            }
             let direct_next = if off_idx + 1 < n_offload {
                 self.prefetch_offload_slot(off_idx + 1, slot ^ 1, &slots, split, gpu)?
             } else {
@@ -646,10 +656,15 @@ impl AnimaDiT {
     ) -> Result<Tensor> {
         let (_b, _c, orig_t, orig_h, orig_w) = x.dims5()?;
         let compute_dtype = crossattn_emb.dtype();
-        let (h0, _r0, t_emb_silu, adaln_lora) =
-            self.forward_video_head_cached(x, timesteps, crossattn_emb, cache)?;
-        let h_last =
-            self.forward_video_body_cached(&h0, &t_emb_silu, &adaln_lora, crossattn_emb, cache)?;
+        let (hidden, t_emb_silu, adaln_lora) =
+            self.embed_inputs_and_timesteps(x, timesteps, cache)?;
+        let h_last = self.forward_video_all_blocks_cached(
+            &hidden,
+            &t_emb_silu,
+            &adaln_lora,
+            crossattn_emb,
+            cache,
+        )?;
         self.forward_video_tail_cached(
             &h_last,
             &t_emb_silu,

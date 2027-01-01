@@ -35,8 +35,8 @@ impl FbCacheBuffers {
         Ok(Self {
             static_h0: Tensor::zeros(h_shape, dtype, device)?,
             static_r0: Tensor::zeros(h_shape, dtype, device)?,
-            static_t_emb_silu: Tensor::zeros((batch, 1, model_channels), dtype, device)?,
-            static_adaln_lora: Tensor::zeros((batch, 1, 3 * model_channels), dtype, device)?,
+            static_t_emb_silu: Tensor::zeros((1, 1, model_channels), dtype, device)?,
+            static_adaln_lora: Tensor::zeros((1, 1, 3 * model_channels), dtype, device)?,
             static_h_last: Tensor::zeros(h_shape, dtype, device)?,
             prev_r0: Tensor::zeros(h_shape, dtype, device)?,
             cached_body_res: Tensor::zeros(h_shape, dtype, device)?,

@@ -35,6 +35,10 @@ int anima_vae_nhwc_to_rgb_u8(const void* in_nhwc_bf16, void* out_nhwc_u8, int B,
 
 /* bw_fbcache.cu */
 int anima_rel_l1_diff_bf16(const void* a, const void* b, float* out_pair_host, size_t n, void* stream_ptr);
+void* anima_rel_l1_probe_create(void);
+void anima_rel_l1_probe_destroy(void* probe_ptr);
+int anima_rel_l1_probe_record(void* probe_ptr, const void* a, const void* b, size_t n, void* stream_ptr);
+int anima_rel_l1_probe_read(void* probe_ptr, float* out_pair_host, void* stream_ptr);
 int anima_sub_into_bf16(const void* a, const void* b, void* out, size_t n, void* stream_ptr);
 int anima_add_into_bf16(const void* a, const void* b, void* out, size_t n, void* stream_ptr);
 int anima_fbcache_cond_graph_begin_child(void* stream_ptr, void* child_graph_ptr);

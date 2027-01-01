@@ -81,8 +81,8 @@ impl GPT2FeedForward {
     }
 
     pub(super) fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let h = self.layer1.forward(x)?.gelu_erf()?;
-        self.layer2.forward(&h)
+        let h_pre = self.layer1.forward(x)?;
+        self.layer2.forward_after_gelu(&h_pre)
     }
 }
 

@@ -186,6 +186,96 @@ impl FbCacheCondGraph {
     }
 }
 
+pub struct RelL1Probe {
+    raw: *mut c_void,
+}
+
+// SAFETY: Owns device + pinned-host 2-float probe buffers accessed only from owning execution thread.
+unsafe impl Send for RelL1Probe {}
+
+impl Drop for RelL1Probe {
+    fn drop(&mut self) {
+        if !self.raw.is_null() {
+            // SAFETY: `self.raw` is a valid non-null probe handle owned exclusively by this guard and destroyed once.
+            unsafe { anima_rel_l1_probe_destroy(self.raw) };
+            self.raw = std::ptr::null_mut();
+        }
+    }
+}
+
+impl RelL1Probe {
+    pub fn new() -> Result<Self> {
+        // SAFETY: Allocates a fresh device+pinned-host probe struct with no borrowed pointers.
+        let raw = unsafe { anima_rel_l1_probe_create() };
+        if raw.is_null() {
+            bail!("anima_rel_l1_probe_create failed");
+        }
+        Ok(Self { raw })
+    }
+
+    pub fn record(&self, a: &Tensor, b: &Tensor) -> Result<()> {
+        if a.shape() != b.shape() || a.dtype() != DType::BF16 || b.dtype() != DType::BF16 {
+            bail!(
+                "RelL1Probe::record requires matching BF16 shapes, got {:?}/{:?} vs {:?}/{:?}",
+                a.shape(),
+                a.dtype(),
+                b.shape(),
+                b.dtype()
+            );
+        }
+        let n = a.elem_count();
+        let (a_s, a_l) = a.storage_and_layout();
+        let (b_s, b_l) = b.storage_and_layout();
+        if !a_l.is_contiguous() || !b_l.is_contiguous() {
+            bail!("RelL1Probe::record requires contiguous tensors");
+        }
+        let (Storage::Cuda(a_cs), Storage::Cuda(b_cs)) = (&*a_s, &*b_s) else {
+            bail!("RelL1Probe::record requires CUDA tensors");
+        };
+        let stream = a_cs.device.cuda_stream();
+        let (ap, _ga) = bf16_ptr(a_cs, a_l, &stream)?;
+        let (bp, _gb) = bf16_ptr(b_cs, b_l, &stream)?;
+        // SAFETY: `self.raw` is valid and `ap`/`bp` come from live contiguous CUDA BF16 tensors on `stream`.
+        let rc = unsafe {
+            anima_rel_l1_probe_record(
+                self.raw,
+                ap as *const c_void,
+                bp as *const c_void,
+                n,
+                stream.cu_stream() as *mut c_void,
+            )
+        };
+        if rc != 0 {
+            bail!("anima_rel_l1_probe_record failed with error code {rc}");
+        }
+        Ok(())
+    }
+
+    pub fn read_after_sync(&self, device: &Device) -> Result<f32> {
+        let cuda_dev = device.as_cuda_device()?;
+        let stream = cuda_dev.cuda_stream();
+        let mut pair = [0.0f32; 2];
+        // SAFETY: `self.raw` is valid, `pair` is a writable 2-float stack buffer, and `stream` is valid.
+        let rc = unsafe {
+            anima_rel_l1_probe_read(
+                self.raw,
+                pair.as_mut_ptr(),
+                stream.cu_stream() as *mut c_void,
+            )
+        };
+        if rc != 0 {
+            bail!("anima_rel_l1_probe_read failed with error code {rc}");
+        }
+        Ok(if pair[1] > 1e-6 {
+            pair[0] / pair[1]
+        } else if pair[0] > 0.0 {
+            1e30
+        } else {
+            0.0
+        })
+    }
+}
+
 pub struct CudaGraphExec {
     raw: *mut c_void,
 }

@@ -156,7 +156,7 @@ pub(super) fn eval_velocity(
     {
         if batched_cfg && pos_ctx.dims() == neg_c.dims() {
             let x_b = Tensor::cat(&[&x_dit, &x_dit], 0)?;
-            let t_b = Tensor::from_vec(vec![sigma, sigma], (2,), device)?;
+            let t_b = Tensor::from_vec(vec![sigma], (1,), device)?;
             let ctx_b = Tensor::cat(&[pos_ctx, neg_c], 0)?;
             let v_b = dit.forward_video(&x_b, &t_b, &ctx_b, None, None, None)?;
             return apply_cfg(&v_b, cfg);
@@ -232,7 +232,7 @@ impl<'a> SamplerRunState<'a> {
         device: &'a Device,
         dtype: DType,
         total_steps: usize,
-    ) -> Result<(Self, Tensor)> {
+    ) -> Result<Self> {
         let pos_ctx = dit.preprocess_conditioning(positive, device, dtype)?;
         let cfg_active_ever = negative.is_some()
             && (opts.cfg - 1.0).abs() > 1e-4
@@ -242,10 +242,12 @@ impl<'a> SamplerRunState<'a> {
             _ => None,
         };
 
-        // Keep ODE solver latent in FP32 to prevent BF16 rounding drift across steps.
-        let (x0, _blend) = prepare_initial_latent(opts, 1.0, device)?;
-        let (_b, _c, orig_t, orig_h, orig_w) = x0.dims5()?;
-        let orig_dims = (orig_t, orig_h, orig_w);
+        let orig_dims = if let Some(ref init) = opts.init_latent {
+            let (_b, _c, t, h, w) = init.dims5()?;
+            (t, h, w)
+        } else {
+            (1, opts.height / 8, opts.width / 8)
+        };
 
         let teacache_cfg = opts.teacache.filter(|c| c.threshold > 0.0);
         let fbcache_cfg = if teacache_cfg.is_some() {
@@ -259,6 +261,7 @@ impl<'a> SamplerRunState<'a> {
         let ctx_b1 = pos_ctx.contiguous()?;
         let streaming_offload = dit.is_streaming_offload();
 
+        let (orig_t, orig_h, orig_w) = orig_dims;
         let (batched, run_cache_b1, use_batched) = match neg_ctx.as_ref() {
             Some(neg_c) if opts.batched_cfg && pos_ctx.dims() == neg_c.dims() => {
                 let ctx_b2 = Tensor::cat(&[&pos_ctx, neg_c], 0)?.contiguous()?;
@@ -309,39 +312,36 @@ impl<'a> SamplerRunState<'a> {
             streaming_offload,
         )?;
 
-        Ok((
-            Self {
-                dit,
-                opts,
-                device,
-                dtype,
-                orig_dims,
-                pos_ctx,
-                neg_ctx,
-                ctx_b1,
-                use_batched,
-                batched,
-                run_cache_b1,
-                fbcache_cfg,
-                teacache_cfg,
-                need_fbcache,
-                need_teacache,
-                need_teacache_graph,
-                streaming_offload,
-                total_steps,
-                fbcache_hits: 0,
-                teacache_hits: 0,
-                total_evals: 0,
-                cfg_off_steps: 0,
-                last_cfg_step_counted: None,
-                last_batch: None,
-                eager_fb: None,
-                eager_tea: None,
-                #[cfg(feature = "cuda")]
-                cuda_slots,
-            },
-            x0,
-        ))
+        Ok(Self {
+            dit,
+            opts,
+            device,
+            dtype,
+            orig_dims,
+            pos_ctx,
+            neg_ctx,
+            ctx_b1,
+            use_batched,
+            batched,
+            run_cache_b1,
+            fbcache_cfg,
+            teacache_cfg,
+            need_fbcache,
+            need_teacache,
+            need_teacache_graph,
+            streaming_offload,
+            total_steps,
+            fbcache_hits: 0,
+            teacache_hits: 0,
+            total_evals: 0,
+            cfg_off_steps: 0,
+            last_cfg_step_counted: None,
+            last_batch: None,
+            eager_fb: None,
+            eager_tea: None,
+            #[cfg(feature = "cuda")]
+            cuda_slots,
+        })
     }
 
     pub(super) fn prepare_step(&mut self, step_idx: usize) -> (bool, usize, bool, bool) {
@@ -421,12 +421,7 @@ impl<'a> SamplerRunState<'a> {
         } else {
             x_dit
         };
-        let t_vec = if cur_batch == 2 {
-            vec![sigma, sigma]
-        } else {
-            vec![sigma]
-        };
-        let t_b = Tensor::from_vec(t_vec, (cur_batch,), self.device)?;
+        let t_b = Tensor::from_vec(vec![sigma], (1,), self.device)?;
 
         let (ctx_b, rc) = if cur_batch == 2 {
             let Some(ref batched) = self.batched else {
@@ -651,7 +646,7 @@ where
     let sigmas = slice_sigmas_for_denoise(&full_sigmas, denoise, opts.init_latent.is_some());
     let total_steps = sigmas.len().saturating_sub(1);
 
-    let (mut state, _unused_x0) =
+    let mut state =
         SamplerRunState::new(dit, positive, negative, opts, device, dtype, total_steps)?;
     let (x0, masked_blend) = prepare_initial_latent(opts, sigmas[0], device)?;
 

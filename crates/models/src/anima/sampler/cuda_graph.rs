@@ -55,7 +55,7 @@ impl BatchGraphSlot {
     ) -> Result<Self> {
         let (orig_t, orig_h, orig_w) = orig_dims;
         let static_x = Tensor::zeros((batch, 16, orig_t, orig_h, orig_w), dtype, device)?;
-        let static_t = Tensor::zeros((batch,), DType::F32, device)?;
+        let static_t = Tensor::zeros((1,), DType::F32, device)?;
         let static_v = Tensor::zeros((batch, 16, orig_t, orig_h, orig_w), dtype, device)?;
         let fbcache = if need_fbcache {
             Some(FbCacheGraphState::new(
@@ -560,12 +560,7 @@ pub(super) fn try_eval_cuda_graph_step(
     } else {
         x_dit.contiguous()?
     };
-    let t_vec = if cur_batch == 2 {
-        vec![sigma, sigma]
-    } else {
-        vec![sigma]
-    };
-    let t_b = Tensor::from_vec(t_vec, (cur_batch,), state.device)?;
+    let t_b = Tensor::from_vec(vec![sigma], (1,), state.device)?;
     anima_cuda_ops::copy_tensor_inplace(&slot.static_x, &x_b)?;
     anima_cuda_ops::copy_tensor_inplace(&slot.static_t, &t_b)?;
 

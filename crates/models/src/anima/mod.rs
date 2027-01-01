@@ -280,4 +280,108 @@ mod tests {
         );
         Ok(())
     }
+
+    #[test]
+    fn tiny_anima_dit_b1_timestep_broadcast_matches_b2() -> anyhow::Result<()> {
+        let device = Device::Cpu;
+        let dit = make_tiny_dit(&device)?;
+        let x = Tensor::randn(0.0f32, 1.0, (2, 16, 1, 8, 8), &device)?;
+        let context = Tensor::randn(0.0f32, 1.0, (2, 8, 32), &device)?;
+        let cache = dit.prepare_run_cache(2, 1, 8, 8, None, Some(&context), &device, DType::F32)?;
+
+        let t_b2 = Tensor::from_vec(vec![0.42f32, 0.42f32], (2,), &device)?;
+        let t_b1 = Tensor::from_vec(vec![0.42f32], (1,), &device)?;
+
+        let out_b2 = dit.forward_video_cached(&x, &t_b2, &context, &cache)?;
+        let out_b1 = dit.forward_video_cached(&x, &t_b1, &context, &cache)?;
+        let max_diff = (out_b2 - out_b1)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        assert!(
+            max_diff < 1e-5,
+            "B=1 timestep broadcast mismatch against B=2: max_diff={max_diff}"
+        );
+
+        #[cfg(feature = "cuda")]
+        if anima_cuda_ops::cuda_available() {
+            let cuda_dev = Device::new_cuda(0)?;
+            let varmap = VarMap::new();
+            let vb = VarBuilder::from_varmap(&varmap, DType::BF16, &cuda_dev);
+            let cfg = AnimaConfig {
+                in_channels: 16,
+                out_channels: 16,
+                patch_spatial: 2,
+                patch_temporal: 1,
+                concat_padding_mask: true,
+                model_channels: 2048,
+                num_blocks: 2,
+                num_heads: 16,
+                mlp_ratio: 1.0,
+                crossattn_emb_channels: 128,
+                adaln_lora_dim: 64,
+                rope_h_extrapolation_ratio: 4.0,
+                rope_w_extrapolation_ratio: 4.0,
+                rope_t_extrapolation_ratio: 1.0,
+                rope_enable_fps_modulation: true,
+                adapter: LLMAdapterConfig {
+                    vocab_size: 64,
+                    source_dim: 128,
+                    target_dim: 128,
+                    model_dim: 128,
+                    num_layers: 1,
+                    num_heads: 4,
+                    mlp_ratio: 1.0,
+                    use_self_attn: true,
+                    pad_to_len: 8,
+                },
+            };
+            let cuda_dit = AnimaDiT::new(cfg, vb)?;
+            let x_c =
+                Tensor::randn(0.0f32, 1.0, (2, 16, 1, 8, 8), &cuda_dev)?.to_dtype(DType::BF16)?;
+            let ctx_c =
+                Tensor::randn(0.0f32, 1.0, (2, 8, 128), &cuda_dev)?.to_dtype(DType::BF16)?;
+            let cache_c = cuda_dit.prepare_run_cache(
+                2,
+                1,
+                8,
+                8,
+                None,
+                Some(&ctx_c),
+                &cuda_dev,
+                DType::BF16,
+            )?;
+            let t2_c = Tensor::from_vec(vec![0.42f32, 0.42f32], (2,), &cuda_dev)?;
+            let t1_c = Tensor::from_vec(vec![0.42f32], (1,), &cuda_dev)?;
+
+            let out2_c = cuda_dit
+                .forward_video_cached(&x_c, &t2_c, &ctx_c, &cache_c)?
+                .to_dtype(DType::F32)?;
+            let out1_c = cuda_dit
+                .forward_video_cached(&x_c, &t1_c, &ctx_c, &cache_c)?
+                .to_dtype(DType::F32)?;
+            let diff_c = (&out2_c - &out1_c)?.abs()?.max_all()?.to_scalar::<f32>()?;
+            let v2 = out2_c.flatten_all()?.to_vec1::<f32>()?;
+            let v1 = out1_c.flatten_all()?.to_vec1::<f32>()?;
+            let dot: f64 = v2
+                .iter()
+                .zip(&v1)
+                .map(|(a, b)| (*a as f64) * (*b as f64))
+                .sum();
+            let n2 = v2
+                .iter()
+                .map(|a| (*a as f64) * (*a as f64))
+                .sum::<f64>()
+                .sqrt();
+            let n1 = v1
+                .iter()
+                .map(|b| (*b as f64) * (*b as f64))
+                .sum::<f64>()
+                .sqrt();
+            let cos = dot / (n2 * n1).max(1e-12);
+            eprintln!("CUDA BF16 D=2048 B=1 vs B=2: max_diff={diff_c:.6}, cos={cos:.8}");
+            assert!(
+                diff_c < 5e-2 && cos > 0.9999,
+                "CUDA BF16 B=1 vs B=2 mismatch: max_diff={diff_c}, cos={cos}"
+            );
+        }
+        Ok(())
+    }
 }

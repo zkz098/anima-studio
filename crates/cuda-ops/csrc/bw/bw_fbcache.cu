@@ -391,3 +391,66 @@ extern "C" void anima_fbcache_cond_graph_destroy(void* ctx_ptr) {
     if (ctx->d_state) cudaFree(ctx->d_state);
     delete ctx;
 }
+
+struct RelL1Probe {
+    float* d_pair = nullptr;
+    float* h_pair = nullptr;
+};
+
+extern "C" void* anima_rel_l1_probe_create(void) {
+    auto* p = new RelL1Probe();
+    cudaError_t err = cudaMalloc(&p->d_pair, 2 * sizeof(float));
+    if (err == cudaSuccess) {
+        err = cudaHostAlloc(&p->h_pair, 2 * sizeof(float), cudaHostAllocDefault);
+    }
+    if (err != cudaSuccess) {
+        (void)cudaGetLastError();
+        if (p->h_pair) cudaFreeHost(p->h_pair);
+        if (p->d_pair) cudaFree(p->d_pair);
+        delete p;
+        return nullptr;
+    }
+    p->h_pair[0] = 0.0f;
+    p->h_pair[1] = 1.0f;
+    return p;
+}
+
+extern "C" void anima_rel_l1_probe_destroy(void* probe_ptr) {
+    auto* p = reinterpret_cast<RelL1Probe*>(probe_ptr);
+    if (!p) return;
+    if (p->h_pair) cudaFreeHost(p->h_pair);
+    if (p->d_pair) cudaFree(p->d_pair);
+    delete p;
+}
+
+extern "C" int anima_rel_l1_probe_record(void* probe_ptr, const void* a, const void* b, size_t n, void* stream_ptr) {
+    auto* p = reinterpret_cast<RelL1Probe*>(probe_ptr);
+    if (!p || !p->d_pair || !p->h_pair) return -1;
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    fbcache_zero_pair_kernel<<<1, 1, 0, stream>>>(p->d_pair);
+    cudaError_t err = cudaGetLastError();
+    if (err != cudaSuccess) return static_cast<int>(err);
+    if (n > 0) {
+        size_t n_vec = (n + 3) >> 2;
+        int threads = 256;
+        int blocks = static_cast<int>(std::min(static_cast<size_t>(512), (n_vec + threads - 1) / threads));
+        if (blocks < 1) blocks = 1;
+        rel_l1_diff_bf16_kernel<<<blocks, threads, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(a), reinterpret_cast<const __nv_bfloat16*>(b), p->d_pair, n);
+        err = cudaGetLastError();
+        if (err != cudaSuccess) return static_cast<int>(err);
+    }
+    err = cudaMemcpyAsync(p->h_pair, p->d_pair, 2 * sizeof(float), cudaMemcpyDeviceToHost, stream);
+    return static_cast<int>(err);
+}
+
+extern "C" int anima_rel_l1_probe_read(void* probe_ptr, float* out_pair_host, void* stream_ptr) {
+    auto* p = reinterpret_cast<RelL1Probe*>(probe_ptr);
+    if (!p || !p->h_pair || !out_pair_host) return -1;
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    cudaError_t err = cudaStreamSynchronize(stream);
+    if (err != cudaSuccess) return static_cast<int>(err);
+    out_pair_host[0] = p->h_pair[0];
+    out_pair_host[1] = p->h_pair[1];
+    return 0;
+}

@@ -178,7 +178,8 @@ impl DiTBlock {
         adaln_lora_b1: &Tensor,
     ) -> Result<Tensor> {
         let raw_sa = self.adaln.forward_sa_raw(emb_silu_b1)?;
-        let (b, t, _h, _w, d) = x_b1.dims5()?;
+        let (_b, _t, _h, _w, d) = x_b1.dims5()?;
+        let (tb, tt, _) = raw_sa.dims3()?;
         if anima_cuda_ops::cuda_available()
             && x_b1.device().is_cuda()
             && x_b1.dtype() == DType::BF16
@@ -186,12 +187,12 @@ impl DiTBlock {
         {
             let mod_sa = raw_sa
                 .broadcast_add(adaln_lora_b1)?
-                .reshape((b * t, 3 * d))?;
+                .reshape((tb * tt, 3 * d))?;
             return anima_cuda_ops::fused_adaln_layernorm_packed_bf16(x_b1, &mod_sa, 1e-6);
         }
         let (shift_sa, scale_sa, _gate_sa) = self.split_mod_2d(&raw_sa, adaln_lora_b1)?;
-        let s5 = shift_sa.reshape((b, t, 1, 1, d))?;
-        let c5 = scale_sa.reshape((b, t, 1, 1, d))?;
+        let s5 = shift_sa.reshape((tb, tt, 1, 1, d))?;
+        let c5 = scale_sa.reshape((tb, tt, 1, 1, d))?;
         Self::modulate(&self.norm_self_attn, x_b1, &c5, &s5)?.to_dtype(emb_silu_b1.dtype())
     }
 
@@ -483,10 +484,11 @@ impl DiTBlock {
         cached_cross_kv: Option<&(Tensor, Tensor)>,
         rope: &(Tensor, Tensor),
     ) -> Result<(Tensor, Tensor, Tensor)> {
-        let dims @ (b, t, _h, _w, d) = x.dims5()?;
+        let dims @ (_b, _t, _h, _w, d) = x.dims5()?;
+        let (tb, tt, _) = emb_silu.dims3()?;
         let (mod_sa, mod_ca, mod_mlp) =
             self.adaln
-                .forward_packed(emb_silu, adaln_lora, b * t, 3 * d)?;
+                .forward_packed(emb_silu, adaln_lora, tb * tt, 3 * d)?;
         let (x, sa_out) = self.run_pipelined_self_attn(x, pending_prev, &mod_sa, rope, dims)?;
         let (x_after_sa, ca_out) = self.run_pipelined_cross_attn(
             &x,
@@ -539,10 +541,11 @@ impl DiTBlock {
         }
 
         // Non-CUDA fallback path
+        let (tb, tt, _) = emb_silu.dims3()?;
         let (r_sa, r_ca, r_mlp) = self.adaln.forward_raw(emb_silu)?;
         let (shift_sa, scale_sa, gate_sa) = self.split_mod_2d(&r_sa, adaln_lora)?;
-        let s5 = shift_sa.reshape((b, t, 1, 1, d))?;
-        let c5 = scale_sa.reshape((b, t, 1, 1, d))?;
+        let s5 = shift_sa.reshape((tb, tt, 1, 1, d))?;
+        let c5 = scale_sa.reshape((tb, tt, 1, 1, d))?;
         let sa_in = Self::modulate(&self.norm_self_attn, &x, &c5, &s5)?
             .to_dtype(compute_dtype)?
             .reshape((b, sq, d))?;
@@ -551,12 +554,14 @@ impl DiTBlock {
             .forward_with_prequant(&sa_in, None, None, None, Some(rope), (b, sq))?
             .reshape((b, t, h, w, d))?
             .to_dtype(residual_dtype)?;
-        let g5 = gate_sa.reshape((b, t, 1, 1, d))?.to_dtype(residual_dtype)?;
+        let g5 = gate_sa
+            .reshape((tb, tt, 1, 1, d))?
+            .to_dtype(residual_dtype)?;
         x = x.broadcast_add(&sa_out.broadcast_mul(&g5)?)?;
 
         let (shift_ca, scale_ca, gate_ca) = self.split_mod_2d(&r_ca, adaln_lora)?;
-        let s5 = shift_ca.reshape((b, t, 1, 1, d))?;
-        let c5 = scale_ca.reshape((b, t, 1, 1, d))?;
+        let s5 = shift_ca.reshape((tb, tt, 1, 1, d))?;
+        let c5 = scale_ca.reshape((tb, tt, 1, 1, d))?;
         let ca_in = Self::modulate(&self.norm_cross_attn, &x, &c5, &s5)?
             .to_dtype(compute_dtype)?
             .reshape((b, sq, d))?;
@@ -572,16 +577,18 @@ impl DiTBlock {
             )?
             .reshape((b, t, h, w, d))?
             .to_dtype(residual_dtype)?;
-        let g5 = gate_ca.reshape((b, t, 1, 1, d))?.to_dtype(residual_dtype)?;
+        let g5 = gate_ca
+            .reshape((tb, tt, 1, 1, d))?
+            .to_dtype(residual_dtype)?;
         x = x.broadcast_add(&ca_out.broadcast_mul(&g5)?)?;
 
         let (shift_mlp, scale_mlp, gate_mlp) = self.split_mod_2d(&r_mlp, adaln_lora)?;
-        let s5 = shift_mlp.reshape((b, t, 1, 1, d))?;
-        let c5 = scale_mlp.reshape((b, t, 1, 1, d))?;
+        let s5 = shift_mlp.reshape((tb, tt, 1, 1, d))?;
+        let c5 = scale_mlp.reshape((tb, tt, 1, 1, d))?;
         let mlp_in = Self::modulate(&self.norm_mlp, &x, &c5, &s5)?.to_dtype(compute_dtype)?;
         let mlp_out = self.mlp.forward(&mlp_in)?.to_dtype(residual_dtype)?;
         let g5 = gate_mlp
-            .reshape((b, t, 1, 1, d))?
+            .reshape((tb, tt, 1, 1, d))?
             .to_dtype(residual_dtype)?;
         x.broadcast_add(&mlp_out.broadcast_mul(&g5)?)
     }

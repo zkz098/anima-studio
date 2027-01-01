@@ -34,8 +34,8 @@ impl TeaCacheBuffers {
         Ok(Self {
             static_h_in: Tensor::zeros(h_shape, dtype, device)?,
             static_mod_inp: Tensor::zeros(mod_shape, dtype, device)?,
-            static_t_emb_silu: Tensor::zeros((batch, 1, model_channels), dtype, device)?,
-            static_adaln_lora: Tensor::zeros((batch, 1, 3 * model_channels), dtype, device)?,
+            static_t_emb_silu: Tensor::zeros((1, 1, model_channels), dtype, device)?,
+            static_adaln_lora: Tensor::zeros((1, 1, 3 * model_channels), dtype, device)?,
             static_h_last: Tensor::zeros(h_shape, dtype, device)?,
             prev_mod_inp: Tensor::zeros(mod_shape, dtype, device)?,
             cached_body_res: Tensor::zeros(h_shape, dtype, device)?,
@@ -46,9 +46,11 @@ impl TeaCacheBuffers {
 
 pub(super) struct TeaCacheGraphState {
     buffers: TeaCacheBuffers,
+    probe: anima_cuda_ops::RelL1Probe,
     graph_head: Option<anima_cuda_ops::CudaGraphExec>,
     graph_body: Option<anima_cuda_ops::CudaGraphExec>,
     graph_tail: Option<anima_cuda_ops::CudaGraphExec>,
+    graph_hit_tail: Option<anima_cuda_ops::CudaGraphExec>,
     failed: bool,
     call_count: usize,
 }
@@ -88,9 +90,11 @@ impl TeaCacheGraphState {
                 device,
                 dtype,
             )?,
+            probe: anima_cuda_ops::RelL1Probe::new()?,
             graph_head: None,
             graph_body: None,
             graph_tail: None,
+            graph_hit_tail: None,
             failed: false,
             call_count: 0,
         })
@@ -129,6 +133,14 @@ impl TeaCacheGraphState {
         Ok(())
     }
 
+    fn run_head_with_probe(&self, args: &TeaCacheExecArgs<'_>) -> Result<()> {
+        self.run_head_eager(args)?;
+        let tc = &self.buffers;
+        self.probe.record(&tc.static_mod_inp, &tc.prev_mod_inp)?;
+        anima_cuda_ops::copy_tensor_inplace(&tc.prev_mod_inp, &tc.static_mod_inp)?;
+        Ok(())
+    }
+
     fn run_body_eager(&self, args: &TeaCacheExecArgs<'_>) -> Result<()> {
         let tc = &self.buffers;
         let h_last = args.dit.forward_video_all_blocks_cached(
@@ -139,6 +151,7 @@ impl TeaCacheGraphState {
             args.run_cache,
         )?;
         anima_cuda_ops::copy_tensor_inplace(&tc.static_h_last, &h_last)?;
+        anima_cuda_ops::sub_into_bf16(&tc.static_h_last, &tc.static_h_in, &tc.cached_body_res)?;
         Ok(())
     }
 
@@ -158,13 +171,18 @@ impl TeaCacheGraphState {
         Ok(())
     }
 
+    fn run_hit_tail_eager(&self, args: &TeaCacheExecArgs<'_>) -> Result<()> {
+        let tc = &self.buffers;
+        anima_cuda_ops::add_into_bf16(&tc.static_h_in, &tc.cached_body_res, &tc.static_h_last)?;
+        self.run_tail_eager(args)
+    }
+
     fn run_warmup(&mut self, args: &TeaCacheExecArgs<'_>) -> Result<()> {
         let _htod_guard = args.device.as_cuda_device()?.enable_cuda_graph_htod_cache();
         self.run_head_eager(args)?;
         self.run_body_eager(args)?;
         self.run_tail_eager(args)?;
         let tc = &mut self.buffers;
-        anima_cuda_ops::sub_into_bf16(&tc.static_h_last, &tc.static_h_in, &tc.cached_body_res)?;
         anima_cuda_ops::copy_tensor_inplace(&tc.prev_mod_inp, &tc.static_mod_inp)?;
         tc.tracker.record_full_compute();
         self.call_count += 1;
@@ -193,9 +211,30 @@ impl TeaCacheGraphState {
         } else {
             self.run_body_eager(args)?;
         }
-        let tc = &mut self.buffers;
-        anima_cuda_ops::sub_into_bf16(&tc.static_h_last, &tc.static_h_in, &tc.cached_body_res)?;
-        tc.tracker.record_full_compute();
+        self.buffers.tracker.record_full_compute();
+        Ok(())
+    }
+
+    fn run_hit_tail_stage(&mut self, args: &TeaCacheExecArgs<'_>) -> Result<()> {
+        if !self.failed && self.graph_hit_tail.is_none() {
+            match anima_cuda_ops::capture_cuda_graph(args.device, || {
+                self.run_hit_tail_eager(args)
+                    .map_err(|e| candle_core::Error::Msg(e.to_string()))
+            }) {
+                Ok(g) => self.graph_hit_tail = Some(g),
+                Err(e) => {
+                    eprintln!(
+                        "warning: TeaCache HitTail CUDA Graph capture failed, falling back to eager: {e}"
+                    );
+                    self.failed = true;
+                }
+            }
+        }
+        if let Some(ref ght) = self.graph_hit_tail {
+            anima_cuda_ops::launch_cuda_graph(ght, args.device)?;
+        } else {
+            self.run_hit_tail_eager(args)?;
+        }
         Ok(())
     }
 
@@ -230,9 +269,9 @@ impl TeaCacheGraphState {
         if self.call_count == 0 {
             return self.run_warmup(args);
         }
-        if self.graph_head.is_none() {
+        if !self.failed && self.graph_head.is_none() {
             match anima_cuda_ops::capture_cuda_graph(args.device, || {
-                self.run_head_eager(args)
+                self.run_head_with_probe(args)
                     .map_err(|e| candle_core::Error::Msg(e.to_string()))
             }) {
                 Ok(g) => self.graph_head = Some(g),
@@ -244,20 +283,21 @@ impl TeaCacheGraphState {
                 }
             }
         }
-        if let Some(ref gh) = self.graph_head {
+        let raw_rel_l1 = if let Some(ref gh) = self.graph_head {
             anima_cuda_ops::launch_cuda_graph(gh, args.device)?;
+            self.probe.read_after_sync(args.device)?
         } else {
             self.run_head_eager(args)?;
-        }
-
-        let raw_rel_l1 = anima_cuda_ops::rel_l1_diff_bf16(
-            &self.buffers.static_mod_inp,
-            &self.buffers.prev_mod_inp,
-        )?;
-        anima_cuda_ops::copy_tensor_inplace(
-            &self.buffers.prev_mod_inp,
-            &self.buffers.static_mod_inp,
-        )?;
+            let val = anima_cuda_ops::rel_l1_diff_bf16(
+                &self.buffers.static_mod_inp,
+                &self.buffers.prev_mod_inp,
+            )?;
+            anima_cuda_ops::copy_tensor_inplace(
+                &self.buffers.prev_mod_inp,
+                &self.buffers.static_mod_inp,
+            )?;
+            val
+        };
 
         let is_hit = !self.failed
             && self
@@ -265,17 +305,13 @@ impl TeaCacheGraphState {
                 .tracker
                 .decide(args.tc_cfg, args.tc_eligible, raw_rel_l1);
         if is_hit {
-            anima_cuda_ops::add_into_bf16(
-                &self.buffers.static_h_in,
-                &self.buffers.cached_body_res,
-                &self.buffers.static_h_last,
-            )?;
+            self.run_hit_tail_stage(args)?;
             *teacache_hits += 1;
         } else {
             self.run_body_stage(args)?;
+            self.run_tail_stage(args)?;
         }
 
-        self.run_tail_stage(args)?;
         self.call_count += 1;
         Ok(())
     }

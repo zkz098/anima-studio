@@ -8,8 +8,8 @@ pub use self::api_fused::*;
 
 #[cfg(feature = "cuda")]
 pub use cuda_impl::{
-    CudaGraphExec, FbCacheCondGraph, ParallelUploadPool, PinnedHostGuard, capture_cuda_graph,
-    copy_tensor_inplace, launch_cuda_graph,
+    CudaGraphExec, FbCacheCondGraph, ParallelUploadPool, PinnedHostGuard, RelL1Probe,
+    capture_cuda_graph, copy_tensor_inplace, launch_cuda_graph,
 };
 
 pub fn cutile_fa_aot_supported(dev: &candle_core::Device) -> bool {
