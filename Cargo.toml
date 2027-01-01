@@ -7,6 +7,7 @@ members = [
     "crates/models",
     "crates/graph",
     "crates/server",
+    "crates/desktop",
 ]
 
 [workspace.package]
@@ -47,6 +48,10 @@ rand_distr = "0.5"
 futures-util = "0.3"
 bindgen = "0.71"
 proptest = "1"
+egui = "0.38"
+eframe = { version = "0.38", default-features = false, features = ["accesskit", "clipboard", "default_fonts", "links", "system_fonts", "wayland", "x11"] }
+egui-snarl = "0.14"
+wuff = { version = "0.2", default-features = false, features = ["brotli"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "warn"

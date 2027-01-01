@@ -14,12 +14,22 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
 #include <dlfcn.h>
 #include <glob.h>
+#include <sys/mman.h>
+#endif
 #include <map>
 #include <mutex>
 #include <string>
-#include <sys/mman.h>
 #include <tuple>
 #include <vector>
 

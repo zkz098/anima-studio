@@ -103,6 +103,35 @@ struct CudnnState {
     std::map<std::tuple<int, int, int, int, int, int, int>, AlgoEntry> algo_cache;
 
     bool try_load_dir(const std::string& dir) {
+#ifdef _WIN32
+        std::string p_prefix = dir.empty() ? "" : (dir + "\\");
+        if (!dir.empty()) {
+            const char* siblings[] = {
+                "cudnn_graph64_9.dll",
+                "cudnn_ops64_9.dll",
+                "cudnn_heuristic64_9.dll",
+                "cudnn_engines_precompiled64_9.dll",
+                "cudnn_engines_runtime_compiled64_9.dll",
+                "cudnn_cnn64_9.dll",
+                "cudnn64_9.dll",
+            };
+            for (const char* name : siblings) {
+                std::string full = p_prefix + name;
+                LoadLibraryA(full.c_str());
+            }
+        }
+        HMODULE ops = LoadLibraryA((p_prefix + "cudnn_ops64_9.dll").c_str());
+        HMODULE cnn = LoadLibraryA((p_prefix + "cudnn_cnn64_9.dll").c_str());
+        if (!ops || !cnn) {
+            HMODULE umbrella = LoadLibraryA((p_prefix + "cudnn64_9.dll").c_str());
+            if (!ops) ops = umbrella;
+            if (!cnn) cnn = umbrella;
+        }
+        if (!ops || !cnn) return false;
+        lib_ops = static_cast<void*>(ops);
+        lib_cnn = static_cast<void*>(cnn);
+        return true;
+#else
         std::string p_prefix = dir.empty() ? "" : (dir + "/");
         if (!dir.empty()) {
             // Preload sibling cuDNN 9 sub-libraries so dlopen resolves transitive symbols without LD_LIBRARY_PATH.
@@ -131,44 +160,63 @@ struct CudnnState {
         lib_ops = ops;
         lib_cnn = cnn;
         return true;
+#endif
     }
 
     template <typename T> static bool load_sym(void* lib_a, void* lib_b, const char* name, T* out) {
+#ifdef _WIN32
+        FARPROC sym = GetProcAddress(static_cast<HMODULE>(lib_a), name);
+        if (!sym && lib_b != lib_a) sym = GetProcAddress(static_cast<HMODULE>(lib_b), name);
+        if (!sym) return false;
+        *out = reinterpret_cast<T>(sym);
+        return true;
+#else
         void* sym = dlsym(lib_a, name);
         if (!sym && lib_b != lib_a) sym = dlsym(lib_b, name);
         if (!sym) sym = dlsym(RTLD_DEFAULT, name);
         if (!sym) return false;
         *out = reinterpret_cast<T>(sym);
         return true;
+#endif
+    }
+
+    bool try_load_env_bin(const char* env_name) {
+        const char* val = std::getenv(env_name);
+        if (!val || val[0] == '\0') return false;
+#ifdef _WIN32
+        return try_load_dir(std::string(val) + "\\bin");
+#else
+        return try_load_dir(val);
+#endif
+    }
+
+    bool try_load_cudnn_library() {
+        if (const char* env_dir = std::getenv("CUDNN_LIB_DIR")) {
+            if (env_dir[0] != '\0' && try_load_dir(env_dir)) return true;
+        }
+        if (try_load_dir("")) return true;
+#ifdef _WIN32
+        return try_load_env_bin("CUDA_PATH") || try_load_env_bin("CUDNN_PATH");
+#else
+        const char* home = std::getenv("HOME");
+        if (!home) return false;
+        std::string pattern = std::string(home) + "/ComfyUI/.venv/lib/python*/site-packages/nvidia/cudnn/lib";
+        glob_t g{};
+        if (glob(pattern.c_str(), 0, nullptr, &g) != 0) return false;
+        bool loaded = false;
+        for (size_t i = 0; i < g.gl_pathc && !loaded; ++i) {
+            loaded = try_load_dir(g.gl_pathv[i]);
+        }
+        globfree(&g);
+        return loaded;
+#endif
     }
 
     bool ensure_init() {
         if (ready) return true;
         if (attempted) return false;
         attempted = true;
-
-        bool loaded = false;
-        if (const char* env_dir = std::getenv("CUDNN_LIB_DIR")) {
-            if (env_dir[0] != '\0') {
-                loaded = try_load_dir(env_dir);
-            }
-        }
-        if (!loaded) {
-            loaded = try_load_dir("");
-        }
-        if (!loaded) {
-            if (const char* home = std::getenv("HOME")) {
-                std::string pattern = std::string(home) + "/ComfyUI/.venv/lib/python*/site-packages/nvidia/cudnn/lib";
-                glob_t g{};
-                if (glob(pattern.c_str(), 0, nullptr, &g) == 0) {
-                    for (size_t i = 0; i < g.gl_pathc && !loaded; ++i) {
-                        loaded = try_load_dir(g.gl_pathv[i]);
-                    }
-                    globfree(&g);
-                }
-            }
-        }
-        if (!loaded) return false;
+        if (!try_load_cudnn_library()) return false;
 
         bool ok = load_sym(lib_ops, lib_cnn, "cudnnCreate", &fn_create) &&
                   load_sym(lib_ops, lib_cnn, "cudnnSetStream", &fn_set_stream) &&

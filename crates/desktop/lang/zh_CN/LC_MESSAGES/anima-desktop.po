@@ -1,0 +1,83 @@
+msgid ""
+msgstr ""
+"Project-Id-Version: anima-desktop 0.1.0\n"
+"MIME-Version: 1.0\n"
+"Content-Type: text/plain; charset=UTF-8\n"
+"Content-Transfer-Encoding: 8bit\n"
+"Language: zh_CN\n"
+"Plural-Forms: nplurals=1; plural=0;\n"
+
+msgid "Add node"
+msgstr "添加节点"
+
+msgid "Cancel"
+msgstr "取消"
+
+msgid "Cancelled"
+msgstr "已取消"
+
+msgid "Cancelling..."
+msgstr "正在取消..."
+
+msgid "Delete Node"
+msgstr "删除节点"
+
+msgid "Diffusion Models"
+msgstr "扩散模型"
+
+msgid "Done in {} ms"
+msgstr "完成，耗时 {} ms"
+
+msgid "Error: {}"
+msgstr "错误：{}"
+
+msgid "LoRAs"
+msgstr "LoRA"
+
+msgid "Models ({})"
+msgstr "模型 ({})"
+
+msgid "No models found"
+msgstr "未检测到模型"
+
+msgid "Queued {}"
+msgstr "已入队 {}"
+
+msgid "Rand"
+msgstr "随机"
+
+msgid "Ready ({} models, {})"
+msgstr "就绪（{} 个模型，{}）"
+
+msgid "Reset"
+msgstr "重置"
+
+msgid "Run Workflow"
+msgstr "运行工作流"
+
+msgid "Run workflow to preview"
+msgstr "运行工作流以预览"
+
+msgid "Running {}"
+msgstr "正在运行 {}"
+
+msgid "Sampling {}/{} ({} it/s)"
+msgstr "采样 {}/{}（{} it/s）"
+
+msgid "Submit failed: {}"
+msgstr "提交失败：{}"
+
+msgid "Submitting {}"
+msgstr "正在提交 {}"
+
+msgid "Text Encoders"
+msgstr "文本编码器"
+
+msgid "Tip: right-click canvas to add nodes"
+msgstr "提示：右键画布可添加节点"
+
+msgid "VAE"
+msgstr "VAE"
+
+msgid "Workflow reset"
+msgstr "工作流已重置"

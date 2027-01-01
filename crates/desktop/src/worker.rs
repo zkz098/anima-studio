@@ -1,0 +1,138 @@
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+
+use anima_core::{NodeSchema, ServerEvent, WorkflowGraph};
+use anima_graph::{DagExecutor, build_default_registry};
+use anima_weights::{ModelInfo, scan_models_dir};
+use anyhow::{Context, Result};
+use tokio_util::sync::CancellationToken;
+use uuid::Uuid;
+
+pub struct WorkflowJob {
+    pub job_id: String,
+    pub workflow: WorkflowGraph,
+    pub cancel: CancellationToken,
+}
+
+pub struct DesktopBackend {
+    models_dir: PathBuf,
+    models: Vec<ModelInfo>,
+    schemas: Vec<NodeSchema>,
+    job_tx: Sender<WorkflowJob>,
+    event_rx: Receiver<ServerEvent>,
+    active_cancel: Arc<Mutex<Option<CancellationToken>>>,
+}
+
+impl DesktopBackend {
+    pub fn new(models_dir: PathBuf, egui_ctx: egui::Context) -> Result<Self> {
+        let models = scan_models_dir(&models_dir);
+        let registry = build_default_registry(&models, models_dir.clone());
+        let schemas = registry.schemas();
+
+        let (job_tx, job_rx) = mpsc::channel::<WorkflowJob>();
+        let (event_tx, event_rx) = mpsc::channel::<ServerEvent>();
+        let active_cancel: Arc<Mutex<Option<CancellationToken>>> = Arc::new(Mutex::new(None));
+
+        let worker_cancel_slot = Arc::clone(&active_cancel);
+        std::thread::Builder::new()
+            .name("anima-dag-worker".into())
+            .spawn(move || {
+                run_worker_loop(registry, job_rx, event_tx, worker_cancel_slot, egui_ctx);
+            })
+            .context("failed to spawn anima-dag-worker thread")?;
+
+        Ok(Self {
+            models_dir,
+            models,
+            schemas,
+            job_tx,
+            event_rx,
+            active_cancel,
+        })
+    }
+
+    pub fn submit(&self, workflow: WorkflowGraph) -> Result<String, String> {
+        let job_id = Uuid::new_v4().to_string();
+        let cancel = CancellationToken::new();
+
+        self.job_tx
+            .send(WorkflowJob {
+                job_id: job_id.clone(),
+                workflow,
+                cancel,
+            })
+            .map_err(|_| "worker queue closed".to_string())?;
+
+        Ok(job_id)
+    }
+
+    pub fn cancel(&self) -> bool {
+        if let Ok(slot) = self.active_cancel.lock()
+            && let Some(token) = slot.as_ref()
+        {
+            token.cancel();
+            return true;
+        }
+        false
+    }
+
+    pub fn drain_events(&self) -> Vec<ServerEvent> {
+        let mut events = Vec::new();
+        while let Ok(event) = self.event_rx.try_recv() {
+            events.push(event);
+        }
+        events
+    }
+
+    pub fn models(&self) -> &[ModelInfo] {
+        &self.models
+    }
+
+    pub fn schemas(&self) -> &[NodeSchema] {
+        &self.schemas
+    }
+
+    pub fn models_dir(&self) -> &Path {
+        &self.models_dir
+    }
+}
+
+fn run_worker_loop(
+    registry: anima_graph::NodeRegistry,
+    job_rx: Receiver<WorkflowJob>,
+    event_tx: Sender<ServerEvent>,
+    active_cancel: Arc<Mutex<Option<CancellationToken>>>,
+    egui_ctx: egui::Context,
+) {
+    let mut executor = DagExecutor::new(registry);
+    while let Ok(job) = job_rx.recv() {
+        if let Ok(mut slot) = active_cancel.lock() {
+            *slot = Some(job.cancel.clone());
+        }
+
+        let _ = event_tx.send(ServerEvent::JobQueued {
+            job_id: job.job_id.clone(),
+        });
+        egui_ctx.request_repaint();
+
+        let emit = |event: ServerEvent| {
+            let _ = event_tx.send(event);
+            egui_ctx.request_repaint();
+        };
+
+        if let Err(err) = executor.execute(&job.job_id, &job.workflow, &job.cancel, &emit) {
+            tracing::error!(job_id = %job.job_id, error = %err, "workflow failed");
+            let _ = event_tx.send(ServerEvent::Error {
+                job_id: Some(job.job_id.clone()),
+                node_id: None,
+                message: err.to_string(),
+            });
+            egui_ctx.request_repaint();
+        }
+
+        if let Ok(mut slot) = active_cancel.lock() {
+            *slot = None;
+        }
+    }
+}

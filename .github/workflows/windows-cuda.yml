@@ -1,0 +1,86 @@
+name: Windows CUDA Desktop Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      cuda_version:
+        description: "CUDA Toolkit version"
+        required: false
+        default: "12.8.1"
+        type: string
+      cuda_arch:
+        description: "Target CUDA SM architecture (e.g. sm_120, sm_89)"
+        required: false
+        default: "sm_120"
+        type: string
+      renderer:
+        description: "eframe rendering backend"
+        required: false
+        default: "glow"
+        type: choice
+        options:
+          - glow
+          - wgpu
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-windows-cuda:
+    name: Build anima-desktop (Windows x64 CUDA)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup MSVC x64 developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install CUDA Toolkit
+        uses: Jimver/cuda-toolkit@v0.2.21
+        with:
+          cuda: ${{ inputs.cuda_version || '12.8.1' }}
+          sub-packages: '["nvcc", "cudart", "cublas", "cublas_dev", "curand", "curand_dev", "nvrtc", "nvrtc_dev"]'
+
+      - name: Configure LIBCLANG_PATH for bindgen
+        shell: pwsh
+        run: |
+          $llvmBin = "C:\Program Files\LLVM\bin"
+          if (Test-Path "$llvmBin\libclang.dll") {
+            "LIBCLANG_PATH=$llvmBin" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          } else {
+            Write-Warning "libclang.dll not found at $llvmBin"
+          }
+
+      - name: Build anima-desktop with CUDA
+        shell: pwsh
+        env:
+          ANIMA_CUDA_ARCH: ${{ inputs.cuda_arch || 'sm_120' }}
+        run: |
+          if ("${{ inputs.renderer }}" -eq "wgpu") {
+            cargo build --release -p anima-desktop --no-default-features --features wgpu,cuda
+          } else {
+            cargo build --release -p anima-desktop --features cuda
+          }
+
+      - name: Upload Windows CUDA binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: anima-desktop-windows-x64-cuda-${{ inputs.renderer || 'glow' }}
+          path: target/release/anima-desktop.exe
+          if-no-files-found: error

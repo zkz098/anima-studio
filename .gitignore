@@ -4,3 +4,4 @@ web/dist/
 *.log
 .DS_Store
 output_*.png
+crates/desktop/assets/fonts/MiSansVF.*

@@ -8,10 +8,11 @@ roots = [
     "crates/models/src",
     "crates/graph/src",
     "crates/server/src",
+    "crates/desktop/src",
 ]
 
 [dag.workspace]
-forbid_deps = ["anima-server"]
+forbid_deps = ["anima-server", "anima-desktop"]
 
 [[dag.workspace.layers]]
 name = "foundation"
@@ -38,6 +39,11 @@ name = "server"
 crates = ["anima-server"]
 allow = ["foundation", "weights", "models", "graph"]
 
+[[dag.workspace.layers]]
+name = "desktop"
+crates = ["anima-desktop"]
+allow = ["foundation", "weights", "models", "graph"]
+
 [file_length]
 max_lines = 800
 extensions = ["rs", "cu", "cuh", "h"]
@@ -52,6 +58,17 @@ paths = ["crates"]
 ignore_tests = true
 ignore = ["target", "tests", "crates/cuda-ops/csrc/sage"]
 respect_gitignore = true
+
+[i18n]
+lang_dir = "crates/desktop/lang"
+out_file = "crates/desktop/src/i18n/catalog.rs"
+domain = "anima-desktop"
+locales = ["zh_CN", "en"]
+source_dirs = ["crates/desktop/src"]
+tr_macros = ["tr", "tr_fmt"]
+strict = false
+check_placeholders = false
+check_unused = true
 
 [hygiene]
 paths = ["crates"]

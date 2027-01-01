@@ -33,6 +33,7 @@ const SAGE_HEADERS: [&str; 10] = [
 ];
 
 struct BuildConfig {
+    is_windows: bool,
     out_dir: PathBuf,
     cuda_home: String,
     nvcc: PathBuf,
@@ -46,19 +47,33 @@ struct BuildConfig {
 
 impl BuildConfig {
     fn from_env() -> Self {
+        let is_windows = env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows");
         let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
-        let cuda_home = env::var("CUDA_HOME").unwrap_or_else(|_| "/usr/local/cuda".to_string());
-        let nvcc_candidate = Path::new(&cuda_home).join("bin/nvcc");
+        let cuda_home = env::var("CUDA_HOME")
+            .or_else(|_| env::var("CUDA_PATH"))
+            .unwrap_or_else(|_| {
+                if is_windows {
+                    r"C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v12.8".to_string()
+                } else {
+                    "/usr/local/cuda".to_string()
+                }
+            });
+        let nvcc_name = if is_windows { "nvcc.exe" } else { "nvcc" };
+        let nvcc_candidate = Path::new(&cuda_home).join("bin").join(nvcc_name);
         let nvcc = if nvcc_candidate.exists() {
             nvcc_candidate
         } else {
-            PathBuf::from("nvcc")
+            PathBuf::from(nvcc_name)
         };
 
         let ccbin = env::var("NVCC_CCBIN").ok().or_else(|| {
-            Path::new("/usr/bin/g++-15")
-                .exists()
-                .then(|| "/usr/bin/g++-15".to_string())
+            if is_windows {
+                None
+            } else {
+                Path::new("/usr/bin/g++-15")
+                    .exists()
+                    .then(|| "/usr/bin/g++-15".to_string())
+            }
         });
 
         let arch = env::var("ANIMA_CUDA_ARCH").unwrap_or_else(|_| "sm_120".to_string());
@@ -81,7 +96,7 @@ impl BuildConfig {
 
         // Track build configuration changes in a stamp file to force rebuild only when flags change.
         let stamp_path = out_dir.join("build_stamp.txt");
-        let stamp_val = format!("v3|{arch}|{bw_arch}|{ccbin:?}|{werror}|{ptxas_v}");
+        let stamp_val = format!("v4|{is_windows}|{arch}|{bw_arch}|{ccbin:?}|{werror}|{ptxas_v}");
         let prev_stamp = fs::read_to_string(&stamp_path).ok();
         let force_all = prev_stamp.as_deref() != Some(stamp_val.as_str());
         if force_all {
@@ -89,6 +104,7 @@ impl BuildConfig {
         }
 
         Self {
+            is_windows,
             out_dir,
             cuda_home,
             nvcc,
@@ -98,6 +114,18 @@ impl BuildConfig {
             werror,
             ptxas_v,
             force_all,
+        }
+    }
+
+    fn obj_ext(&self) -> &'static str {
+        if self.is_windows { "obj" } else { "o" }
+    }
+
+    fn static_lib_name(&self) -> &'static str {
+        if self.is_windows {
+            "anima_blackwell_ops.lib"
+        } else {
+            "libanima_blackwell_ops.a"
         }
     }
 }
@@ -133,6 +161,7 @@ fn emit_rerun_directives() {
     for var in [
         "NVCC_CCBIN",
         "CUDA_HOME",
+        "CUDA_PATH",
         "ANIMA_CUDA_ARCH",
         "ANIMA_BW_ARCH",
         "ANIMA_NVCC_WERROR",
@@ -155,7 +184,9 @@ fn run_nvcc(cfg: &BuildConfig, mut cmd: Command, src: &str) {
 }
 
 fn compile_single_bw(cfg: &BuildConfig, src: &str, obj_path: &Path) {
-    let bw_host_flags = if cfg.werror {
+    let bw_host_flags = if cfg.is_windows {
+        if cfg.werror { "/MD,/W3,/WX" } else { "/MD,/W3" }
+    } else if cfg.werror {
         "-fPIC,-Wall,-Wextra,-Wno-unused-parameter,-Wreorder,-Wformat=2,-Werror"
     } else {
         "-fPIC,-Wall,-Wextra,-Wno-unused-parameter,-Wreorder,-Wformat=2"
@@ -187,6 +218,7 @@ fn compile_single_bw(cfg: &BuildConfig, src: &str, obj_path: &Path) {
 }
 
 fn compile_blackwell_ops(cfg: &BuildConfig) -> (Vec<PathBuf>, bool) {
+    let ext = cfg.obj_ext();
     let bw_objs: Vec<(&str, PathBuf)> = BW_SOURCES
         .iter()
         .map(|src| {
@@ -194,7 +226,7 @@ fn compile_blackwell_ops(cfg: &BuildConfig) -> (Vec<PathBuf>, bool) {
                 .file_stem()
                 .expect("valid filename")
                 .to_string_lossy();
-            (*src, cfg.out_dir.join(format!("{stem}.o")))
+            (*src, cfg.out_dir.join(format!("{stem}.{ext}")))
         })
         .collect();
 
@@ -227,13 +259,19 @@ fn compile_blackwell_ops(cfg: &BuildConfig) -> (Vec<PathBuf>, bool) {
 }
 
 fn compile_sage_source(cfg: &BuildConfig) -> (PathBuf, bool) {
-    let sage_obj = cfg.out_dir.join("sage_api_bf16.o");
+    let sage_obj = cfg.out_dir.join(format!("sage_api_bf16.{}", cfg.obj_ext()));
     let mut deps: Vec<&Path> = Vec::with_capacity(1 + SAGE_HEADERS.len());
     deps.push(Path::new("build.rs"));
     deps.extend(SAGE_HEADERS.iter().map(Path::new));
     if !needs_rebuild(&sage_obj, &deps, cfg.force_all) {
         return (sage_obj, false);
     }
+
+    let sage_host_flags = if cfg.is_windows {
+        "/MD,/W3"
+    } else {
+        "-fPIC,-Wall,-Wno-unused-parameter,-Wno-sign-compare"
+    };
 
     let mut cmd = Command::new(&cfg.nvcc);
     cmd.arg(format!("-arch={}", cfg.arch))
@@ -247,7 +285,7 @@ fn compile_sage_source(cfg: &BuildConfig) -> (PathBuf, bool) {
         .arg("--expt-relaxed-constexpr")
         .arg("--expt-extended-lambda")
         .arg("-Xcompiler")
-        .arg("-fPIC,-Wall,-Wno-unused-parameter,-Wno-sign-compare")
+        .arg(sage_host_flags)
         .arg("-Xcudafe")
         .arg("--display_error_number")
         .arg("-diag-suppress=174")
@@ -260,8 +298,36 @@ fn compile_sage_source(cfg: &BuildConfig) -> (PathBuf, bool) {
     (sage_obj, true)
 }
 
-fn archive_static_lib(out_dir: &Path, obj_paths: &[PathBuf]) {
-    let lib_path = out_dir.join("libanima_blackwell_ops.a");
+fn archive_static_lib(cfg: &BuildConfig, obj_paths: &[PathBuf]) {
+    let lib_path = cfg.out_dir.join(cfg.static_lib_name());
+    if cfg.is_windows {
+        let mut cmd = Command::new("lib.exe");
+        cmd.arg("/NOLOGO")
+            .arg(format!("/OUT:{}", lib_path.display()));
+        for obj in obj_paths {
+            cmd.arg(obj);
+        }
+        let status = match cmd.status() {
+            Ok(status) => status,
+            Err(_) => {
+                let mut fallback = Command::new("llvm-lib");
+                fallback
+                    .arg("/NOLOGO")
+                    .arg(format!("/OUT:{}", lib_path.display()));
+                for obj in obj_paths {
+                    fallback.arg(obj);
+                }
+                fallback
+                    .status()
+                    .expect("failed to invoke lib.exe or llvm-lib")
+            }
+        };
+        if !status.success() {
+            panic!("archiver failed creating {}", lib_path.display());
+        }
+        return;
+    }
+
     let mut ar_cmd = Command::new("ar");
     ar_cmd.arg("rcs").arg(&lib_path);
     for obj in obj_paths {
@@ -269,19 +335,28 @@ fn archive_static_lib(out_dir: &Path, obj_paths: &[PathBuf]) {
     }
     let ar_status = ar_cmd.status().expect("failed to invoke ar");
     if !ar_status.success() {
-        panic!("ar failed creating libanima_blackwell_ops.a");
+        panic!("ar failed creating {}", lib_path.display());
     }
 }
 
-fn emit_link_directives(out_dir: &Path, cuda_home: &str) {
-    println!("cargo:rustc-link-search=native={}", out_dir.display());
-    println!("cargo:rustc-link-search=native={cuda_home}/lib64");
-    println!("cargo:rustc-link-lib=static=anima_blackwell_ops");
-    println!("cargo:rustc-link-lib=cublasLt");
-    println!("cargo:rustc-link-lib=cudart");
-    println!("cargo:rustc-link-lib=cuda");
-    println!("cargo:rustc-link-lib=dl");
-    println!("cargo:rustc-link-lib=stdc++");
+fn emit_link_directives(cfg: &BuildConfig) {
+    println!("cargo:rustc-link-search=native={}", cfg.out_dir.display());
+    if cfg.is_windows {
+        println!("cargo:rustc-link-search=native={}/lib/x64", cfg.cuda_home);
+        println!("cargo:rustc-link-lib=static=anima_blackwell_ops");
+        println!("cargo:rustc-link-lib=cublasLt");
+        println!("cargo:rustc-link-lib=cudart");
+        println!("cargo:rustc-link-lib=cuda");
+        println!("cargo:rustc-link-lib=kernel32");
+    } else {
+        println!("cargo:rustc-link-search=native={}/lib64", cfg.cuda_home);
+        println!("cargo:rustc-link-lib=static=anima_blackwell_ops");
+        println!("cargo:rustc-link-lib=cublasLt");
+        println!("cargo:rustc-link-lib=cudart");
+        println!("cargo:rustc-link-lib=cuda");
+        println!("cargo:rustc-link-lib=dl");
+        println!("cargo:rustc-link-lib=stdc++");
+    }
 }
 
 fn generate_ffi_bindings(out_dir: &Path) {
@@ -317,10 +392,10 @@ fn main() {
     obj_paths.extend(bw_objs);
     obj_paths.push(sage_obj);
 
-    let lib_path = cfg.out_dir.join("libanima_blackwell_ops.a");
+    let lib_path = cfg.out_dir.join(cfg.static_lib_name());
     if bw_rebuilt || sage_rebuilt || !lib_path.exists() {
-        archive_static_lib(&cfg.out_dir, &obj_paths);
+        archive_static_lib(&cfg, &obj_paths);
     }
 
-    emit_link_directives(&cfg.out_dir, &cfg.cuda_home);
+    emit_link_directives(&cfg);
 }

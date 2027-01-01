@@ -153,7 +153,12 @@ extern "C" int anima_cuda_mempool_trim(size_t min_bytes_to_keep) {
 
 extern "C" int anima_madvise_willneed(const void* ptr, size_t len) {
     if (!ptr || len == 0) return 0;
+#ifdef _WIN32
+    WIN32_MEMORY_RANGE_ENTRY range = {const_cast<void*>(ptr), len};
+    return PrefetchVirtualMemory(GetCurrentProcess(), 1, &range, 0) ? 0 : -1;
+#else
     return madvise(const_cast<void*>(ptr), len, MADV_WILLNEED);
+#endif
 }
 
 struct AnimaUploadPool {

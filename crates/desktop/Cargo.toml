@@ -1,0 +1,31 @@
+[package]
+name = "anima-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["glow"]
+glow = ["eframe/glow"]
+wgpu = ["eframe/wgpu"]
+cuda = ["anima-core/cuda", "anima-weights/cuda", "anima-graph/cuda"]
+
+[dependencies]
+anima-core.workspace = true
+anima-weights.workspace = true
+anima-graph.workspace = true
+egui.workspace = true
+eframe.workspace = true
+egui-snarl.workspace = true
+tokio-util.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+image.workspace = true
+base64.workspace = true
+wuff.workspace = true
+
+[lints]
+workspace = true

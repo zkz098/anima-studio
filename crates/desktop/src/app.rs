@@ -1,0 +1,353 @@
+use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
+
+use anima_core::{NodeSchema, ServerEvent};
+use anima_weights::ModelInfo;
+use anyhow::Result;
+use egui::{Color32, Context, CornerRadius, Frame, Margin, Stroke, TextureHandle, TextureOptions};
+use egui_snarl::Snarl;
+use egui_snarl::ui::{NodeLayout, PinPlacement, SnarlStyle, SnarlWidget};
+
+use crate::fonts;
+use crate::graph::{
+    NodeProgress, NodeRunState, UiNode, default_workflow, snarl_to_workflow, workflow_to_snarl,
+};
+use crate::i18n::{Language, tr, tr_fmt};
+use crate::viewer::AnimaSnarlViewer;
+use crate::widgets;
+use crate::worker::DesktopBackend;
+
+pub struct AnimaDesktopApp {
+    backend: DesktopBackend,
+    snarl: Snarl<UiNode>,
+    snarl_style: SnarlStyle,
+    schema_map: HashMap<String, NodeSchema>,
+    run_states: HashMap<String, NodeRunState>,
+    progress: HashMap<String, NodeProgress>,
+    previews: HashMap<String, TextureHandle>,
+    status_text: String,
+    is_running: bool,
+    next_node_seq: u64,
+    renderer_name: &'static str,
+    lang: Language,
+}
+
+impl AnimaDesktopApp {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        models_dir: PathBuf,
+        renderer_name: &'static str,
+    ) -> Result<Self> {
+        fonts::install_fonts(&cc.egui_ctx);
+        cc.egui_ctx.set_visuals(egui::Visuals::dark());
+        let lang = Language::from_env();
+        let backend = DesktopBackend::new(models_dir, cc.egui_ctx.clone())?;
+        let schema_map: HashMap<String, NodeSchema> = backend
+            .schemas()
+            .iter()
+            .cloned()
+            .map(|s| (s.id.clone(), s))
+            .collect();
+        let snarl = workflow_to_snarl(&default_workflow(), &schema_map);
+        let status_text = tr_fmt(
+            "Ready ({} models, {})",
+            lang,
+            &[&backend.models().len(), &backend.models_dir().display()],
+        );
+
+        Ok(Self {
+            backend,
+            snarl,
+            snarl_style: build_snarl_style(),
+            schema_map,
+            run_states: HashMap::new(),
+            progress: HashMap::new(),
+            previews: HashMap::new(),
+            status_text,
+            is_running: false,
+            next_node_seq: 1,
+            renderer_name,
+            lang,
+        })
+    }
+
+    fn poll_events(&mut self, ctx: &Context) {
+        for event in self.backend.drain_events() {
+            self.handle_event(ctx, event);
+        }
+    }
+
+    fn handle_event(&mut self, ctx: &Context, event: ServerEvent) {
+        match event {
+            ServerEvent::JobQueued { job_id } => {
+                self.is_running = true;
+                let short_id = &job_id[..job_id.len().min(8)];
+                self.status_text = tr_fmt("Queued {}", self.lang, &[&short_id]);
+            }
+            ServerEvent::NodeStarted {
+                node_id, node_type, ..
+            } => {
+                self.run_states.insert(node_id, NodeRunState::Running);
+                self.status_text = tr_fmt("Running {}", self.lang, &[&node_type]);
+            }
+            ServerEvent::NodeCached { node_id, .. } => {
+                self.run_states.insert(node_id, NodeRunState::Cached);
+            }
+            ServerEvent::StepProgress {
+                node_id,
+                step,
+                total_steps,
+                it_per_sec,
+                ..
+            } => {
+                self.progress.insert(
+                    node_id,
+                    NodeProgress {
+                        step,
+                        total: total_steps,
+                        it_per_sec,
+                    },
+                );
+                let ips = format!("{it_per_sec:.2}");
+                self.status_text = tr_fmt(
+                    "Sampling {}/{} ({} it/s)",
+                    self.lang,
+                    &[&step, &total_steps, &ips],
+                );
+            }
+            ServerEvent::ImagePreview {
+                node_id, data_url, ..
+            } => {
+                if let Some(color_image) = widgets::decode_data_url_to_color_image(&data_url) {
+                    let tex = ctx.load_texture(
+                        format!("preview-{node_id}"),
+                        color_image,
+                        TextureOptions::LINEAR,
+                    );
+                    self.previews.insert(node_id, tex);
+                }
+            }
+            ServerEvent::NodeFinished { node_id, .. } => {
+                self.run_states.insert(node_id, NodeRunState::Done);
+            }
+            ServerEvent::WorkflowFinished { elapsed_ms, .. } => {
+                self.is_running = false;
+                self.status_text = tr_fmt("Done in {} ms", self.lang, &[&elapsed_ms]);
+            }
+            ServerEvent::WorkflowCancelled { .. } => {
+                self.is_running = false;
+                self.status_text = tr("Cancelled", self.lang).to_string();
+            }
+            ServerEvent::Error {
+                node_id, message, ..
+            } => {
+                self.is_running = false;
+                if let Some(id) = node_id {
+                    self.run_states.insert(id, NodeRunState::Error);
+                }
+                self.status_text = tr_fmt("Error: {}", self.lang, &[&message]);
+            }
+        }
+    }
+
+    fn reset_workflow(&mut self) {
+        self.snarl = workflow_to_snarl(&default_workflow(), &self.schema_map);
+        self.run_states.clear();
+        self.progress.clear();
+        self.previews.clear();
+        self.status_text = tr("Workflow reset", self.lang).to_string();
+    }
+
+    fn submit_workflow(&mut self) {
+        self.run_states.clear();
+        self.progress.clear();
+        let workflow = snarl_to_workflow(&self.snarl, &self.schema_map);
+        match self.backend.submit(workflow) {
+            Ok(job_id) => {
+                self.is_running = true;
+                let short_id = &job_id[..job_id.len().min(8)];
+                self.status_text = tr_fmt("Submitting {}", self.lang, &[&short_id]);
+            }
+            Err(err) => {
+                self.is_running = false;
+                self.status_text = tr_fmt("Submit failed: {}", self.lang, &[&err]);
+            }
+        }
+    }
+
+    fn render_topbar(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::top("topbar").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.strong("Anima Studio");
+                ui.separator();
+                ui.monospace(self.renderer_name);
+                ui.separator();
+                ui.label(&self.status_text);
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let run_btn = ui.add_enabled(
+                        !self.is_running,
+                        egui::Button::new(tr("Run Workflow", self.lang)),
+                    );
+                    if run_btn.clicked() {
+                        self.submit_workflow();
+                    }
+                    let cancel_btn =
+                        ui.add_enabled(self.is_running, egui::Button::new(tr("Cancel", self.lang)));
+                    if cancel_btn.clicked() && self.backend.cancel() {
+                        self.status_text = tr("Cancelling...", self.lang).to_string();
+                    }
+                    if ui.button(tr("Reset", self.lang)).clicked() {
+                        self.reset_workflow();
+                    }
+                    if ui.button(self.lang.toggle().short_label()).clicked() {
+                        self.lang = self.lang.toggle();
+                        if !self.is_running {
+                            self.status_text = tr_fmt(
+                                "Ready ({} models, {})",
+                                self.lang,
+                                &[
+                                    &self.backend.models().len(),
+                                    &self.backend.models_dir().display(),
+                                ],
+                            );
+                        }
+                    }
+                });
+            });
+        });
+    }
+
+    fn render_sidebar(&mut self, ui: &mut egui::Ui) {
+        let models = self.backend.models();
+        let categories = ordered_model_categories(models);
+        let lang = self.lang;
+
+        egui::Panel::left("sidebar")
+            .default_size(260.0)
+            .resizable(true)
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    ui.heading(tr_fmt("Models ({})", lang, &[&models.len()]));
+                    ui.add_space(4.0);
+                    for (cat, items) in categories {
+                        let header =
+                            format!("{} ({})", category_display_name(cat, lang), items.len());
+                        egui::CollapsingHeader::new(header)
+                            .id_salt(cat)
+                            .default_open(!items.is_empty())
+                            .show(ui, |ui| {
+                                if items.is_empty() {
+                                    ui.small(tr("No models found", lang));
+                                } else {
+                                    for model in items {
+                                        render_model_card(ui, model);
+                                    }
+                                }
+                            });
+                    }
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.small(tr("Tip: right-click canvas to add nodes", lang));
+                });
+            });
+    }
+}
+
+impl eframe::App for AnimaDesktopApp {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.poll_events(ui.ctx());
+        self.render_topbar(ui);
+        self.render_sidebar(ui);
+
+        egui::CentralPanel::default().show(ui, |ui| {
+            let mut viewer = AnimaSnarlViewer {
+                schemas: &self.schema_map,
+                schema_list: self.backend.schemas(),
+                run_states: &self.run_states,
+                progress: &self.progress,
+                previews: &self.previews,
+                next_node_seq: &mut self.next_node_seq,
+                lang: self.lang,
+            };
+            SnarlWidget::new()
+                .id(egui::Id::unique("anima-snarl"))
+                .style(self.snarl_style)
+                .show(&mut self.snarl, &mut viewer, ui);
+        });
+    }
+}
+
+fn category_display_name(category: &str, lang: Language) -> &str {
+    match category {
+        "diffusion_models" => tr("Diffusion Models", lang),
+        "text_encoders" => tr("Text Encoders", lang),
+        "vae" => tr("VAE", lang),
+        "loras" => tr("LoRAs", lang),
+        other => other,
+    }
+}
+
+fn ordered_model_categories(models: &[ModelInfo]) -> Vec<(&str, Vec<&ModelInfo>)> {
+    const KNOWN: [&str; 4] = ["diffusion_models", "text_encoders", "vae", "loras"];
+    let mut grouped: BTreeMap<&str, Vec<&ModelInfo>> = BTreeMap::new();
+    for cat in KNOWN {
+        grouped.insert(cat, Vec::new());
+    }
+    for model in models {
+        grouped
+            .entry(model.category.as_str())
+            .or_default()
+            .push(model);
+    }
+
+    let mut ordered = Vec::with_capacity(grouped.len());
+    for cat in KNOWN {
+        if let Some(items) = grouped.remove(cat) {
+            ordered.push((cat, items));
+        }
+    }
+    for (cat, items) in grouped {
+        ordered.push((cat, items));
+    }
+    ordered
+}
+
+fn render_model_card(ui: &mut egui::Ui, model: &ModelInfo) {
+    ui.group(|ui| {
+        ui.strong(&model.filename);
+        let mut meta = format!("{:?} · {}", model.architecture, model.dtype);
+        if let Some(anima) = &model.anima_meta {
+            meta.push_str(&format!(" · {}b", anima.num_blocks));
+            if anima.is_quantized {
+                meta.push_str(" · quant");
+            }
+        }
+        ui.small(meta);
+    });
+}
+
+fn build_snarl_style() -> SnarlStyle {
+    SnarlStyle {
+        node_layout: Some(NodeLayout::coil()),
+        pin_placement: Some(PinPlacement::Edge),
+        pin_size: Some(7.0),
+        node_frame: Some(Frame {
+            inner_margin: Margin::same(8),
+            outer_margin: Margin::ZERO,
+            corner_radius: CornerRadius::same(8),
+            fill: Color32::from_rgb(0x1f, 0x24, 0x30),
+            stroke: Stroke::new(1.0, Color32::from_rgb(0x33, 0x41, 0x55)),
+            shadow: egui::Shadow::NONE,
+        }),
+        bg_frame: Some(Frame {
+            inner_margin: Margin::ZERO,
+            outer_margin: Margin::ZERO,
+            corner_radius: CornerRadius::ZERO,
+            fill: Color32::from_rgb(0x0f, 0x17, 0x2a),
+            stroke: Stroke::NONE,
+            shadow: egui::Shadow::NONE,
+        }),
+        ..SnarlStyle::new()
+    }
+}
