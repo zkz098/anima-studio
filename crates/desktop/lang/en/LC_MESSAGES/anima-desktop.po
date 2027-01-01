@@ -570,3 +570,63 @@ msgstr "Budget:"
 
 msgid "Max VRAM Budget (ANIMA_VRAM_BUDGET_PERCENT):"
 msgstr "Max VRAM Budget (ANIMA_VRAM_BUDGET_PERCENT):"
+
+msgid "Active"
+msgstr "Active"
+
+msgid "Add Group"
+msgstr "Add Group"
+
+msgid "Add Note"
+msgstr "Add Note"
+
+msgid "Bypass (Ctrl+B)"
+msgstr "Bypass (Ctrl+B)"
+
+msgid "Color"
+msgstr "Color"
+
+msgid "Copied {} node(s)"
+msgstr "Copied {} node(s)"
+
+msgid "Copy (Ctrl+C)"
+msgstr "Copy (Ctrl+C)"
+
+msgid "Delete Group"
+msgstr "Delete Group"
+
+msgid "Duplicate (Ctrl+D)"
+msgstr "Duplicate (Ctrl+D)"
+
+msgid "Duplicated {} node(s)"
+msgstr "Duplicated {} node(s)"
+
+msgid "Group"
+msgstr "Group"
+
+msgid "Group Selected"
+msgstr "Group Selected"
+
+msgid "Group Title"
+msgstr "Group Title"
+
+msgid "Mute (Ctrl+M)"
+msgstr "Mute (Ctrl+M)"
+
+msgid "Pasted {} node(s)"
+msgstr "Pasted {} node(s)"
+
+msgid "Redo (Ctrl+Y)"
+msgstr "Redo (Ctrl+Y)"
+
+msgid "Redone"
+msgstr "Redone"
+
+msgid "Undo (Ctrl+Z)"
+msgstr "Undo (Ctrl+Z)"
+
+msgid "Undone"
+msgstr "Undone"
+
+msgid "Upscale Models"
+msgstr "Upscale Models"

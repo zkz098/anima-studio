@@ -1,3 +1,4 @@
+mod annotations;
 mod app;
 mod app_helpers;
 mod canvas_shader;
@@ -6,6 +7,7 @@ mod file_dialog;
 mod fonts;
 mod gallery_panel;
 mod graph;
+mod history;
 mod i18n;
 mod logging;
 mod motion;

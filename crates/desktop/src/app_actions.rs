@@ -1,0 +1,186 @@
+use std::collections::HashMap;
+
+use egui::{Context, Pos2};
+use egui_snarl::ui::SnarlWidget;
+
+use super::{AnimaDesktopApp, WorkspaceTab, sync_backend_perf};
+use crate::annotations::{self, EditorActionCtx};
+use crate::app_helpers::build_snarl_style;
+use crate::canvas_shader;
+use crate::command_palette::PaletteCommand;
+use crate::graph::{new_node_from_schema, snarl_to_workflow};
+use crate::i18n::tr;
+use crate::motion::ToastKind;
+use crate::settings::AppSettings;
+use crate::settings_panel::SettingsAction;
+use crate::theme;
+use crate::viewer::AnimaSnarlViewer;
+
+impl AnimaDesktopApp {
+    pub(super) fn editor_ctx(&mut self) -> EditorActionCtx<'_> {
+        EditorActionCtx {
+            snarl: &mut self.snarl,
+            groups: &mut self.groups,
+            history: &mut self.history,
+            clipboard: &mut self.clipboard,
+            schema_map: &self.schema_map,
+            next_node_seq: &mut self.next_node_seq,
+            status_text: &mut self.status_text,
+            lang: self.lang,
+        }
+    }
+
+    pub(super) fn apply_undo(&mut self) {
+        let mut ed = self.editor_ctx();
+        annotations::apply_undo(&mut ed);
+    }
+
+    pub(super) fn apply_redo(&mut self) {
+        let mut ed = self.editor_ctx();
+        annotations::apply_redo(&mut ed);
+    }
+
+    pub(super) fn render_workflow_canvas(&mut self, ui: &mut egui::Ui) {
+        if let Some(action) = annotations::poll_workflow_shortcut(ui.ctx()) {
+            let mut ed = self.editor_ctx();
+            annotations::execute_shortcut(ui.ctx(), action, &mut ed);
+        }
+        let canvas_rect = ui.available_rect_before_wrap();
+        let dark_mode = ui.visuals().dark_mode;
+        let mut viewer = AnimaSnarlViewer {
+            schemas: &self.schema_map,
+            schema_list: self.backend.schemas(),
+            run_states: &self.run_states,
+            progress: &self.progress,
+            previews: &self.previews,
+            node_sizes: &mut self.node_sizes,
+            output_max_y: HashMap::new(),
+            next_node_seq: &mut self.next_node_seq,
+            groups: &mut self.groups,
+            to_global: self.last_snarl_transform,
+            pending_action: None,
+            dark_mode,
+            lang: self.lang,
+        };
+        let mut snarl_style = build_snarl_style(dark_mode);
+        if self.canvas_shader_ready {
+            canvas_shader::paint_canvas_backdrop(ui, canvas_rect, dark_mode, self.is_running);
+            if let Some(bg) = snarl_style.bg_frame.as_mut() {
+                bg.fill = egui::Color32::TRANSPARENT;
+            }
+            snarl_style.bg_pattern_stroke = Some(egui::Stroke::NONE);
+        }
+        SnarlWidget::new()
+            .id(egui::Id::unique("anima-snarl"))
+            .style(snarl_style)
+            .show(&mut self.snarl, &mut viewer, ui);
+        self.last_snarl_transform = viewer.to_global;
+        let pending = viewer.pending_action;
+        annotations::interact_groups_overlay(
+            ui,
+            &mut self.groups,
+            &mut self.snarl,
+            self.last_snarl_transform,
+            canvas_rect,
+            self.lang,
+        );
+        if let Some(action) = pending {
+            let mut ed = self.editor_ctx();
+            annotations::execute_viewer_action(ui.ctx(), action, &mut ed);
+        }
+        if !ui.ctx().input(|i| i.pointer.any_down()) {
+            self.history.push_if_changed(snarl_to_workflow(
+                &self.snarl,
+                &self.schema_map,
+                &self.groups,
+            ));
+        }
+    }
+
+    pub(super) fn exec_palette_command(&mut self, ctx: &Context, cmd: PaletteCommand) {
+        match cmd {
+            PaletteCommand::SwitchTab(idx) => {
+                self.active_tab = match idx {
+                    0 => WorkspaceTab::Workflow,
+                    1 => WorkspaceTab::Gallery,
+                    2 => WorkspaceTab::Quantize,
+                    3 => WorkspaceTab::TeaCache,
+                    4 => WorkspaceTab::Quality,
+                    _ => WorkspaceTab::Settings,
+                };
+            }
+            PaletteCommand::AddNode(id) => {
+                if let Some(schema) = self.schema_map.get(&id) {
+                    let nid = format!("n_{}", self.next_node_seq);
+                    self.next_node_seq += 1;
+                    self.snarl
+                        .insert_node(Pos2::new(220.0, 220.0), new_node_from_schema(schema, nid));
+                    self.active_tab = WorkspaceTab::Workflow;
+                }
+            }
+            PaletteCommand::RunWorkflow if !self.is_running => self.submit_workflow(),
+            PaletteCommand::CancelWorkflow if self.is_running => {
+                if self.backend.cancel() {
+                    self.status_text = tr("Cancelling...", self.lang).to_string();
+                }
+            }
+            PaletteCommand::ToggleWorkflowIo => {
+                self.show_workflow_io = !self.show_workflow_io;
+            }
+            PaletteCommand::ResetWorkflow => self.reset_workflow(),
+            PaletteCommand::UnloadVram => {
+                self.backend.unload_models();
+                self.cached_vram_mb = self.backend.vram_info_mb();
+                self.toasts
+                    .push(ToastKind::Info, tr("VRAM unloaded", self.lang));
+            }
+            PaletteCommand::RefreshModels => self.refresh_models(),
+            PaletteCommand::CycleTheme => self.cycle_theme(ctx),
+            PaletteCommand::OpenWorkflow(path) => self.open_workflow_path(&path),
+            _ => {}
+        }
+    }
+
+    pub(super) fn apply_settings_action(&mut self, ctx: &Context, action: SettingsAction) {
+        if action.reset_defaults {
+            self.settings = AppSettings::default();
+            self.settings_panel.sync_inputs(&self.settings);
+            self.settings.apply_runtime_overrides();
+            theme::apply_theme_preference(ctx, self.settings.general.theme);
+            self.lang = self.settings.resolved_language();
+            self.backend
+                .set_models_dir(self.settings.resolved_models_dir());
+            self.backend
+                .set_cache_max_entries(self.settings.performance.cache_max_entries);
+            self.sync_panels_models_dir();
+            self.save_settings_with_notice(
+                tr("Settings reset to defaults.", self.lang).to_string(),
+            );
+            return;
+        }
+        if action.theme_changed {
+            theme::apply_theme_preference(ctx, self.settings.general.theme);
+        }
+        if action.language_changed {
+            self.lang = self.settings.resolved_language();
+            self.refresh_ready_status();
+        }
+        if action.models_dir_changed {
+            self.backend
+                .set_models_dir(self.settings.resolved_models_dir());
+            self.sync_panels_models_dir();
+        }
+        if action.runtime_changed {
+            self.settings.apply_runtime_overrides();
+            sync_backend_perf(&self.backend, &self.settings);
+        }
+        if action.clear_cache {
+            self.backend.clear_cache();
+            self.settings_panel
+                .set_notice(tr("Execution cache cleared.", self.lang).to_string());
+        }
+        if action.save {
+            self.save_settings_with_notice(tr("Settings saved.", self.lang).to_string());
+        }
+    }
+}

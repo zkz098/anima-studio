@@ -570,3 +570,63 @@ msgstr "预算："
 
 msgid "Max VRAM Budget (ANIMA_VRAM_BUDGET_PERCENT):"
 msgstr "最大显存占用上限 (ANIMA_VRAM_BUDGET_PERCENT)："
+
+msgid "Active"
+msgstr "启用"
+
+msgid "Add Group"
+msgstr "添加分组"
+
+msgid "Add Note"
+msgstr "添加注释"
+
+msgid "Bypass (Ctrl+B)"
+msgstr "旁路 (Ctrl+B)"
+
+msgid "Color"
+msgstr "颜色"
+
+msgid "Copied {} node(s)"
+msgstr "已复制 {} 个节点"
+
+msgid "Copy (Ctrl+C)"
+msgstr "复制 (Ctrl+C)"
+
+msgid "Delete Group"
+msgstr "删除分组"
+
+msgid "Duplicate (Ctrl+D)"
+msgstr "创建副本 (Ctrl+D)"
+
+msgid "Duplicated {} node(s)"
+msgstr "已复制创建 {} 个节点"
+
+msgid "Group"
+msgstr "分组"
+
+msgid "Group Selected"
+msgstr "将选中节点分组"
+
+msgid "Group Title"
+msgstr "分组标题"
+
+msgid "Mute (Ctrl+M)"
+msgstr "静音跳过 (Ctrl+M)"
+
+msgid "Pasted {} node(s)"
+msgstr "已粘贴 {} 个节点"
+
+msgid "Redo (Ctrl+Y)"
+msgstr "重做 (Ctrl+Y)"
+
+msgid "Redone"
+msgstr "已重做"
+
+msgid "Undo (Ctrl+Z)"
+msgstr "撤销 (Ctrl+Z)"
+
+msgid "Undone"
+msgstr "已撤销"
+
+msgid "Upscale Models"
+msgstr "超分模型"

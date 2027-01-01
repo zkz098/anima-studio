@@ -74,7 +74,18 @@ pub struct NodeSchema {
     pub custom_ui: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Execution mode for a node in a workflow graph.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum NodeMode {
+    #[default]
+    Active,
+    /// Skip execution and forward matching inputs directly to outputs.
+    Bypass,
+    /// Skip execution and produce no outputs (downstream required consumers also skip).
+    Mute,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NodeInstance {
     pub id: String,
     pub node_type: String,
@@ -82,9 +93,11 @@ pub struct NodeInstance {
     pub x: f64,
     pub y: f64,
     pub params: HashMap<String, serde_json::Value>,
+    #[serde(default)]
+    pub mode: NodeMode,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EdgeBinding {
     pub id: String,
     pub from_node: String,
@@ -93,10 +106,29 @@ pub struct EdgeBinding {
     pub to_port: String,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+/// Visual backdrop group frame for organizing nodes on the workflow canvas.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkflowGroup {
+    pub id: String,
+    pub title: String,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+    #[serde(default = "default_group_color")]
+    pub color: [u8; 3],
+}
+
+const fn default_group_color() -> [u8; 3] {
+    [0x3b, 0x82, 0xf6]
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct WorkflowGraph {
     pub nodes: Vec<NodeInstance>,
     pub edges: Vec<EdgeBinding>,
+    #[serde(default)]
+    pub groups: Vec<WorkflowGroup>,
 }
 
 /// Realtime execution events emitted by the DAG executor to `anima-desktop`.
@@ -114,6 +146,11 @@ pub enum ServerEvent {
     NodeCached {
         job_id: String,
         node_id: String,
+    },
+    NodeSkipped {
+        job_id: String,
+        node_id: String,
+        mode: NodeMode,
     },
     StepProgress {
         job_id: String,

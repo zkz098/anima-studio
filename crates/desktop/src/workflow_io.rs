@@ -117,7 +117,9 @@ pub fn inspect_dropped_file(path: &Path) -> Result<DroppedAction> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use anima_core::{NodeInstance, WORKFLOW_PNG_KEY, embed_png_text_chunk, embed_webp_text_chunk};
+    use anima_core::{
+        NodeInstance, NodeMode, WORKFLOW_PNG_KEY, embed_png_text_chunk, embed_webp_text_chunk,
+    };
     use image::{ImageFormat, RgbImage};
     use std::collections::HashMap;
     use std::io::Cursor;
@@ -134,8 +136,10 @@ mod tests {
                 x: 0.0,
                 y: 0.0,
                 params: HashMap::new(),
+                mode: NodeMode::Active,
             }],
             edges: vec![],
+            groups: vec![],
         };
 
         let json_path = dir.join("wf.json");

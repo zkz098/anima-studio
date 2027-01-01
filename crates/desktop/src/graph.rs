@@ -1,6 +1,9 @@
 use std::collections::HashMap;
 
-use anima_core::{EdgeBinding, NodeInstance, NodeSchema, PortType, WidgetConfig, WorkflowGraph};
+use anima_core::{
+    EdgeBinding, NodeInstance, NodeMode, NodeSchema, PortType, WidgetConfig, WorkflowGraph,
+    WorkflowGroup,
+};
 use egui::Color32;
 use egui_snarl::{InPinId, NodeId, OutPinId, Snarl};
 use serde_json::json;
@@ -11,6 +14,7 @@ pub struct UiNode {
     pub node_type: String,
     pub title: Option<String>,
     pub params: HashMap<String, serde_json::Value>,
+    pub mode: NodeMode,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -19,6 +23,7 @@ pub enum NodeRunState {
     Idle,
     Running,
     Cached,
+    Skipped(NodeMode),
     Done,
     Error,
 }
@@ -87,6 +92,7 @@ pub fn new_node_from_schema(schema: &NodeSchema, id: String) -> UiNode {
         node_type: schema.id.clone(),
         title: None,
         params,
+        mode: NodeMode::Active,
     }
 }
 
@@ -109,6 +115,7 @@ fn make_node(
         x,
         y,
         params: params_map,
+        mode: NodeMode::Active,
     }
 }
 
@@ -215,6 +222,7 @@ pub fn default_workflow() -> WorkflowGraph {
             make_edge("e8", "n_vae", "vae", "n_decode", "vae"),
             make_edge("e9", "n_decode", "image", "n_preview", "image"),
         ],
+        groups: vec![],
     }
 }
 
@@ -231,6 +239,7 @@ pub fn workflow_to_snarl(
             node_type: inst.node_type.clone(),
             title: inst.title.clone(),
             params: inst.params.clone(),
+            mode: inst.mode,
         };
         let pos = egui::pos2(inst.x as f32, inst.y as f32);
         let snarl_id = snarl.insert_node(pos, ui_node);
@@ -288,6 +297,7 @@ pub fn workflow_to_snarl(
 pub fn snarl_to_workflow(
     snarl: &Snarl<UiNode>,
     schemas: &HashMap<String, NodeSchema>,
+    groups: &[WorkflowGroup],
 ) -> WorkflowGraph {
     let mut nodes = Vec::new();
     for (_snarl_id, pos, node) in snarl.nodes_pos_ids() {
@@ -298,6 +308,7 @@ pub fn snarl_to_workflow(
             x: f64::from(pos.x),
             y: f64::from(pos.y),
             params: node.params.clone(),
+            mode: node.mode,
         });
     }
 
@@ -330,7 +341,11 @@ pub fn snarl_to_workflow(
         });
     }
 
-    WorkflowGraph { nodes, edges }
+    WorkflowGraph {
+        nodes,
+        edges,
+        groups: groups.to_vec(),
+    }
 }
 
 #[cfg(test)]
@@ -513,7 +528,7 @@ mod tests {
         let schemas = test_schemas();
         let original = default_workflow();
         let snarl = workflow_to_snarl(&original, &schemas);
-        let roundtripped = snarl_to_workflow(&snarl, &schemas);
+        let roundtripped = snarl_to_workflow(&snarl, &schemas, &original.groups);
 
         assert_eq!(roundtripped.nodes.len(), original.nodes.len());
         assert_eq!(roundtripped.edges.len(), original.edges.len());

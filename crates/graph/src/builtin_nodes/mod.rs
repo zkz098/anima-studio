@@ -2,6 +2,7 @@ mod image_nodes;
 mod image_schemas;
 mod nodes;
 mod pool;
+mod upscale_node;
 mod vram_budget;
 
 use std::path::PathBuf;
@@ -63,6 +64,7 @@ pub fn build_default_registry_with_pool(
     let te_opts = combo_options(models, "text_encoders");
     let vae_opts = combo_options(models, "vae");
     let lora_opts = combo_options(models, "loras");
+    let upscale_opts = combo_options(models, "upscale_models");
 
     reg.register(LoadDiffusionModelNode {
         models_dir: models_dir.clone(),
@@ -329,8 +331,8 @@ pub fn build_default_registry_with_pool(
     });
 
     reg.register(KSamplerNode {
-        models_dir,
-        device,
+        models_dir: models_dir.clone(),
+        device: device.clone(),
         dtype,
         pool: Arc::clone(&pool),
         schema: NodeSchema {
@@ -543,6 +545,16 @@ pub fn build_default_registry_with_pool(
     });
 
     image_schemas::register_image_and_latent_nodes(&mut reg);
+
+    reg.register(upscale_node::NeuralUpscaleNode {
+        schema: upscale_node::NeuralUpscaleNode::build_schema(upscale_opts),
+        models_dir,
+        device,
+        dtype,
+    });
+    reg.register(upscale_node::NoteNode {
+        schema: upscale_node::NoteNode::build_schema(),
+    });
 
     (reg, pool_ret)
 }

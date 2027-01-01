@@ -1,14 +1,16 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use anima_core::NodeSchema;
+use anima_core::{NodeMode, NodeSchema, WorkflowGroup};
+use egui::emath::TSTransform;
 use egui::{
-    Color32, CornerRadius, CursorIcon, Pos2, Rect, Sense, Stroke, StrokeKind, TextureHandle, Ui,
-    Vec2,
+    Color32, CornerRadius, CursorIcon, Painter, Pos2, Rect, Sense, Stroke, StrokeKind, Style,
+    TextureHandle, Ui, Vec2,
 };
-use egui_snarl::ui::{PinInfo, SnarlViewer};
+use egui_snarl::ui::{BackgroundPattern, PinInfo, SnarlStyle, SnarlViewer};
 use egui_snarl::{InPin, NodeId, OutPin, Snarl};
 
+use crate::annotations::{self, ViewerAction};
 use crate::graph::{NodeProgress, NodeRunState, UiNode, new_node_from_schema, port_color};
 use crate::i18n::{Language, tr};
 use crate::motion;
@@ -29,6 +31,10 @@ pub struct AnimaSnarlViewer<'a> {
     pub node_sizes: &'a mut HashMap<String, Vec2>,
     pub output_max_y: HashMap<NodeId, f32>,
     pub next_node_seq: &'a mut u64,
+    pub groups: &'a mut Vec<WorkflowGroup>,
+    pub to_global: TSTransform,
+    pub pending_action: Option<ViewerAction>,
+    pub dark_mode: bool,
     pub lang: Language,
 }
 
@@ -38,6 +44,10 @@ impl AnimaSnarlViewer<'_> {
             NodeRunState::Idle => default,
             NodeRunState::Running => Stroke::new(2.0, Color32::from_rgb(0x3b, 0x82, 0xf6)),
             NodeRunState::Cached => Stroke::new(1.8, Color32::from_rgb(0xf5, 0x9e, 0x0b)),
+            NodeRunState::Skipped(NodeMode::Bypass) => {
+                Stroke::new(1.8, Color32::from_rgb(0xa8, 0x55, 0xf7))
+            }
+            NodeRunState::Skipped(_) => Stroke::new(1.5, Color32::from_rgb(0x64, 0x74, 0x8b)),
             NodeRunState::Done => Stroke::new(1.8, Color32::from_rgb(0x10, 0xb9, 0x81)),
             NodeRunState::Error => Stroke::new(2.0, Color32::from_rgb(0xef, 0x44, 0x44)),
         }
@@ -177,6 +187,31 @@ impl SnarlViewer<UiNode> for AnimaSnarlViewer<'_> {
             .unwrap_or_else(|| node.node_type.clone())
     }
 
+    fn current_transform(&mut self, to_global: &mut TSTransform, _snarl: &mut Snarl<UiNode>) {
+        self.to_global = *to_global;
+    }
+
+    fn draw_background(
+        &mut self,
+        background: Option<&BackgroundPattern>,
+        viewport: &Rect,
+        snarl_style: &SnarlStyle,
+        style: &Style,
+        painter: &Painter,
+        _snarl: &Snarl<UiNode>,
+    ) {
+        if let Some(background) = background {
+            background.draw(viewport, snarl_style, style, painter);
+        }
+        annotations::paint_groups_background(
+            self.groups,
+            self.to_global,
+            viewport,
+            style.visuals.dark_mode,
+            painter,
+        );
+    }
+
     fn node_frame(
         &mut self,
         mut default: egui::Frame,
@@ -186,7 +221,28 @@ impl SnarlViewer<UiNode> for AnimaSnarlViewer<'_> {
         snarl: &Snarl<UiNode>,
     ) -> egui::Frame {
         if let Some(ui_node) = snarl.get_node(node) {
-            default.stroke = self.state_stroke(&ui_node.id, default.stroke);
+            if ui_node.node_type == "anima.Note" {
+                default.fill = if self.dark_mode {
+                    Color32::from_rgb(0x3a, 0x33, 0x1e)
+                } else {
+                    Color32::from_rgb(0xfe, 0xf9, 0xc3)
+                };
+                default.stroke = Stroke::new(1.5, Color32::from_rgb(0xd9, 0x77, 0x06));
+            } else {
+                match ui_node.mode {
+                    NodeMode::Active => {
+                        default.stroke = self.state_stroke(&ui_node.id, default.stroke);
+                    }
+                    NodeMode::Bypass => {
+                        default.stroke = Stroke::new(1.8, Color32::from_rgb(0xa8, 0x55, 0xf7));
+                        default.fill = default.fill.gamma_multiply(0.84);
+                    }
+                    NodeMode::Mute => {
+                        default.stroke = Stroke::new(1.5, Color32::from_rgb(0x64, 0x74, 0x8b));
+                        default.fill = default.fill.gamma_multiply(0.68);
+                    }
+                }
+            }
         }
         default
     }
@@ -199,10 +255,10 @@ impl SnarlViewer<UiNode> for AnimaSnarlViewer<'_> {
         ui: &mut Ui,
         snarl: &mut Snarl<UiNode>,
     ) {
-        let (title, node_id) = snarl
+        let (title, node_id, mode) = snarl
             .get_node(node)
-            .map(|n| (self.title(n), n.id.clone()))
-            .unwrap_or_default();
+            .map(|n| (self.title(n), n.id.clone(), n.mode))
+            .unwrap_or_else(|| (String::new(), String::new(), NodeMode::Active));
         let target_w = self.node_target_width(&node_id);
         let state = self.run_states.get(&node_id).copied().unwrap_or_default();
         let p = Palette::from_ui(ui);
@@ -216,6 +272,10 @@ impl SnarlViewer<UiNode> for AnimaSnarlViewer<'_> {
                 NodeRunState::Idle => None,
                 NodeRunState::Running => Some(p.running),
                 NodeRunState::Cached => Some(p.warning),
+                NodeRunState::Skipped(NodeMode::Bypass) => {
+                    Some(Color32::from_rgb(0xa8, 0x55, 0xf7))
+                }
+                NodeRunState::Skipped(_) => Some(Color32::from_rgb(0x64, 0x74, 0x8b)),
                 NodeRunState::Done => Some(p.success),
                 NodeRunState::Error => Some(p.error),
             };
@@ -224,6 +284,26 @@ impl SnarlViewer<UiNode> for AnimaSnarlViewer<'_> {
                 ui.painter().circle_filled(dr.center(), 3.5, col);
             }
             ui.strong(title);
+            if mode != NodeMode::Active {
+                let (badge_text, badge_col) = match mode {
+                    NodeMode::Bypass => ("BYPASS", Color32::from_rgb(0xa8, 0x55, 0xf7)),
+                    NodeMode::Mute => ("MUTE", Color32::from_rgb(0x64, 0x74, 0x8b)),
+                    NodeMode::Active => unreachable!(),
+                };
+                egui::Frame::new()
+                    .fill(ui_kit::with_alpha(badge_col, 48))
+                    .stroke(Stroke::new(1.0, badge_col))
+                    .corner_radius(CornerRadius::same(4))
+                    .inner_margin(egui::Margin::symmetric(4, 1))
+                    .show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new(badge_text)
+                                .size(9.5)
+                                .strong()
+                                .color(badge_col),
+                        );
+                    });
+            }
             ui.add_space(6.0);
             let (xr, xresp) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
             let xresp = xresp.on_hover_cursor(CursorIcon::PointingHand);
@@ -274,6 +354,12 @@ impl SnarlViewer<UiNode> for AnimaSnarlViewer<'_> {
             return PinInfo::circle();
         };
 
+        let is_note = node.node_type == "anima.Note";
+        match node.mode {
+            NodeMode::Bypass => ui.multiply_opacity(0.75),
+            NodeMode::Mute => ui.multiply_opacity(0.55),
+            NodeMode::Active => {}
+        }
         let color = port_color(port.port_type, ui.visuals().dark_mode);
         let widget_width = self
             .node_sizes
@@ -289,7 +375,13 @@ impl SnarlViewer<UiNode> for AnimaSnarlViewer<'_> {
         } else {
             ui.label(&port.name);
         }
-        PinInfo::circle().with_fill(color)
+        if is_note {
+            PinInfo::circle()
+                .with_fill(Color32::TRANSPARENT)
+                .with_stroke(Stroke::NONE)
+        } else {
+            PinInfo::circle().with_fill(color)
+        }
     }
 
     fn outputs(&mut self, node: &UiNode) -> usize {
@@ -528,6 +620,31 @@ impl SnarlViewer<UiNode> for AnimaSnarlViewer<'_> {
     }
 
     fn show_graph_menu(&mut self, pos: Pos2, ui: &mut Ui, snarl: &mut Snarl<UiNode>) {
+        if ui.button(tr("Add Group", self.lang)).clicked() {
+            let group = annotations::new_group_at(
+                pos,
+                self.next_node_seq,
+                tr("Group", self.lang).to_string(),
+            );
+            self.groups.push(group);
+            ui.close();
+            return;
+        }
+        if ui.button(tr("Group Selected", self.lang)).clicked() {
+            self.pending_action = Some(ViewerAction::GroupSelected);
+            ui.close();
+            return;
+        }
+        if let Some(note_schema) = self.schemas.get("anima.Note")
+            && ui.button(tr("Add Note", self.lang)).clicked()
+        {
+            let id = format!("n_{}", *self.next_node_seq);
+            *self.next_node_seq += 1;
+            snarl.insert_node(pos, new_node_from_schema(note_schema, id));
+            ui.close();
+            return;
+        }
+        ui.separator();
         ui.label(tr("Add node", self.lang));
         ui.separator();
         for schema in self.schema_list {
@@ -553,6 +670,58 @@ impl SnarlViewer<UiNode> for AnimaSnarlViewer<'_> {
         ui: &mut Ui,
         snarl: &mut Snarl<UiNode>,
     ) {
+        let cur_mode = snarl
+            .get_node(node)
+            .map(|n| n.mode)
+            .unwrap_or(NodeMode::Active);
+        if ui
+            .selectable_label(cur_mode == NodeMode::Active, tr("Active", self.lang))
+            .clicked()
+        {
+            if let Some(n) = snarl.get_node_mut(node) {
+                n.mode = NodeMode::Active;
+            }
+            ui.close();
+        }
+        if ui
+            .selectable_label(
+                cur_mode == NodeMode::Bypass,
+                tr("Bypass (Ctrl+B)", self.lang),
+            )
+            .clicked()
+        {
+            if let Some(n) = snarl.get_node_mut(node) {
+                n.mode = if n.mode == NodeMode::Bypass {
+                    NodeMode::Active
+                } else {
+                    NodeMode::Bypass
+                };
+            }
+            ui.close();
+        }
+        if ui
+            .selectable_label(cur_mode == NodeMode::Mute, tr("Mute (Ctrl+M)", self.lang))
+            .clicked()
+        {
+            if let Some(n) = snarl.get_node_mut(node) {
+                n.mode = if n.mode == NodeMode::Mute {
+                    NodeMode::Active
+                } else {
+                    NodeMode::Mute
+                };
+            }
+            ui.close();
+        }
+        ui.separator();
+        if ui.button(tr("Duplicate (Ctrl+D)", self.lang)).clicked() {
+            self.pending_action = Some(ViewerAction::DuplicateNode(node));
+            ui.close();
+        }
+        if ui.button(tr("Copy (Ctrl+C)", self.lang)).clicked() {
+            self.pending_action = Some(ViewerAction::CopyNode(node));
+            ui.close();
+        }
+        ui.separator();
         if ui.button(tr("Delete Node", self.lang)).clicked() {
             snarl.remove_node(node);
             ui.close();

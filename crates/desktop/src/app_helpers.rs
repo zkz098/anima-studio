@@ -202,12 +202,19 @@ pub(crate) fn category_display_name(category: &str, lang: Language) -> &str {
         "text_encoders" => tr("Text Encoders", lang),
         "vae" => tr("VAE", lang),
         "loras" => tr("LoRAs", lang),
+        "upscale_models" => tr("Upscale Models", lang),
         other => other,
     }
 }
 
 pub(crate) fn ordered_model_categories(models: &[ModelInfo]) -> Vec<(&str, Vec<&ModelInfo>)> {
-    const KNOWN: [&str; 4] = ["diffusion_models", "text_encoders", "vae", "loras"];
+    const KNOWN: [&str; 5] = [
+        "diffusion_models",
+        "text_encoders",
+        "vae",
+        "loras",
+        "upscale_models",
+    ];
     let mut grouped: BTreeMap<&str, Vec<&ModelInfo>> = BTreeMap::new();
     for cat in KNOWN {
         grouped.insert(cat, Vec::new());

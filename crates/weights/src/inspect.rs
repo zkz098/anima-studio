@@ -16,6 +16,7 @@ pub enum ModelArchitecture {
     Wan21Vae,
     FluxDiT,
     Lora,
+    Upscaler,
     Unknown,
 }
 
@@ -51,6 +52,7 @@ pub struct ScannedModels {
     pub text_encoders: Vec<ModelInfo>,
     pub vae: Vec<ModelInfo>,
     pub loras: Vec<ModelInfo>,
+    pub upscale_models: Vec<ModelInfo>,
 }
 
 /// Zero-copy inspect a `.safetensors` file header without loading tensor payloads.
@@ -214,12 +216,31 @@ fn detect_architecture(
         return (ModelArchitecture::Lora, None);
     }
 
+    // 6. Neural Upscaler (Real-ESRGAN RRDBNet / legacy ESRGAN / SRVGGNetCompact)
+    if (shapes.contains_key("conv_first.weight") && shapes.contains_key("body.0.rdb1.conv1.weight"))
+        || (shapes.contains_key("model.0.weight")
+            && shapes.contains_key("model.1.sub.0.RDB1.conv1.0.weight"))
+        || (shapes.contains_key("body.0.weight")
+            && shapes.contains_key("body.1.weight")
+            && shapes
+                .get("body.0.weight")
+                .is_some_and(|s| s.len() == 4 && s[1] == 3))
+    {
+        return (ModelArchitecture::Upscaler, None);
+    }
+
     (ModelArchitecture::Unknown, None)
 }
 
 /// Scan standard ComfyUI-style model subdirectories under `root`.
 pub fn scan_models_dir(root: &Path) -> Vec<ModelInfo> {
-    let categories = ["diffusion_models", "text_encoders", "vae", "loras"];
+    let categories = [
+        "diffusion_models",
+        "text_encoders",
+        "vae",
+        "loras",
+        "upscale_models",
+    ];
     let mut results = Vec::new();
 
     for category in categories {

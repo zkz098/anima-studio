@@ -1,7 +1,9 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
 
-use anima_core::{EdgeBinding, NodeInstance, ServerEvent, Value, WorkflowGraph};
+use anima_core::{
+    EdgeBinding, NodeInstance, NodeMode, NodeSchema, ServerEvent, Value, WorkflowGraph,
+};
 use anyhow::{Context, Result, bail};
 use petgraph::algo::toposort;
 use petgraph::stable_graph::{NodeIndex, StableDiGraph};
@@ -17,6 +19,7 @@ pub struct ExecutionReport {
     pub job_id: String,
     pub executed_nodes: usize,
     pub cached_nodes: usize,
+    pub skipped_nodes: usize,
     pub elapsed_ms: u64,
 }
 
@@ -197,6 +200,52 @@ impl DagExecutor {
         Ok(report)
     }
 
+    fn has_muted_required_input(
+        graph: &StableDiGraph<NodeInstance, EdgeBinding>,
+        idx: NodeIndex,
+        schema: &NodeSchema,
+        muted: &HashSet<NodeIndex>,
+    ) -> bool {
+        graph
+            .edges_directed(idx, petgraph::Direction::Incoming)
+            .any(|edge| {
+                if !muted.contains(&edge.source()) {
+                    return false;
+                }
+                let to_port = &edge.weight().to_port;
+                schema
+                    .inputs
+                    .iter()
+                    .find(|p| p.name == *to_port)
+                    .is_none_or(|p| !p.optional)
+            })
+    }
+
+    fn resolve_bypass_outputs(
+        schema: &NodeSchema,
+        inputs: &HashMap<String, Value>,
+    ) -> HashMap<String, Value> {
+        let mut outputs = HashMap::new();
+        for out_port in &schema.outputs {
+            let exact = schema.inputs.iter().find(|in_port| {
+                in_port.name == out_port.name
+                    && in_port.port_type == out_port.port_type
+                    && inputs.contains_key(&in_port.name)
+            });
+            let matched = exact.or_else(|| {
+                schema.inputs.iter().find(|in_port| {
+                    in_port.port_type == out_port.port_type && inputs.contains_key(&in_port.name)
+                })
+            });
+            if let Some(in_port) = matched
+                && let Some(val) = inputs.get(&in_port.name)
+            {
+                outputs.insert(out_port.name.clone(), val.clone());
+            }
+        }
+        outputs
+    }
+
     fn collect_wave_pending(
         &mut self,
         job_id: &str,
@@ -208,11 +257,43 @@ impl DagExecutor {
         let mut pending = Vec::with_capacity(wave.len());
         for &idx in wave {
             let node = &graph[idx];
-            let (inputs, upstream_keys) = Self::gather_node_inputs(graph, idx, state);
+            if node.node_type == "anima.Note" {
+                continue;
+            }
             let executor = self
                 .registry
                 .get(&node.node_type)
                 .expect("validated during compile_order");
+            let schema = executor.schema();
+
+            if node.mode == NodeMode::Mute
+                || Self::has_muted_required_input(graph, idx, &schema, &state.muted_nodes)
+            {
+                state.muted_nodes.insert(idx);
+                state.skipped_nodes += 1;
+                emit(ServerEvent::NodeSkipped {
+                    job_id: job_id.to_string(),
+                    node_id: node.id.clone(),
+                    mode: NodeMode::Mute,
+                });
+                continue;
+            }
+
+            let (inputs, upstream_keys) = Self::gather_node_inputs(graph, idx, state);
+            if node.mode == NodeMode::Bypass {
+                let bypass_outputs = Self::resolve_bypass_outputs(&schema, &inputs);
+                let bypass_key = CacheKey::compute("__bypass__", &HashMap::new(), &upstream_keys);
+                state.runtime_outputs.insert(idx, bypass_outputs);
+                state.node_cache_keys.insert(idx, bypass_key);
+                state.skipped_nodes += 1;
+                emit(ServerEvent::NodeSkipped {
+                    job_id: job_id.to_string(),
+                    node_id: node.id.clone(),
+                    mode: NodeMode::Bypass,
+                });
+                continue;
+            }
+
             let cacheable = executor.is_cacheable();
             let parallel_safe = executor.is_parallel_safe();
             let cache_key = CacheKey::compute(&node.node_type, &node.params, &upstream_keys);
@@ -425,8 +506,10 @@ struct PendingNode {
 struct RunState {
     runtime_outputs: HashMap<NodeIndex, HashMap<String, Value>>,
     node_cache_keys: HashMap<NodeIndex, CacheKey>,
+    muted_nodes: HashSet<NodeIndex>,
     executed_nodes: usize,
     cached_nodes: usize,
+    skipped_nodes: usize,
 }
 
 impl RunState {
@@ -435,6 +518,7 @@ impl RunState {
             job_id: job_id.to_string(),
             executed_nodes: self.executed_nodes,
             cached_nodes: self.cached_nodes,
+            skipped_nodes: self.skipped_nodes,
             elapsed_ms: start.elapsed().as_millis() as u64,
         }
     }

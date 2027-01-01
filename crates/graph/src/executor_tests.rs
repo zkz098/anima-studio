@@ -1,7 +1,24 @@
 use super::*;
 use crate::registry::NodeExecutor;
-use anima_core::{NodeSchema, PortSchema, PortType, ScalarValue};
+use anima_core::{NodeMode, NodeSchema, PortSchema, PortType, ScalarValue};
 use std::sync::{Arc, Mutex};
+
+fn node_inst(
+    id: &str,
+    node_type: &str,
+    params: HashMap<String, serde_json::Value>,
+    mode: NodeMode,
+) -> NodeInstance {
+    NodeInstance {
+        id: id.into(),
+        node_type: node_type.into(),
+        title: None,
+        x: 0.0,
+        y: 0.0,
+        params,
+        mode,
+    }
+}
 
 struct ConstNode;
 impl NodeExecutor for ConstNode {
@@ -77,22 +94,8 @@ fn dag_rejects_cycles() {
 
     let wf = WorkflowGraph {
         nodes: vec![
-            NodeInstance {
-                id: "a".into(),
-                node_type: "test.Pass".into(),
-                title: None,
-                x: 0.0,
-                y: 0.0,
-                params: HashMap::new(),
-            },
-            NodeInstance {
-                id: "b".into(),
-                node_type: "test.Pass".into(),
-                title: None,
-                x: 100.0,
-                y: 0.0,
-                params: HashMap::new(),
-            },
+            node_inst("a", "test.Pass", HashMap::new(), NodeMode::Active),
+            node_inst("b", "test.Pass", HashMap::new(), NodeMode::Active),
         ],
         edges: vec![
             EdgeBinding {
@@ -110,6 +113,7 @@ fn dag_rejects_cycles() {
                 to_port: "in".into(),
             },
         ],
+        groups: vec![],
     };
 
     assert!(exec.compile_order(&wf).is_err());
@@ -130,22 +134,13 @@ fn dag_caches_unchanged_upstream_nodes() -> Result<()> {
 
     let mut wf = WorkflowGraph {
         nodes: vec![
-            NodeInstance {
-                id: "n1".into(),
-                node_type: "test.Const".into(),
-                title: None,
-                x: 0.0,
-                y: 0.0,
-                params: HashMap::from([("value".into(), serde_json::json!(42))]),
-            },
-            NodeInstance {
-                id: "n2".into(),
-                node_type: "test.Pass".into(),
-                title: None,
-                x: 200.0,
-                y: 0.0,
-                params: HashMap::new(),
-            },
+            node_inst(
+                "n1",
+                "test.Const",
+                HashMap::from([("value".into(), serde_json::json!(42))]),
+                NodeMode::Active,
+            ),
+            node_inst("n2", "test.Pass", HashMap::new(), NodeMode::Active),
         ],
         edges: vec![EdgeBinding {
             id: "e1".into(),
@@ -154,6 +149,7 @@ fn dag_caches_unchanged_upstream_nodes() -> Result<()> {
             to_node: "n2".into(),
             to_port: "in".into(),
         }],
+        groups: vec![],
     };
 
     let r1 = exec.execute("job1", &wf, &cancel, &events_cb)?;
@@ -220,22 +216,13 @@ fn dag_always_executes_non_cacheable_sink_while_caching_upstream() -> Result<()>
     let cancel = CancellationToken::new();
     let wf = WorkflowGraph {
         nodes: vec![
-            NodeInstance {
-                id: "c1".into(),
-                node_type: "test.Const".into(),
-                title: None,
-                x: 0.0,
-                y: 0.0,
-                params: HashMap::from([("value".into(), serde_json::json!(7))]),
-            },
-            NodeInstance {
-                id: "s1".into(),
-                node_type: "test.Sink".into(),
-                title: None,
-                x: 200.0,
-                y: 0.0,
-                params: HashMap::new(),
-            },
+            node_inst(
+                "c1",
+                "test.Const",
+                HashMap::from([("value".into(), serde_json::json!(7))]),
+                NodeMode::Active,
+            ),
+            node_inst("s1", "test.Sink", HashMap::new(), NodeMode::Active),
         ],
         edges: vec![EdgeBinding {
             id: "e1".into(),
@@ -244,6 +231,7 @@ fn dag_always_executes_non_cacheable_sink_while_caching_upstream() -> Result<()>
             to_node: "s1".into(),
             to_port: "in".into(),
         }],
+        groups: vec![],
     };
 
     let r1 = exec.execute("j1", &wf, &cancel, &|_| {})?;
@@ -320,30 +308,253 @@ fn dag_runs_independent_parallel_safe_nodes_concurrently() -> Result<()> {
     let cancel = CancellationToken::new();
     let wf = WorkflowGraph {
         nodes: vec![
-            NodeInstance {
-                id: "p1".into(),
-                node_type: "test.ParallelSync".into(),
-                title: None,
-                x: 0.0,
-                y: 0.0,
-                params: HashMap::from([("value".into(), serde_json::json!(1))]),
-            },
-            NodeInstance {
-                id: "p2".into(),
-                node_type: "test.ParallelSync".into(),
-                title: None,
-                x: 0.0,
-                y: 100.0,
-                params: HashMap::from([("value".into(), serde_json::json!(2))]),
-            },
+            node_inst(
+                "p1",
+                "test.ParallelSync",
+                HashMap::from([("value".into(), serde_json::json!(1))]),
+                NodeMode::Active,
+            ),
+            node_inst(
+                "p2",
+                "test.ParallelSync",
+                HashMap::from([("value".into(), serde_json::json!(2))]),
+                NodeMode::Active,
+            ),
         ],
         edges: vec![],
+        groups: vec![],
     };
 
     let report = exec.execute("j_par", &wf, &cancel, &|_| {})?;
     assert_eq!(report.executed_nodes, 2);
     let peak_concurrency = state.0.lock().unwrap().1;
     assert_eq!(peak_concurrency, 2, "expected 2 nodes to overlap in wave");
+    Ok(())
+}
+
+#[test]
+fn dag_bypass_forwards_matching_port_and_updates_cache() -> Result<()> {
+    struct AddTenNode;
+    impl NodeExecutor for AddTenNode {
+        fn schema(&self) -> NodeSchema {
+            NodeSchema {
+                id: "test.AddTen".into(),
+                display_name: "AddTen".into(),
+                category: "test".into(),
+                description: String::new(),
+                inputs: vec![PortSchema {
+                    name: "in".into(),
+                    port_type: PortType::Int,
+                    optional: false,
+                    widget: None,
+                }],
+                outputs: vec![PortSchema {
+                    name: "out".into(),
+                    port_type: PortType::Int,
+                    optional: false,
+                    widget: None,
+                }],
+                custom_ui: None,
+            }
+        }
+        fn execute(
+            &self,
+            _ctx: &ExecutionContext<'_>,
+            inputs: &HashMap<String, Value>,
+            _params: &HashMap<String, serde_json::Value>,
+        ) -> Result<HashMap<String, Value>> {
+            let v = match inputs.get("in") {
+                Some(Value::Scalar(ScalarValue::Int(x))) => *x,
+                _ => anyhow::bail!("missing int"),
+            };
+            Ok(HashMap::from([(
+                "out".into(),
+                Value::Scalar(ScalarValue::Int(v + 10)),
+            )]))
+        }
+    }
+
+    struct CaptureSink(Arc<Mutex<Vec<i64>>>);
+    impl NodeExecutor for CaptureSink {
+        fn schema(&self) -> NodeSchema {
+            NodeSchema {
+                id: "test.Capture".into(),
+                display_name: "Capture".into(),
+                category: "test".into(),
+                description: String::new(),
+                inputs: vec![PortSchema {
+                    name: "val".into(),
+                    port_type: PortType::Int,
+                    optional: false,
+                    widget: None,
+                }],
+                outputs: vec![],
+                custom_ui: None,
+            }
+        }
+        fn is_cacheable(&self) -> bool {
+            false
+        }
+        fn execute(
+            &self,
+            _ctx: &ExecutionContext<'_>,
+            inputs: &HashMap<String, Value>,
+            _params: &HashMap<String, serde_json::Value>,
+        ) -> Result<HashMap<String, Value>> {
+            if let Some(Value::Scalar(ScalarValue::Int(v))) = inputs.get("val") {
+                self.0.lock().unwrap().push(*v);
+            }
+            Ok(HashMap::new())
+        }
+    }
+
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let mut reg = NodeRegistry::new();
+    reg.register(ConstNode);
+    reg.register(AddTenNode);
+    reg.register(CaptureSink(Arc::clone(&captured)));
+    let mut exec = DagExecutor::new(reg);
+    let cancel = CancellationToken::new();
+
+    let mut wf = WorkflowGraph {
+        nodes: vec![
+            node_inst(
+                "c",
+                "test.Const",
+                HashMap::from([("value".into(), serde_json::json!(5))]),
+                NodeMode::Active,
+            ),
+            node_inst("add", "test.AddTen", HashMap::new(), NodeMode::Bypass),
+            node_inst("sink", "test.Capture", HashMap::new(), NodeMode::Active),
+        ],
+        edges: vec![
+            EdgeBinding {
+                id: "e1".into(),
+                from_node: "c".into(),
+                from_port: "out".into(),
+                to_node: "add".into(),
+                to_port: "in".into(),
+            },
+            EdgeBinding {
+                id: "e2".into(),
+                from_node: "add".into(),
+                from_port: "out".into(),
+                to_node: "sink".into(),
+                to_port: "val".into(),
+            },
+        ],
+        groups: vec![],
+    };
+
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let ev_cb = {
+        let events = Arc::clone(&events);
+        move |ev: ServerEvent| events.lock().unwrap().push(ev)
+    };
+
+    let r1 = exec.execute("j_b1", &wf, &cancel, &ev_cb)?;
+    assert_eq!(r1.executed_nodes, 2);
+    assert_eq!(r1.skipped_nodes, 1);
+    assert_eq!(*captured.lock().unwrap(), vec![5]);
+    assert!(events.lock().unwrap().iter().any(|e| matches!(
+        e,
+        ServerEvent::NodeSkipped {
+            node_id,
+            mode: NodeMode::Bypass,
+            ..
+        } if node_id == "add"
+    )));
+
+    // Un-bypassing should execute AddTen and produce 15.
+    wf.nodes[1].mode = NodeMode::Active;
+    let r2 = exec.execute("j_b2", &wf, &cancel, &ev_cb)?;
+    assert_eq!(r2.skipped_nodes, 0);
+    assert_eq!(*captured.lock().unwrap(), vec![5, 15]);
+    Ok(())
+}
+
+#[test]
+fn dag_mute_skips_required_downstream_but_allows_optional() -> Result<()> {
+    struct OptionalConsumer(Arc<Mutex<usize>>);
+    impl NodeExecutor for OptionalConsumer {
+        fn schema(&self) -> NodeSchema {
+            NodeSchema {
+                id: "test.OptConsumer".into(),
+                display_name: "OptConsumer".into(),
+                category: "test".into(),
+                description: String::new(),
+                inputs: vec![PortSchema {
+                    name: "opt_in".into(),
+                    port_type: PortType::Int,
+                    optional: true,
+                    widget: None,
+                }],
+                outputs: vec![],
+                custom_ui: None,
+            }
+        }
+        fn is_cacheable(&self) -> bool {
+            false
+        }
+        fn execute(
+            &self,
+            _ctx: &ExecutionContext<'_>,
+            inputs: &HashMap<String, Value>,
+            _params: &HashMap<String, serde_json::Value>,
+        ) -> Result<HashMap<String, Value>> {
+            assert!(!inputs.contains_key("opt_in"));
+            *self.0.lock().unwrap() += 1;
+            Ok(HashMap::new())
+        }
+    }
+
+    let opt_calls = Arc::new(Mutex::new(0usize));
+    let mut reg = NodeRegistry::new();
+    reg.register(ConstNode);
+    reg.register(PassNode);
+    reg.register(OptionalConsumer(Arc::clone(&opt_calls)));
+    let mut exec = DagExecutor::new(reg);
+    let cancel = CancellationToken::new();
+
+    let wf = WorkflowGraph {
+        nodes: vec![
+            node_inst(
+                "muted_src",
+                "test.Const",
+                HashMap::from([("value".into(), serde_json::json!(9))]),
+                NodeMode::Mute,
+            ),
+            node_inst("req_down", "test.Pass", HashMap::new(), NodeMode::Active),
+            node_inst(
+                "opt_down",
+                "test.OptConsumer",
+                HashMap::new(),
+                NodeMode::Active,
+            ),
+        ],
+        edges: vec![
+            EdgeBinding {
+                id: "e1".into(),
+                from_node: "muted_src".into(),
+                from_port: "out".into(),
+                to_node: "req_down".into(),
+                to_port: "in".into(),
+            },
+            EdgeBinding {
+                id: "e2".into(),
+                from_node: "muted_src".into(),
+                from_port: "out".into(),
+                to_node: "opt_down".into(),
+                to_port: "opt_in".into(),
+            },
+        ],
+        groups: vec![],
+    };
+
+    let report = exec.execute("j_m1", &wf, &cancel, &|_| {})?;
+    assert_eq!(report.executed_nodes, 1);
+    assert_eq!(report.skipped_nodes, 2);
+    assert_eq!(*opt_calls.lock().unwrap(), 1);
     Ok(())
 }
 
@@ -359,13 +570,13 @@ mod prop_tests {
 
     fn build_graph(n: usize, edges: &[(usize, usize)]) -> WorkflowGraph {
         let nodes = (0..n)
-            .map(|i| NodeInstance {
-                id: format!("n{i}"),
-                node_type: "test.Pass".into(),
-                title: None,
-                x: 0.0,
-                y: 0.0,
-                params: HashMap::new(),
+            .map(|i| {
+                node_inst(
+                    &format!("n{i}"),
+                    "test.Pass",
+                    HashMap::new(),
+                    NodeMode::Active,
+                )
             })
             .collect();
         let edges = edges
@@ -379,7 +590,11 @@ mod prop_tests {
                 to_port: "in".into(),
             })
             .collect();
-        WorkflowGraph { nodes, edges }
+        WorkflowGraph {
+            nodes,
+            edges,
+            groups: vec![],
+        }
     }
 
     type DagCase = (usize, Vec<(usize, usize)>, Vec<usize>, Vec<usize>);
@@ -423,6 +638,7 @@ mod prop_tests {
             let wf = WorkflowGraph {
                 nodes: node_perm.iter().map(|&i| base.nodes[i].clone()).collect(),
                 edges: edge_perm.iter().map(|&i| base.edges[i].clone()).collect(),
+                groups: vec![],
             };
             let (graph, order) = exec.compile_order(&wf).expect("valid DAG must compile");
             prop_assert_eq!(order.len(), n);
