@@ -292,7 +292,7 @@ impl WanAttnBlock {
                 && anima_cuda_ops::cuda_available()
                 && x.device().is_cuda()
                 && x.dtype() == DType::BF16
-                && std::env::var_os("ANIMA_NO_VAE_FLASH_ATTN").is_none()
+                && crate::anima::use_vae_flash_attn()
             {
                 anima_cuda_ops::vae_attn_d384_qkv_bf16(&qkv, scale as f32)?
             } else {

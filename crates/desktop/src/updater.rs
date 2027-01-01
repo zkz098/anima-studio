@@ -69,7 +69,6 @@ enum UpdateState {
 }
 
 pub struct UpdaterPanelState {
-    open: bool,
     state: UpdateState,
     rx: Option<Receiver<WorkerEvent>>,
     last_error: Option<String>,
@@ -86,17 +85,12 @@ impl Default for UpdaterPanelState {
 impl UpdaterPanelState {
     pub fn new() -> Self {
         Self {
-            open: false,
             state: UpdateState::Idle,
             rx: None,
             last_error: None,
             pending_update: None,
             installed_notice: None,
         }
-    }
-
-    pub fn toggle_open(&mut self) {
-        self.open = !self.open;
     }
 
     pub fn has_available_update(&self) -> bool {
@@ -246,36 +240,20 @@ impl UpdaterPanelState {
         }
     }
 
-    pub fn ui_window(&mut self, ctx: &egui::Context, lang: Language) {
-        if !self.open {
-            return;
+    pub fn ui_inline(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, lang: Language) {
+        ui.label(tr_fmt(
+            "Current version: v{}",
+            lang,
+            &[&env!("CARGO_PKG_VERSION")],
+        ));
+        ui.add_space(4.0);
+        self.render_state_body(ui, lang);
+        if let Some(notice) = &self.installed_notice {
+            ui.add_space(4.0);
+            ui.small(notice);
         }
-        let mut open = self.open;
-        let mut action = WindowAction::None;
-
-        egui::Window::new(tr("Software Updates", lang))
-            .open(&mut open)
-            .resizable(false)
-            .collapsible(false)
-            .default_width(420.0)
-            .show(ctx, |ui| {
-                ui.label(tr_fmt(
-                    "Current version: v{}",
-                    lang,
-                    &[&env!("CARGO_PKG_VERSION")],
-                ));
-                ui.add_space(6.0);
-                self.render_state_body(ui, lang);
-                if let Some(notice) = &self.installed_notice {
-                    ui.add_space(4.0);
-                    ui.small(notice);
-                }
-                ui.add_space(8.0);
-                ui.separator();
-                action = self.render_action_buttons(ui, lang);
-            });
-
-        self.open = open;
+        ui.add_space(6.0);
+        let action = self.render_action_buttons(ui, lang);
         self.apply_action(action, ctx);
     }
 
@@ -285,7 +263,6 @@ impl UpdaterPanelState {
             WindowAction::Check => self.start_check(ctx.clone()),
             WindowAction::Download(update) => self.start_download(update, ctx.clone()),
             WindowAction::Install { version, path } => self.launch_installer(ctx, version, path),
-            WindowAction::Close => self.open = false,
         }
     }
 
@@ -382,11 +359,6 @@ impl UpdaterPanelState {
                 }
                 _ => {}
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button(tr("Close", lang)).clicked() {
-                    action = WindowAction::Close;
-                }
-            });
         });
         action
     }
@@ -397,7 +369,6 @@ enum WindowAction {
     Check,
     Download(UpdateInfo),
     Install { version: String, path: PathBuf },
-    Close,
 }
 
 fn render_available_details(

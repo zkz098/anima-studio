@@ -119,6 +119,18 @@ impl QualityPanelState {
         }
     }
 
+    pub fn set_models_dir(&mut self, models_dir: &Path) {
+        let lpips_default = models_dir.join("lpips_alex.safetensors");
+        if self.lpips_path.trim().is_empty() || self.lpips_path.ends_with("lpips_alex.safetensors")
+        {
+            self.lpips_path = if lpips_default.exists() {
+                lpips_default.to_string_lossy().to_string()
+            } else {
+                String::new()
+            };
+        }
+    }
+
     pub fn poll(&mut self, ctx: &egui::Context) {
         let mut done = false;
         let mut finished = false;

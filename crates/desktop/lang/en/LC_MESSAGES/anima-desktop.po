@@ -397,9 +397,6 @@ msgstr "Check for Updates"
 msgid "Checking for updates..."
 msgstr "Checking for updates..."
 
-msgid "Close"
-msgstr "Close"
-
 msgid "Current version: v{}"
 msgstr "Current version: v{}"
 
@@ -430,11 +427,92 @@ msgstr "Update failed: {}"
 msgid "Update v{} verified and ready to install."
 msgstr "Update v{} verified and ready to install."
 
-msgid "Updates"
-msgstr "Updates"
-
 msgid "Updates not configured (no trusted signing keys pinned)."
 msgstr "Updates not configured (no trusted signing keys pinned)."
 
 msgid "You are running the latest version."
 msgstr "You are running the latest version."
+
+msgid "Apply"
+msgstr "Apply"
+
+msgid "Apply & Rescan"
+msgstr "Apply & Rescan"
+
+msgid "Attention Backend (ANIMA_ATTN):"
+msgstr "Attention Backend (ANIMA_ATTN):"
+
+msgid "Auto (Env)"
+msgstr "Auto (Env)"
+
+msgid "Auto (System)"
+msgstr "Auto (System)"
+
+msgid "Cache Capacity (ANIMA_CACHE_MAX_ENTRIES):"
+msgstr "Cache Capacity (ANIMA_CACHE_MAX_ENTRIES):"
+
+msgid "Clear Cache"
+msgstr "Clear Cache"
+
+msgid "Config File:"
+msgstr "Config File:"
+
+msgid "Effective path: {} ({} models)"
+msgstr "Effective path: {} ({} models)"
+
+msgid "Execution cache cleared."
+msgstr "Execution cache cleared."
+
+msgid "FBCache Conditional Graph (ANIMA_FBCACHE_COND_GRAPH)"
+msgstr "FBCache Conditional Graph (ANIMA_FBCACHE_COND_GRAPH)"
+
+msgid "General"
+msgstr "General"
+
+msgid "Language:"
+msgstr "Language:"
+
+msgid "Leave empty to use environment variable or platform default."
+msgstr "Leave empty to use environment variable or platform default."
+
+msgid "Models Folder (ANIMA_MODELS_DIR):"
+msgstr "Models Folder (ANIMA_MODELS_DIR):"
+
+msgid "NVFP4 Fused QKV (ANIMA_NO_NVFP4_FUSED_QKV)"
+msgstr "NVFP4 Fused QKV (ANIMA_NO_NVFP4_FUSED_QKV)"
+
+msgid "Performance & Runtime"
+msgstr "Performance & Runtime"
+
+msgid "Reset to Defaults"
+msgstr "Reset to Defaults"
+
+msgid "Sage QKV + RoPE (ANIMA_NO_SAGE_QKV_ROPE)"
+msgstr "Sage QKV + RoPE (ANIMA_NO_SAGE_QKV_ROPE)"
+
+msgid "Save failed: {}"
+msgstr "Save failed: {}"
+
+msgid "Settings"
+msgstr "Settings"
+
+msgid "Settings reset to defaults."
+msgstr "Settings reset to defaults."
+
+msgid "Settings saved."
+msgstr "Settings saved."
+
+msgid "Storage & Paths"
+msgstr "Storage & Paths"
+
+msgid "Tokenizer Folder (ANIMA_TOKENIZER_DIR):"
+msgstr "Tokenizer Folder (ANIMA_TOKENIZER_DIR):"
+
+msgid "Use Default"
+msgstr "Use Default"
+
+msgid "VAE Flash Attention (ANIMA_NO_VAE_FLASH_ATTN)"
+msgstr "VAE Flash Attention (ANIMA_NO_VAE_FLASH_ATTN)"
+
+msgid "VRAM Strategy (ANIMA_VRAM_STRATEGY):"
+msgstr "VRAM Strategy (ANIMA_VRAM_STRATEGY):"

@@ -227,7 +227,7 @@ impl FbCacheGraphState {
     fn try_build_cond_graph(&mut self, args: &FbCacheExecArgs<'_>) {
         if self.cond_graph_failed
             || self.cond_graph.is_some()
-            || std::env::var_os("ANIMA_FBCACHE_COND_GRAPH").is_none()
+            || !crate::anima::use_fbcache_cond_graph()
         {
             return;
         }

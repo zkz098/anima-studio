@@ -70,6 +70,17 @@ impl TeaCachePanelState {
         }
     }
 
+    pub fn set_models_dir(&mut self, models_dir: &Path, models: &[ModelInfo]) {
+        self.models_dir = models_dir.to_path_buf();
+        self.saved_profiles = load_teacache_profiles(models_dir);
+        if self.dit_name.trim().is_empty() {
+            self.dit_name = first_model_name(models, "diffusion_models");
+        }
+        if self.te_name.trim().is_empty() {
+            self.te_name = first_model_name(models, "text_encoders");
+        }
+    }
+
     pub fn poll(&mut self, ctx: &egui::Context) {
         let mut done = false;
         if let Some(rx) = &self.event_rx {

@@ -83,7 +83,7 @@ impl DiTAttention {
             quant,
             &format!("{key_prefix}.v_proj"),
         )?;
-        let qkv = if is_self_attn && std::env::var_os("ANIMA_NO_NVFP4_FUSED_QKV").is_none() {
+        let qkv = if is_self_attn && crate::anima::use_nvfp4_fused_qkv() {
             match LinearLayer::fuse_three(&q_proj, &k_proj, &v_proj)? {
                 Some(fused) => QkvProj::Fused(fused),
                 None => QkvProj::Separate {
@@ -196,7 +196,7 @@ impl DiTAttention {
         let out = if anima_cuda_ops::selected_attn_backend() == anima_cuda_ops::AttnBackend::Sage
             && sq >= 2048
             && self.head_dim == 128
-            && std::env::var_os("ANIMA_NO_SAGE_QKV_ROPE").is_none()
+            && crate::anima::use_sage_qkv_rope()
         {
             anima_cuda_ops::sage2pp_qkv_rope_bshd_bf16(
                 qkv,

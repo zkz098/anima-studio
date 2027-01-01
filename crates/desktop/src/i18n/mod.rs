@@ -18,20 +18,6 @@ impl Language {
         }
     }
 
-    pub const fn toggle(self) -> Self {
-        match self {
-            Language::ZhCn => Language::EnUs,
-            Language::EnUs => Language::ZhCn,
-        }
-    }
-
-    pub const fn short_label(self) -> &'static str {
-        match self {
-            Language::ZhCn => "中文",
-            Language::EnUs => "EN",
-        }
-    }
-
     pub fn from_env() -> Self {
         for var in ["LC_ALL", "LC_MESSAGES", "LANG"] {
             if let Ok(val) = std::env::var(var)

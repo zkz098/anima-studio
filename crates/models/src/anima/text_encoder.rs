@@ -246,6 +246,9 @@ impl AnimaTokenizer {
     /// 5. Platform data dir (`<data_dir>/tokenizers`, if exists)
     /// 6. Fallback `<models_dir>/tokenizers` or `./tokenizers`
     pub fn resolve_dir(models_dir: Option<&Path>) -> PathBuf {
+        if let Some(dir) = crate::anima::tokenizer_dir_override() {
+            return dir;
+        }
         if let Ok(dir) = std::env::var("ANIMA_TOKENIZER_DIR") {
             let trimmed = dir.trim();
             if !trimmed.is_empty() {

@@ -46,6 +46,10 @@ impl DagExecutor {
         self.cache.clear();
     }
 
+    pub fn set_cache_max_entries(&mut self, max_entries: usize) {
+        self.cache.set_max_entries(max_entries);
+    }
+
     /// Build a validated `StableDiGraph` and return topological execution order.
     pub fn compile_order(
         &self,

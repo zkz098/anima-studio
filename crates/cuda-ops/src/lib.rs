@@ -519,7 +519,35 @@ pub enum AttnBackend {
     Sdpa,
 }
 
+static ATTN_BACKEND_OVERRIDE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub fn set_attn_backend_override(backend: Option<AttnBackend>) {
+    let code = match backend {
+        None => 0,
+        Some(AttnBackend::Sage) => 1,
+        Some(AttnBackend::Fa2) => 2,
+        Some(AttnBackend::CutileAot) => 3,
+        Some(AttnBackend::Wmma) => 4,
+        Some(AttnBackend::Sdpa) => 5,
+    };
+    ATTN_BACKEND_OVERRIDE.store(code, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn attn_backend_override() -> Option<AttnBackend> {
+    match ATTN_BACKEND_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => Some(AttnBackend::Sage),
+        2 => Some(AttnBackend::Fa2),
+        3 => Some(AttnBackend::CutileAot),
+        4 => Some(AttnBackend::Wmma),
+        5 => Some(AttnBackend::Sdpa),
+        _ => None,
+    }
+}
+
 pub fn selected_attn_backend() -> AttnBackend {
+    if let Some(backend) = attn_backend_override() {
+        return backend;
+    }
     if std::env::var_os("ANIMA_DISABLE_FLASH_ATTN").is_some() {
         return AttnBackend::Sdpa;
     }

@@ -24,6 +24,8 @@ use crate::graph::{
 use crate::i18n::{Language, tr, tr_fmt};
 use crate::quality_panel::{PreviewRgb, QualityPanelState};
 use crate::quant_panel::QuantizePanelState;
+use crate::settings::{AppSettings, VramStrategySetting};
+use crate::settings_panel::{SettingsAction, SettingsPanelState};
 use crate::teacache_panel::TeaCachePanelState;
 use crate::updater::UpdaterPanelState;
 use crate::viewer::AnimaSnarlViewer;
@@ -39,6 +41,7 @@ enum WorkspaceTab {
     Quantize,
     TeaCache,
     Quality,
+    Settings,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -84,6 +87,8 @@ pub struct AnimaDesktopApp {
     quant_panel: QuantizePanelState,
     teacache_panel: TeaCachePanelState,
     quality_panel: QualityPanelState,
+    settings: AppSettings,
+    settings_panel: SettingsPanelState,
     updater: UpdaterPanelState,
     latest_preview_rgb: Option<PreviewRgb>,
 }
@@ -93,10 +98,15 @@ impl AnimaDesktopApp {
         cc: &eframe::CreationContext<'_>,
         models_dir: PathBuf,
         renderer_name: &'static str,
+        settings: AppSettings,
     ) -> Result<Self> {
         fonts::install_fonts(&cc.egui_ctx);
-        let lang = Language::from_env();
+        let lang = settings.resolved_language();
         let backend = DesktopBackend::new(models_dir, cc.egui_ctx.clone())?;
+        if let Some(strategy) = settings.resolved_vram_strategy() {
+            backend.set_vram_strategy(strategy);
+        }
+        backend.set_cache_max_entries(settings.performance.cache_max_entries);
         let schema_map: HashMap<String, NodeSchema> = backend
             .schemas()
             .iter()
@@ -112,6 +122,7 @@ impl AnimaDesktopApp {
         let quant_panel = QuantizePanelState::new(backend.models());
         let teacache_panel = TeaCachePanelState::new(backend.models_dir(), backend.models());
         let quality_panel = QualityPanelState::new(backend.models_dir());
+        let settings_panel = SettingsPanelState::new(&settings);
         let cached_vram_mb = backend.vram_info_mb();
         let saved_workflows = workflow_io::list_saved_workflows(std::path::Path::new("workflows"));
 
@@ -140,6 +151,8 @@ impl AnimaDesktopApp {
             quant_panel,
             teacache_panel,
             quality_panel,
+            settings,
+            settings_panel,
             updater: UpdaterPanelState::new(),
             latest_preview_rgb: None,
         })
@@ -414,6 +427,13 @@ impl AnimaDesktopApp {
             WorkspaceTab::Quality,
             tr("Quality", self.lang),
         );
+        let settings_label = if self.updater.has_available_update() {
+            egui::RichText::new(format!("{} ●", tr("Settings", self.lang)))
+                .color(egui::Color32::from_rgb(80, 190, 120))
+        } else {
+            egui::RichText::new(tr("Settings", self.lang))
+        };
+        ui.selectable_value(&mut self.active_tab, WorkspaceTab::Settings, settings_label);
         ui.separator();
         ui.monospace(self.renderer_name);
         ui.separator();
@@ -456,22 +476,67 @@ impl AnimaDesktopApp {
         if ui.button(tr("Reset", self.lang)).clicked() {
             self.reset_workflow();
         }
-        if ui.button(self.lang.toggle().short_label()).clicked() {
-            self.toggle_language();
+    }
+
+    fn apply_settings_action(&mut self, action: SettingsAction) {
+        if action.reset_defaults {
+            self.settings = AppSettings::default();
+            self.settings_panel.sync_inputs(&self.settings);
+            self.settings.apply_runtime_overrides();
+            self.lang = self.settings.resolved_language();
+            self.backend
+                .set_models_dir(self.settings.resolved_models_dir());
+            self.backend
+                .set_cache_max_entries(self.settings.performance.cache_max_entries);
+            self.sync_panels_models_dir();
+            self.save_settings_with_notice(
+                tr("Settings reset to defaults.", self.lang).to_string(),
+            );
+            return;
         }
-        let updates_label = if self.updater.has_available_update() {
-            egui::RichText::new(format!("{} ●", tr("Updates", self.lang)))
-                .color(egui::Color32::from_rgb(80, 190, 120))
-        } else {
-            egui::RichText::new(tr("Updates", self.lang))
-        };
-        if ui.button(updates_label).clicked() {
-            self.updater.toggle_open();
+        if action.language_changed {
+            self.lang = self.settings.resolved_language();
+            self.refresh_ready_status();
+        }
+        if action.models_dir_changed {
+            self.backend
+                .set_models_dir(self.settings.resolved_models_dir());
+            self.sync_panels_models_dir();
+        }
+        if action.runtime_changed {
+            self.settings.apply_runtime_overrides();
+            if let Some(strategy) = self.settings.resolved_vram_strategy() {
+                self.backend.set_vram_strategy(strategy);
+            }
+            self.backend
+                .set_cache_max_entries(self.settings.performance.cache_max_entries);
+        }
+        if action.clear_cache {
+            self.backend.clear_cache();
+            self.settings_panel
+                .set_notice(tr("Execution cache cleared.", self.lang).to_string());
+        }
+        if action.save {
+            self.save_settings_with_notice(tr("Settings saved.", self.lang).to_string());
         }
     }
 
-    fn toggle_language(&mut self) {
-        self.lang = self.lang.toggle();
+    fn sync_panels_models_dir(&mut self) {
+        let dir = self.backend.models_dir().to_path_buf();
+        let models = self.backend.models();
+        self.teacache_panel.set_models_dir(&dir, models);
+        self.quality_panel.set_models_dir(&dir);
+        self.schema_map = self
+            .backend
+            .schemas()
+            .iter()
+            .cloned()
+            .map(|s| (s.id.clone(), s))
+            .collect();
+        self.refresh_ready_status();
+    }
+
+    fn refresh_ready_status(&mut self) {
         if !self.is_running {
             self.status_text = tr_fmt(
                 "Ready ({} models, {})",
@@ -481,6 +546,16 @@ impl AnimaDesktopApp {
                     &self.backend.models_dir().display(),
                 ],
             );
+        }
+    }
+
+    fn save_settings_with_notice(&mut self, ok_msg: String) {
+        match self.settings.save() {
+            Ok(()) => self.settings_panel.set_notice(ok_msg),
+            Err(err) => {
+                let msg = tr_fmt("Save failed: {}", self.lang, &[&err]);
+                self.settings_panel.set_error(msg);
+            }
         }
     }
 
@@ -606,7 +681,14 @@ impl AnimaDesktopApp {
                     }
                     ui.add_space(8.0);
                     ui.separator();
+                    let prev_strategy = backend.vram_strategy();
                     do_unload = render_hardware_section(ui, backend, cached_vram_mb, lang);
+                    let new_strategy = backend.vram_strategy();
+                    if new_strategy != prev_strategy {
+                        self.settings.performance.vram_strategy =
+                            VramStrategySetting::from_strategy(new_strategy);
+                        let _ = self.settings.save();
+                    }
                     ui.add_space(6.0);
                     ui.separator();
                     ui.small(tr("Tip: right-click canvas to add nodes", lang));
@@ -631,11 +713,11 @@ impl eframe::App for AnimaDesktopApp {
         self.handle_dropped_files(ui.ctx());
         self.render_topbar(ui);
         self.render_sidebar(ui);
-        self.updater.ui_window(ui.ctx(), self.lang);
 
         let mut refresh_from_quant = false;
         let mut start_teacache_calib = false;
         let mut gallery_action: Option<GalleryAction> = None;
+        let mut settings_action: Option<SettingsAction> = None;
         egui::CentralPanel::default().show(ui, |ui| {
             self.render_workflow_io_bar(ui);
             match self.active_tab {
@@ -669,8 +751,23 @@ impl eframe::App for AnimaDesktopApp {
                     self.quality_panel
                         .ui(ui, self.latest_preview_rgb.as_ref(), self.lang);
                 }
+                WorkspaceTab::Settings => {
+                    let effective_dir = self.backend.models_dir().to_path_buf();
+                    let model_count = self.backend.models().len();
+                    settings_action = Some(self.settings_panel.ui(
+                        ui,
+                        &mut self.settings,
+                        &mut self.updater,
+                        &effective_dir,
+                        model_count,
+                        self.lang,
+                    ));
+                }
             }
         });
+        if let Some(action) = settings_action {
+            self.apply_settings_action(action);
+        }
         if refresh_from_quant {
             self.refresh_models();
         }

@@ -12,6 +12,7 @@ cuda = ["anima-core/cuda", "anima-weights/cuda", "anima-models/cuda", "anima-gra
 
 [dependencies]
 anima-core.workspace = true
+anima-cuda-ops.workspace = true
 anima-weights.workspace = true
 anima-models.workspace = true
 anima-graph.workspace = true
@@ -20,7 +21,9 @@ egui.workspace = true
 eframe.workspace = true
 egui-snarl.workspace = true
 tokio-util.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+toml.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true

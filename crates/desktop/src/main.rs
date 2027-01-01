@@ -6,6 +6,8 @@ mod graph;
 mod i18n;
 mod quality_panel;
 mod quant_panel;
+mod settings;
+mod settings_panel;
 mod teacache_panel;
 mod updater;
 mod viewer;
@@ -45,7 +47,9 @@ fn main() -> eframe::Result<()> {
         )
         .init();
 
-    let models_dir = anima_weights::default_models_dir();
+    let settings = settings::AppSettings::load_or_default();
+    settings.apply_runtime_overrides();
+    let models_dir = settings.resolved_models_dir();
     let (renderer, renderer_name) = select_renderer();
     tracing::info!(
         models_dir = %models_dir.display(),
@@ -65,7 +69,7 @@ fn main() -> eframe::Result<()> {
         "Anima Studio",
         native_options,
         Box::new(move |cc| {
-            let app = AnimaDesktopApp::new(cc, models_dir.clone(), renderer_name)
+            let app = AnimaDesktopApp::new(cc, models_dir.clone(), renderer_name, settings.clone())
                 .map_err(|err| -> Box<dyn std::error::Error + Send + Sync> { err.into() })?;
             Ok(Box::new(app))
         }),

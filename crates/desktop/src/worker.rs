@@ -19,6 +19,7 @@ enum WorkerCommand {
     Run(WorkflowJob),
     ReloadRegistry(anima_graph::NodeRegistry),
     ClearCache,
+    SetCacheMaxEntries(usize),
 }
 
 pub struct DesktopBackend {
@@ -58,6 +59,21 @@ impl DesktopBackend {
             event_rx,
             active_cancel,
         })
+    }
+
+    pub fn set_models_dir(&mut self, models_dir: PathBuf) {
+        self.models_dir = models_dir;
+        self.refresh_models();
+    }
+
+    pub fn set_cache_max_entries(&self, max_entries: usize) {
+        let _ = self
+            .job_tx
+            .send(WorkerCommand::SetCacheMaxEntries(max_entries));
+    }
+
+    pub fn clear_cache(&self) {
+        let _ = self.job_tx.send(WorkerCommand::ClearCache);
     }
 
     pub fn refresh_models(&mut self) {
@@ -152,6 +168,10 @@ fn run_worker_loop(
             }
             WorkerCommand::ClearCache => {
                 executor.clear_cache();
+                continue;
+            }
+            WorkerCommand::SetCacheMaxEntries(max_entries) => {
+                executor.set_cache_max_entries(max_entries);
                 continue;
             }
         };

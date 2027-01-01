@@ -1,11 +1,13 @@
 pub mod dit;
 pub mod llm_adapter;
+pub mod runtime_config;
 pub mod sampler;
 pub mod text_encoder;
 pub mod vae;
 
 pub use dit::*;
 pub use llm_adapter::*;
+pub use runtime_config::*;
 pub use sampler::*;
 pub use text_encoder::*;
 pub use vae::*;

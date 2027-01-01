@@ -73,6 +73,21 @@ impl ExecutionCache {
         self.max_entries
     }
 
+    pub fn set_max_entries(&mut self, max_entries: usize) {
+        self.max_entries = max_entries.max(1);
+        while self.entries.len() > self.max_entries {
+            let Some(lru_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, (last_used, _))| *last_used)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            self.entries.remove(&lru_key);
+        }
+    }
+
     /// Look up `key` and update its LRU access timestamp.
     pub fn get(&mut self, key: &CacheKey) -> Option<&HashMap<String, Value>> {
         self.tick = self.tick.wrapping_add(1);
