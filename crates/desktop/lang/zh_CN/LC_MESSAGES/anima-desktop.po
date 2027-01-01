@@ -519,3 +519,45 @@ msgstr "VAE Flash Attention (ANIMA_NO_VAE_FLASH_ATTN)"
 
 msgid "VRAM Strategy (ANIMA_VRAM_STRATEGY):"
 msgstr "显存策略 (ANIMA_VRAM_STRATEGY)："
+
+msgid "Action"
+msgstr "操作"
+
+msgid "Command Palette"
+msgstr "命令面板"
+
+msgid "Cycle Theme (System / Dark / Light)"
+msgstr "切换主题（跟随系统 / 深色 / 浅色）"
+
+msgid "Dark"
+msgstr "深色"
+
+msgid "File"
+msgstr "文件"
+
+msgid "Light"
+msgstr "浅色"
+
+msgid "No matching commands"
+msgstr "没有匹配的命令"
+
+msgid "Node"
+msgstr "节点"
+
+msgid "System"
+msgstr "系统"
+
+msgid "Tab"
+msgstr "标签"
+
+msgid "Theme (System / Dark / Light)"
+msgstr "主题（跟随系统 / 深色 / 浅色）"
+
+msgid "Theme:"
+msgstr "主题："
+
+msgid "Type a command or node..."
+msgstr "输入命令或节点名称..."
+
+msgid "View"
+msgstr "视图"

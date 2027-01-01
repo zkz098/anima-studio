@@ -201,7 +201,13 @@ fn render_text(
             }
             changed = ui.add(edit).changed();
             if is_image_path
-                && ui.small_button(tr("Browse...", lang)).clicked()
+                && ui
+                    .small_button(format!(
+                        "{} {}",
+                        egui_remixicon::icons::FOLDER_OPEN_LINE,
+                        tr("Browse...", lang)
+                    ))
+                    .clicked()
                 && let Some(p) =
                     crate::file_dialog::pick_file(&text, "Images", &["png", "webp", "jpg", "jpeg"])
             {
@@ -273,7 +279,14 @@ fn render_seed(ui: &mut Ui, node: &mut UiNode, name: &str, default: i64, lang: L
         let mut changed = ui
             .add(egui::DragValue::new(&mut val).range(0..=i64::MAX))
             .changed();
-        if ui.small_button(tr("Rand", lang)).clicked() {
+        let rand_text = tr("Rand", lang);
+        if ui
+            .small_button(format!(
+                "{} {rand_text}",
+                egui_remixicon::icons::SHUFFLE_LINE
+            ))
+            .clicked()
+        {
             let bytes = uuid::Uuid::new_v4();
             let raw = u64::from_le_bytes([
                 bytes.as_bytes()[0],

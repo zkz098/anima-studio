@@ -23,6 +23,33 @@ pub enum LanguageSetting {
     EnUs,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeSetting {
+    #[default]
+    System,
+    Dark,
+    Light,
+}
+
+impl ThemeSetting {
+    pub fn to_preference(self) -> egui::ThemePreference {
+        match self {
+            ThemeSetting::System => egui::ThemePreference::System,
+            ThemeSetting::Dark => egui::ThemePreference::Dark,
+            ThemeSetting::Light => egui::ThemePreference::Light,
+        }
+    }
+
+    pub const fn cycle(self) -> Self {
+        match self {
+            ThemeSetting::System => ThemeSetting::Dark,
+            ThemeSetting::Dark => ThemeSetting::Light,
+            ThemeSetting::Light => ThemeSetting::System,
+        }
+    }
+}
+
 impl LanguageSetting {
     pub fn resolve(self) -> Language {
         match self {
@@ -91,6 +118,7 @@ impl AttnBackendSetting {
 #[serde(default)]
 pub struct GeneralSettings {
     pub language: LanguageSetting,
+    pub theme: ThemeSetting,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -254,6 +282,7 @@ mod tests {
         let settings = AppSettings {
             general: GeneralSettings {
                 language: LanguageSetting::ZhCn,
+                theme: ThemeSetting::Dark,
             },
             paths: PathSettings {
                 models_dir: "/data/models".to_string(),
@@ -284,12 +313,25 @@ models_dir = "D:\\Models"
         assert_eq!(decoded.paths.models_dir, "D:\\Models");
         assert_eq!(decoded.paths.tokenizer_dir, "");
         assert_eq!(decoded.general.language, LanguageSetting::Auto);
+        assert_eq!(decoded.general.theme, ThemeSetting::System);
         assert_eq!(
             decoded.performance.cache_max_entries,
             DEFAULT_CACHE_MAX_ENTRIES
         );
         assert!(decoded.performance.vae_flash_attn);
         assert!(!decoded.performance.fbcache_cond_graph);
+    }
+
+    #[test]
+    fn theme_setting_roundtrip_and_cycle() {
+        let mut settings = AppSettings::default();
+        settings.general.theme = ThemeSetting::Dark;
+        let encoded = toml::to_string_pretty(&settings).expect("serialize theme");
+        let decoded: AppSettings = toml::from_str(&encoded).expect("deserialize theme");
+        assert_eq!(decoded.general.theme, ThemeSetting::Dark);
+        assert_eq!(ThemeSetting::System.cycle(), ThemeSetting::Dark);
+        assert_eq!(ThemeSetting::Dark.cycle(), ThemeSetting::Light);
+        assert_eq!(ThemeSetting::Light.cycle(), ThemeSetting::System);
     }
 
     #[test]

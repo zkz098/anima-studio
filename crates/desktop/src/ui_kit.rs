@@ -6,10 +6,11 @@ use egui::{
     Sense, Stroke, StrokeKind, TextEdit, Ui, Vec2,
 };
 
+use crate::motion;
+pub use crate::theme::with_alpha;
 use crate::theme::{Palette, category_accent};
 
 const ANIM_FAST: f32 = 0.14;
-const ANIM_SLIDE: f32 = 0.16;
 
 pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
@@ -21,10 +22,6 @@ pub fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
         ch(a.b(), b.b()),
         ch(a.a(), b.a()),
     )
-}
-
-pub fn with_alpha(c: Color32, alpha: u8) -> Color32 {
-    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), alpha)
 }
 
 pub fn snap_i64(val: i64, min: i64, max: i64, step: i64) -> i64 {
@@ -117,9 +114,10 @@ pub fn toggle_switch(ui: &mut Ui, value: &mut bool, label: &str) -> Response {
         StrokeKind::Inside,
     );
 
-    let thumb_r = 6.5;
+    let thumb_r = 6.5 + 0.5 * hover;
+    let eased = motion::ease_out_cubic(t);
     let travel = track_size.x - track_size.y;
-    let thumb_x = track_rect.left() + track_size.y * 0.5 + travel * t;
+    let thumb_x = track_rect.left() + track_size.y * 0.5 + travel * eased;
     let thumb_pos = Pos2::new(thumb_x, track_rect.center().y);
     painter.circle_filled(
         thumb_pos + Vec2::new(0.0, 1.0),
@@ -247,6 +245,71 @@ fn paint_drag_bar(
 
 /// Unified Blender/ComfyUI-style horizontal drag-bar for integers.
 #[allow(clippy::too_many_arguments)]
+fn drag_slider_core<T: Copy>(
+    ui: &mut Ui,
+    id_salt: impl AsIdSalt,
+    label: &str,
+    value: &mut T,
+    width: f32,
+    value_text: impl Fn(T) -> String,
+    frac: impl Fn(T) -> f32,
+    on_parse: impl Fn(&mut T, &str) -> bool,
+    on_drag: impl Fn(&mut T, f32) -> bool,
+) -> bool {
+    let salt = ui.make_persistent_id(id_salt);
+    let edit_id = slider_edit_id(salt);
+    let rect = ui.allocate_space(Vec2::new(width.max(120.0), 24.0)).1;
+    if let Some(buf) = render_slider_inline_edit(ui, rect, edit_id) {
+        return on_parse(value, &buf);
+    }
+    if ui
+        .ctx()
+        .data(|d| d.get_temp::<SliderEditState>(edit_id).is_some())
+    {
+        return false;
+    }
+    let resp = ui
+        .interact(rect, salt, Sense::click_and_drag())
+        .on_hover_cursor(CursorIcon::ResizeHorizontal);
+    if resp.double_clicked() {
+        let buf = value_text(*value);
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(
+                edit_id,
+                SliderEditState {
+                    buf,
+                    just_opened: true,
+                },
+            );
+        });
+        return false;
+    }
+    let changed = resp
+        .dragged()
+        .then(|| resp.interact_pointer_pos())
+        .flatten()
+        .is_some_and(|pos| {
+            on_drag(
+                value,
+                ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0),
+            )
+        });
+    let text = value_text(*value);
+    paint_drag_bar(
+        ui,
+        salt,
+        rect,
+        frac(*value),
+        label,
+        &text,
+        resp.hovered(),
+        resp.dragged(),
+    );
+    changed
+}
+
+/// Unified Blender/ComfyUI-style horizontal drag-bar for integers.
+#[allow(clippy::too_many_arguments)]
 pub fn drag_slider_i64(
     ui: &mut Ui,
     id_salt: impl AsIdSalt,
@@ -257,70 +320,34 @@ pub fn drag_slider_i64(
     step: i64,
     width: f32,
 ) -> bool {
-    let salt = ui.make_persistent_id(id_salt);
-    let edit_id = slider_edit_id(salt);
-    let size = Vec2::new(width.max(120.0), 24.0);
-    let rect = ui.allocate_space(size).1;
-    let mut changed = false;
-
-    if let Some(buf) = render_slider_inline_edit(ui, rect, edit_id) {
-        if let Ok(parsed) = buf.parse::<i64>() {
-            let next = snap_i64(parsed, min, max, step);
-            if next != *value {
-                *value = next;
-                changed = true;
-            }
-        }
-        return changed;
-    }
-    if ui
-        .ctx()
-        .data(|d| d.get_temp::<SliderEditState>(edit_id).is_some())
-    {
-        return false;
-    }
-
-    let resp = ui
-        .interact(rect, salt, Sense::click_and_drag())
-        .on_hover_cursor(CursorIcon::ResizeHorizontal);
-    if resp.double_clicked() {
-        ui.ctx().data_mut(|d| {
-            d.insert_temp(
-                edit_id,
-                SliderEditState {
-                    buf: value.to_string(),
-                    just_opened: true,
-                },
-            );
-        });
-        return false;
-    }
-    if resp.dragged()
-        && let Some(pos) = resp.interact_pointer_pos()
-    {
-        let t = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
-        let raw = min as f64 + (max - min) as f64 * f64::from(t);
-        let next = snap_i64(raw.round() as i64, min, max, step);
-        if next != *value {
-            *value = next;
-            changed = true;
-        }
-    }
-
-    let span = (max - min).max(1) as f32;
-    let frac = (*value - min) as f32 / span;
-    let value_text = value.to_string();
-    paint_drag_bar(
+    drag_slider_core(
         ui,
-        salt,
-        rect,
-        frac,
+        id_salt,
         label,
-        &value_text,
-        resp.hovered(),
-        resp.dragged(),
-    );
-    changed
+        value,
+        width,
+        |v| v.to_string(),
+        |v| (v - min) as f32 / (max - min).max(1) as f32,
+        |cur, buf| {
+            buf.parse::<i64>().is_ok_and(|parsed| {
+                let next = snap_i64(parsed, min, max, step);
+                let diff = next != *cur;
+                *cur = next;
+                diff
+            })
+        },
+        |cur, t| {
+            let next = snap_i64(
+                (min as f64 + (max - min) as f64 * f64::from(t)).round() as i64,
+                min,
+                max,
+                step,
+            );
+            let diff = next != *cur;
+            *cur = next;
+            diff
+        },
+    )
 }
 
 /// Unified Blender/ComfyUI-style horizontal drag-bar for floating-point values.
@@ -335,70 +362,30 @@ pub fn drag_slider_f64(
     step: f64,
     width: f32,
 ) -> bool {
-    let salt = ui.make_persistent_id(id_salt);
-    let edit_id = slider_edit_id(salt);
-    let size = Vec2::new(width.max(120.0), 24.0);
-    let rect = ui.allocate_space(size).1;
-    let mut changed = false;
-
-    if let Some(buf) = render_slider_inline_edit(ui, rect, edit_id) {
-        if let Ok(parsed) = buf.parse::<f64>() {
-            let next = snap_f64(parsed, min, max, step);
-            if (next - *value).abs() > f64::EPSILON {
-                *value = next;
-                changed = true;
-            }
-        }
-        return changed;
-    }
-    if ui
-        .ctx()
-        .data(|d| d.get_temp::<SliderEditState>(edit_id).is_some())
-    {
-        return false;
-    }
-
-    let resp = ui
-        .interact(rect, salt, Sense::click_and_drag())
-        .on_hover_cursor(CursorIcon::ResizeHorizontal);
-    if resp.double_clicked() {
-        ui.ctx().data_mut(|d| {
-            d.insert_temp(
-                edit_id,
-                SliderEditState {
-                    buf: format_f64(*value, step),
-                    just_opened: true,
-                },
-            );
-        });
-        return false;
-    }
-    if resp.dragged()
-        && let Some(pos) = resp.interact_pointer_pos()
-    {
-        let t = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
-        let raw = min + (max - min) * f64::from(t);
-        let next = snap_f64(raw, min, max, step);
-        if (next - *value).abs() > f64::EPSILON {
-            *value = next;
-            changed = true;
-        }
-    }
-
     let span = (max - min).abs().max(1e-6);
-    let frac = ((*value - min) / span) as f32;
-    let value_text = format_f64(*value, step);
-    paint_drag_bar(
+    drag_slider_core(
         ui,
-        salt,
-        rect,
-        frac,
+        id_salt,
         label,
-        &value_text,
-        resp.hovered(),
-        resp.dragged(),
-    );
-    changed
+        value,
+        width,
+        |v| format_f64(v, step),
+        |v| ((v - min) / span) as f32,
+        |cur, buf| {
+            buf.parse::<f64>().is_ok_and(|parsed| {
+                let next = snap_f64(parsed, min, max, step);
+                let diff = (next - *cur).abs() > f64::EPSILON;
+                *cur = next;
+                diff
+            })
+        },
+        |cur, t| {
+            let next = snap_f64(min + (max - min) * f64::from(t), min, max, step);
+            let diff = (next - *cur).abs() > f64::EPSILON;
+            *cur = next;
+            diff
+        },
+    )
 }
 
 /// Option descriptor for `segmented_tabs`.
@@ -486,14 +473,20 @@ pub fn segmented_tabs<T: Copy + PartialEq>(
     );
 
     let target_rect = item_rects[active_idx];
-    let anim_x = ui.ctx().animate_value_with_time(
+    let anim_x = motion::spring_value(
+        ui.ctx(),
         base_id.with("pill-x"),
         target_rect.left() - container_rect.left(),
-        ANIM_SLIDE,
+        320.0,
+        28.0,
     );
-    let anim_w =
-        ui.ctx()
-            .animate_value_with_time(base_id.with("pill-w"), target_rect.width(), ANIM_SLIDE);
+    let anim_w = motion::spring_value(
+        ui.ctx(),
+        base_id.with("pill-w"),
+        target_rect.width(),
+        320.0,
+        28.0,
+    );
     let pill_rect = Rect::from_min_size(
         Pos2::new(container_rect.left() + anim_x, target_rect.top()),
         Vec2::new(anim_w, height),
@@ -672,11 +665,18 @@ pub fn accent_button(ui: &mut Ui, label: &str, enabled: bool, primary: bool) -> 
         enabled && resp.hovered(),
         ANIM_FAST,
     );
+    let pressed = enabled && resp.is_pointer_button_down_on();
+    let paint_rect = if pressed { rect.shrink(0.75) } else { rect };
     let (fill, border, text_col) = if !enabled {
         (p.surface_recessed, p.border_subtle, p.text_muted)
     } else if primary {
+        let base = if pressed {
+            lerp_color(p.accent, Color32::BLACK, 0.14)
+        } else {
+            lerp_color(p.accent, p.accent_hover, hover)
+        };
         (
-            lerp_color(p.accent, p.accent_hover, hover),
+            base,
             lerp_color(p.accent_hover, Color32::WHITE, hover * 0.2),
             Color32::WHITE,
         )
@@ -690,20 +690,25 @@ pub fn accent_button(ui: &mut Ui, label: &str, enabled: bool, primary: bool) -> 
 
     let painter = ui.painter();
     let radius = CornerRadius::same(7);
-    painter.rect_filled(rect, radius, fill);
-    if enabled && primary {
+    painter.rect_filled(paint_rect, radius, fill);
+    if enabled && primary && !pressed {
         painter.line_segment(
             [
-                Pos2::new(rect.left() + 6.0, rect.top() + 1.0),
-                Pos2::new(rect.right() - 6.0, rect.top() + 1.0),
+                Pos2::new(paint_rect.left() + 6.0, paint_rect.top() + 1.0),
+                Pos2::new(paint_rect.right() - 6.0, paint_rect.top() + 1.0),
             ],
             Stroke::new(1.0, Color32::from_white_alpha(64)),
         );
     }
-    painter.rect_stroke(rect, radius, Stroke::new(1.0, border), StrokeKind::Inside);
+    painter.rect_stroke(
+        paint_rect,
+        radius,
+        Stroke::new(1.0, border),
+        StrokeKind::Inside,
+    );
     let text_pos = Pos2::new(
-        rect.center().x - galley.size().x * 0.5,
-        rect.center().y - galley.size().y * 0.5,
+        paint_rect.center().x - galley.size().x * 0.5,
+        paint_rect.center().y - galley.size().y * 0.5,
     );
     painter.galley(text_pos, galley, text_col);
     resp

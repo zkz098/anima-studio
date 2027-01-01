@@ -1,11 +1,14 @@
 mod app;
 mod app_helpers;
+mod canvas_shader;
+mod command_palette;
 mod file_dialog;
 mod fonts;
 mod gallery_panel;
 mod graph;
 mod i18n;
 mod logging;
+mod motion;
 mod quality_panel;
 mod quant_panel;
 mod settings;

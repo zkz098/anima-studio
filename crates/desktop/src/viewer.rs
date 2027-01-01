@@ -11,6 +11,7 @@ use egui_snarl::{InPin, NodeId, OutPin, Snarl};
 
 use crate::graph::{NodeProgress, NodeRunState, UiNode, new_node_from_schema, port_color};
 use crate::i18n::{Language, tr};
+use crate::motion;
 use crate::theme::{Palette, category_accent};
 use crate::ui_kit;
 use crate::widgets;
@@ -119,7 +120,8 @@ impl AnimaSnarlViewer<'_> {
         );
         painter.rect_filled(stripe, CornerRadius::same(2), stripe_col);
 
-        if self.run_states.get(node_id).copied() == Some(NodeRunState::Running) {
+        let node_state = self.run_states.get(node_id).copied();
+        if node_state == Some(NodeRunState::Running) {
             let time = ui.ctx().input(|i| i.time);
             let pulse = ((time * 4.0).sin() * 0.5 + 0.5) as f32;
             let glow_r = CornerRadius::same(12);
@@ -142,6 +144,24 @@ impl AnimaSnarlViewer<'_> {
                 StrokeKind::Outside,
             );
             ui.ctx().request_repaint_after(Duration::from_millis(33));
+        }
+        let done_pulse = motion::one_shot_pulse(
+            ui.ctx(),
+            egui::Id::unique(("node-done-pulse", node_id)),
+            node_state == Some(NodeRunState::Done),
+            0.45,
+        );
+        if done_pulse > 0.01 {
+            let expand = 1.0 + (1.0 - done_pulse) * 8.0;
+            painter.rect_stroke(
+                rect.expand(expand),
+                CornerRadius::same(12),
+                Stroke::new(
+                    2.0,
+                    ui_kit::with_alpha(p.success, (done_pulse * 160.0) as u8),
+                ),
+                StrokeKind::Outside,
+            );
         }
     }
 }
@@ -205,7 +225,26 @@ impl SnarlViewer<UiNode> for AnimaSnarlViewer<'_> {
             }
             ui.strong(title);
             ui.add_space(6.0);
-            if ui.small_button("×").clicked() {
+            let (xr, xresp) = ui.allocate_exact_size(Vec2::splat(18.0), Sense::click());
+            let xresp = xresp.on_hover_cursor(CursorIcon::PointingHand);
+            let xhover =
+                ui.ctx()
+                    .animate_bool_with_time(xresp.id.with("xh"), xresp.hovered(), 0.12);
+            if xhover > 0.01 {
+                ui.painter().rect_filled(
+                    xr,
+                    CornerRadius::same(4),
+                    ui_kit::with_alpha(p.error, (xhover * 44.0) as u8),
+                );
+            }
+            ui.painter().text(
+                xr.center(),
+                egui::Align2::CENTER_CENTER,
+                egui_remixicon::icons::CLOSE_LINE,
+                egui::FontId::proportional(13.0),
+                ui_kit::lerp_color(p.text_muted, p.error, xhover),
+            );
+            if xresp.clicked() {
                 snarl.remove_node(node);
             }
         });
@@ -329,9 +368,16 @@ impl SnarlViewer<UiNode> for AnimaSnarlViewer<'_> {
 
         if let Some(tex) = self.previews.get(node_id) {
             let p = Palette::from_ui(ui);
+            let alpha = motion::reveal_alpha(
+                ui.ctx(),
+                egui::Id::unique(("node-preview-fade", node_id)),
+                motion::hash_key(tex.id()),
+                0.25,
+            );
             let mut img = egui::Image::from_texture(tex)
                 .max_width(footer_w)
-                .corner_radius(CornerRadius::same(6));
+                .corner_radius(CornerRadius::same(6))
+                .tint(Color32::from_white_alpha((alpha * 255.0) as u8));
             if extra_h > 0.0 {
                 img = img.max_height(240.0 + extra_h);
             }

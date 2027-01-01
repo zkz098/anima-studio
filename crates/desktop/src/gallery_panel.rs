@@ -273,13 +273,13 @@ impl GalleryPanelState {
             .animate_bool_with_time(cell_id, resp.response.hovered(), 0.12);
         if !is_sel && hover > 0.01 {
             ui.painter().rect_stroke(
-                resp.response.rect,
+                resp.response.rect.expand(hover * 0.5),
                 CornerRadius::same(8),
                 Stroke::new(
                     1.0,
                     crate::ui_kit::lerp_color(p.border_subtle, p.border_strong, hover),
                 ),
-                egui::StrokeKind::Inside,
+                egui::StrokeKind::Outside,
             );
         }
         resp.response.interact(egui::Sense::click()).clicked()
@@ -305,7 +305,18 @@ impl GalleryPanelState {
                 ui.add_space(6.0);
                 if let Some(tex) = self.ensure_preview(&ctx, &item.path) {
                     let max_w = ui.available_width().max(120.0);
-                    ui.add(egui::Image::from_texture(tex).max_size(Vec2::new(max_w, 420.0)));
+                    let alpha = crate::motion::reveal_alpha(
+                        &ctx,
+                        egui::Id::unique("gallery-inspector-fade"),
+                        crate::motion::hash_key(&item.path),
+                        0.22,
+                    );
+                    ui.add(
+                        egui::Image::from_texture(tex)
+                            .max_size(Vec2::new(max_w, 420.0))
+                            .corner_radius(CornerRadius::same(6))
+                            .tint(Color32::from_white_alpha((alpha * 255.0) as u8)),
+                    );
                 }
                 ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {

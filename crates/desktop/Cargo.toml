@@ -16,6 +16,7 @@ anima-models.workspace = true
 anima-graph.workspace = true
 candle-core.workspace = true
 egui.workspace = true
+egui-remixicon.workspace = true
 eframe.workspace = true
 egui-snarl.workspace = true
 tokio-util.workspace = true

@@ -1,7 +1,16 @@
-#[cfg(any(misans_font_woff2, misans_font_ttf))]
 use egui::epaint::text::{FontInsert, FontPriority, InsertFontFamily};
-#[cfg(any(misans_font_woff2, misans_font_ttf))]
 use egui::{FontData, FontFamily};
+
+fn register_remixicon(ctx: &egui::Context) {
+    ctx.add_font(FontInsert::new(
+        "remixicon",
+        FontData::from_static(egui_remixicon::FONT),
+        vec![InsertFontFamily {
+            family: FontFamily::Proportional,
+            priority: FontPriority::Lowest,
+        }],
+    ));
+}
 
 #[cfg(any(misans_font_woff2, misans_font_ttf))]
 fn register_misans(ctx: &egui::Context, data: FontData) {
@@ -59,7 +68,8 @@ pub fn install_fonts(ctx: &egui::Context) {
 
     #[cfg(not(any(misans_font_woff2, misans_font_ttf)))]
     {
-        let _ = ctx;
         tracing::info!("MiSans VF font not embedded; using system fonts");
     }
+
+    register_remixicon(ctx);
 }

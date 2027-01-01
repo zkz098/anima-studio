@@ -4,13 +4,15 @@ use egui::Ui;
 
 use crate::i18n::{Language, tr, tr_fmt};
 use crate::settings::{
-    AppSettings, AttnBackendSetting, LanguageSetting, VramStrategySetting, settings_file_path,
+    AppSettings, AttnBackendSetting, LanguageSetting, ThemeSetting, VramStrategySetting,
+    settings_file_path,
 };
 use crate::updater::UpdaterPanelState;
 
 #[derive(Debug, Default)]
 pub struct SettingsAction {
     pub language_changed: bool,
+    pub theme_changed: bool,
     pub models_dir_changed: bool,
     pub runtime_changed: bool,
     pub clear_cache: bool,
@@ -125,6 +127,25 @@ impl SettingsPanelState {
                 );
                 if settings.general.language != prev {
                     action.language_changed = true;
+                    action.save = true;
+                }
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(tr("Theme:", lang));
+                let prev = settings.general.theme;
+                crate::ui_kit::segmented_control(
+                    ui,
+                    "settings-theme",
+                    &mut settings.general.theme,
+                    &[
+                        (ThemeSetting::System, tr("Auto (System)", lang)),
+                        (ThemeSetting::Dark, tr("Dark", lang)),
+                        (ThemeSetting::Light, tr("Light", lang)),
+                    ],
+                );
+                if settings.general.theme != prev {
+                    action.theme_changed = true;
                     action.save = true;
                 }
             });

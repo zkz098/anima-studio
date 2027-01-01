@@ -1,6 +1,11 @@
 use egui::style::{Selection, WidgetVisuals, Widgets};
-use egui::{Color32, Context, CornerRadius, Frame, Margin, Shadow, Stroke, Style, Theme, Ui, Vec2};
+use egui::{
+    Color32, Context, CornerRadius, FontId, Frame, Margin, Shadow, Stroke, Style, TextStyle, Theme,
+    Ui, Vec2,
+};
 use egui_snarl::ui::{NodeLayout, PinPlacement, SnarlStyle};
+
+use crate::settings::ThemeSetting;
 
 /// Semantic color tokens for both dark and light modes.
 #[derive(Debug, Clone, Copy)]
@@ -94,6 +99,10 @@ impl Palette {
     }
 }
 
+pub fn with_alpha(c: Color32, alpha: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), alpha)
+}
+
 /// Returns a consistent accent hue for a node/model category name.
 pub fn category_accent(category: &str, dark_mode: bool) -> Color32 {
     const RULES: &[(&[&str], Color32, Color32)] = &[
@@ -146,6 +155,10 @@ pub fn install_theme(ctx: &Context) {
     });
 }
 
+pub fn apply_theme_preference(ctx: &Context, setting: ThemeSetting) {
+    ctx.set_theme(setting.to_preference());
+}
+
 fn apply_palette_to_style(style: &mut Style, p: &Palette, dark_mode: bool) {
     style.animation_time = 0.14;
     style.spacing.item_spacing = Vec2::new(8.0, 6.0);
@@ -153,6 +166,14 @@ fn apply_palette_to_style(style: &mut Style, p: &Palette, dark_mode: bool) {
     style.spacing.interact_size.y = 26.0;
     style.spacing.window_margin = Margin::same(12);
     style.spacing.combo_height = 240.0;
+    style.text_styles = [
+        (TextStyle::Heading, FontId::proportional(17.5)),
+        (TextStyle::Body, FontId::proportional(13.0)),
+        (TextStyle::Button, FontId::proportional(12.5)),
+        (TextStyle::Small, FontId::proportional(11.0)),
+        (TextStyle::Monospace, FontId::monospace(12.0)),
+    ]
+    .into();
 
     let radius = CornerRadius::same(6);
     let visuals = &mut style.visuals;

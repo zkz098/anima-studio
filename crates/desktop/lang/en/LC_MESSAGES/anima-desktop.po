@@ -519,3 +519,45 @@ msgstr "VAE Flash Attention (ANIMA_NO_VAE_FLASH_ATTN)"
 
 msgid "VRAM Strategy (ANIMA_VRAM_STRATEGY):"
 msgstr "VRAM Strategy (ANIMA_VRAM_STRATEGY):"
+
+msgid "Action"
+msgstr "Action"
+
+msgid "Command Palette"
+msgstr "Command Palette"
+
+msgid "Cycle Theme (System / Dark / Light)"
+msgstr "Cycle Theme (System / Dark / Light)"
+
+msgid "Dark"
+msgstr "Dark"
+
+msgid "File"
+msgstr "File"
+
+msgid "Light"
+msgstr "Light"
+
+msgid "No matching commands"
+msgstr "No matching commands"
+
+msgid "Node"
+msgstr "Node"
+
+msgid "System"
+msgstr "System"
+
+msgid "Tab"
+msgstr "Tab"
+
+msgid "Theme (System / Dark / Light)"
+msgstr "Theme (System / Dark / Light)"
+
+msgid "Theme:"
+msgstr "Theme:"
+
+msgid "Type a command or node..."
+msgstr "Type a command or node..."
+
+msgid "View"
+msgstr "View"
