@@ -97,10 +97,25 @@ struct CudnnState {
                            cudnnTensorDescriptor_t, void*) = nullptr;
 
     struct AlgoEntry {
-        int algo;
-        int math_type;
+        cudnnTensorDescriptor_t x_desc = nullptr;
+        cudnnTensorDescriptor_t y_desc = nullptr;
+        cudnnFilterDescriptor_t w_desc = nullptr;
+        cudnnConvolutionDescriptor_t c_desc = nullptr;
+        int algo = ANIMA_CUDNN_ALGO_IMPLICIT_PRECOMP_GEMM;
+        size_t ws_needed = 0;
     };
     std::map<std::tuple<int, int, int, int, int, int, int>, AlgoEntry> algo_cache;
+
+    void destroy_entry(AlgoEntry& e) const {
+        if (e.c_desc) fn_destroy_conv_desc(e.c_desc);
+        if (e.w_desc) fn_destroy_filter_desc(e.w_desc);
+        if (e.y_desc) fn_destroy_tensor_desc(e.y_desc);
+        if (e.x_desc) fn_destroy_tensor_desc(e.x_desc);
+        e.c_desc = nullptr;
+        e.w_desc = nullptr;
+        e.y_desc = nullptr;
+        e.x_desc = nullptr;
+    }
 
     bool try_load_dir(const std::string& dir) {
 #ifdef _WIN32
@@ -312,90 +327,73 @@ extern "C" int anima_cudnn_conv2d_nhwc_bf16(const void* x, const void* w_nhwc, c
     int W_out = W + 2 * pad - kh + 1;
     if (H_out <= 0 || W_out <= 0) return -3;
 
-    cudnnTensorDescriptor_t x_desc = nullptr, y_desc = nullptr;
-    cudnnFilterDescriptor_t w_desc = nullptr;
-    cudnnConvolutionDescriptor_t c_desc = nullptr;
-
     int rc = cs.fn_set_stream(cs.handle, stream);
     if (rc != 0) return rc;
-    rc = cs.fn_create_tensor_desc(&x_desc);
-    if (rc != 0) return rc;
-    rc = cs.fn_create_tensor_desc(&y_desc);
-    if (rc != 0) {
-        cs.fn_destroy_tensor_desc(x_desc);
-        return rc;
-    }
-    rc = cs.fn_create_filter_desc(&w_desc);
-    if (rc != 0) {
-        cs.fn_destroy_tensor_desc(x_desc);
-        cs.fn_destroy_tensor_desc(y_desc);
-        return rc;
-    }
-    rc = cs.fn_create_conv_desc(&c_desc);
-    if (rc != 0) {
-        cs.fn_destroy_tensor_desc(x_desc);
-        cs.fn_destroy_tensor_desc(y_desc);
-        cs.fn_destroy_filter_desc(w_desc);
-        return rc;
-    }
 
-    // Note: cuDNN NHWC descriptor APIs still take (N, C, H, W) / (K, C, R, S) ordering.
-    rc = cs.fn_set_tensor_4d_desc(x_desc, ANIMA_CUDNN_TENSOR_NHWC, ANIMA_CUDNN_DATA_BFLOAT16, B, C_in, H, W);
-    if (rc == 0)
-        rc = cs.fn_set_tensor_4d_desc(y_desc, ANIMA_CUDNN_TENSOR_NHWC, ANIMA_CUDNN_DATA_BFLOAT16, B, C_out, H_out,
-                                      W_out);
-    if (rc == 0)
-        rc = cs.fn_set_filter_4d_desc(w_desc, ANIMA_CUDNN_DATA_BFLOAT16, ANIMA_CUDNN_TENSOR_NHWC, C_out, C_in, kh, kh);
-    if (rc == 0)
-        rc =
-            cs.fn_set_conv_2d_desc(c_desc, pad, pad, 1, 1, 1, 1, ANIMA_CUDNN_CROSS_CORRELATION, ANIMA_CUDNN_DATA_FLOAT);
-    if (rc == 0) rc = cs.fn_set_conv_math_type(c_desc, ANIMA_CUDNN_TENSOR_OP_MATH_ALLOW_CONVERSION);
+    auto key = std::make_tuple(B, H, W, C_in, C_out, kh, pad);
+    auto it = cs.algo_cache.find(key);
+    if (it == cs.algo_cache.end()) {
+        CudnnState::AlgoEntry entry;
+        rc = cs.fn_create_tensor_desc(&entry.x_desc);
+        if (rc == 0) rc = cs.fn_create_tensor_desc(&entry.y_desc);
+        if (rc == 0) rc = cs.fn_create_filter_desc(&entry.w_desc);
+        if (rc == 0) rc = cs.fn_create_conv_desc(&entry.c_desc);
+        // Note: cuDNN NHWC descriptor APIs still take (N, C, H, W) / (K, C, R, S) ordering.
+        if (rc == 0)
+            rc = cs.fn_set_tensor_4d_desc(entry.x_desc, ANIMA_CUDNN_TENSOR_NHWC, ANIMA_CUDNN_DATA_BFLOAT16, B, C_in, H,
+                                          W);
+        if (rc == 0)
+            rc = cs.fn_set_tensor_4d_desc(entry.y_desc, ANIMA_CUDNN_TENSOR_NHWC, ANIMA_CUDNN_DATA_BFLOAT16, B, C_out,
+                                          H_out, W_out);
+        if (rc == 0)
+            rc = cs.fn_set_filter_4d_desc(entry.w_desc, ANIMA_CUDNN_DATA_BFLOAT16, ANIMA_CUDNN_TENSOR_NHWC, C_out, C_in,
+                                          kh, kh);
+        if (rc == 0)
+            rc = cs.fn_set_conv_2d_desc(entry.c_desc, pad, pad, 1, 1, 1, 1, ANIMA_CUDNN_CROSS_CORRELATION,
+                                        ANIMA_CUDNN_DATA_FLOAT);
+        if (rc == 0) rc = cs.fn_set_conv_math_type(entry.c_desc, ANIMA_CUDNN_TENSOR_OP_MATH_ALLOW_CONVERSION);
+        if (rc != 0) {
+            cs.destroy_entry(entry);
+            return rc;
+        }
 
-    if (rc == 0) {
-        auto key = std::make_tuple(B, H, W, C_in, C_out, kh, pad);
-        auto it = cs.algo_cache.find(key);
-        int algo = ANIMA_CUDNN_ALGO_IMPLICIT_PRECOMP_GEMM;
         int math_type = ANIMA_CUDNN_TENSOR_OP_MATH_ALLOW_CONVERSION;
-        if (it != cs.algo_cache.end()) {
-            algo = it->second.algo;
-            math_type = it->second.math_type;
-        } else {
-            AnimaCudnnFwdAlgoPerf perfs[8];
-            int returned = 0;
-            int alg_rc = cs.fn_get_fwd_algo_v7(cs.handle, x_desc, w_desc, c_desc, y_desc, 8, &returned, perfs);
-            if (alg_rc == 0 && returned > 0) {
-                for (int i = 0; i < returned; ++i) {
-                    if (perfs[i].status == 0 && perfs[i].memory <= ANIMA_CUDNN_WORKSPACE_BYTES) {
-                        algo = perfs[i].algo;
-                        math_type = perfs[i].mathType;
-                        break;
-                    }
+        AnimaCudnnFwdAlgoPerf perfs[8];
+        int returned = 0;
+        int alg_rc = cs.fn_get_fwd_algo_v7(cs.handle, entry.x_desc, entry.w_desc, entry.c_desc, entry.y_desc, 8,
+                                           &returned, perfs);
+        if (alg_rc == 0 && returned > 0) {
+            for (int i = 0; i < returned; ++i) {
+                if (perfs[i].status == 0 && perfs[i].memory <= ANIMA_CUDNN_WORKSPACE_BYTES) {
+                    entry.algo = perfs[i].algo;
+                    math_type = perfs[i].mathType;
+                    break;
                 }
             }
-            cs.algo_cache[key] = CudnnState::AlgoEntry{algo, math_type};
         }
-        cs.fn_set_conv_math_type(c_desc, math_type);
+        cs.fn_set_conv_math_type(entry.c_desc, math_type);
 
-        size_t ws_needed = 0;
-        rc = cs.fn_get_fwd_workspace_size(cs.handle, x_desc, w_desc, c_desc, y_desc, algo, &ws_needed);
-        if (rc != 0 || ws_needed > ANIMA_CUDNN_WORKSPACE_BYTES) {
-            algo = ANIMA_CUDNN_ALGO_IMPLICIT_PRECOMP_GEMM;
-            ws_needed = 0;
-            rc = cs.fn_get_fwd_workspace_size(cs.handle, x_desc, w_desc, c_desc, y_desc, algo, &ws_needed);
+        rc = cs.fn_get_fwd_workspace_size(cs.handle, entry.x_desc, entry.w_desc, entry.c_desc, entry.y_desc, entry.algo,
+                                          &entry.ws_needed);
+        if (rc != 0 || entry.ws_needed > ANIMA_CUDNN_WORKSPACE_BYTES) {
+            entry.algo = ANIMA_CUDNN_ALGO_IMPLICIT_PRECOMP_GEMM;
+            entry.ws_needed = 0;
+            rc = cs.fn_get_fwd_workspace_size(cs.handle, entry.x_desc, entry.w_desc, entry.c_desc, entry.y_desc,
+                                              entry.algo, &entry.ws_needed);
         }
-        if (rc == 0) {
-            float alpha = 1.0f;
-            float beta = 0.0f;
-            rc = cs.fn_conv_forward(cs.handle, &alpha, x_desc, x, w_desc, w_nhwc, c_desc, algo,
-                                    (ws_needed > 0) ? cs.workspace : nullptr,
-                                    (ws_needed > 0) ? ANIMA_CUDNN_WORKSPACE_BYTES : 0, &beta, y_desc, out);
+        if (rc != 0) {
+            cs.destroy_entry(entry);
+            return rc;
         }
+        it = cs.algo_cache.emplace(key, entry).first;
     }
 
-    cs.fn_destroy_conv_desc(c_desc);
-    cs.fn_destroy_filter_desc(w_desc);
-    cs.fn_destroy_tensor_desc(y_desc);
-    cs.fn_destroy_tensor_desc(x_desc);
+    const CudnnState::AlgoEntry& entry = it->second;
+    float alpha = 1.0f;
+    float beta = 0.0f;
+    rc = cs.fn_conv_forward(cs.handle, &alpha, entry.x_desc, x, entry.w_desc, w_nhwc, entry.c_desc, entry.algo,
+                            (entry.ws_needed > 0) ? cs.workspace : nullptr,
+                            (entry.ws_needed > 0) ? ANIMA_CUDNN_WORKSPACE_BYTES : 0, &beta, entry.y_desc, out);
     if (rc != 0) return rc;
 
     int b_hw = B * H_out * W_out;
@@ -422,7 +420,70 @@ extern "C" int anima_cudnn_conv2d_nhwc_bf16(const void* x, const void* w_nhwc, c
 }
 
 // 1 warp (32 threads) per spatial pixel, 8 warps (256 threads) per block.
-// Coalesced reads/writes along C for NHWC [B*H*W, C].
+// Vectorized uint4 register-resident specialization for C <= 384, C % 8 == 0 (Wan2.1 VAE: 96/192/384).
+__global__ void fused_nhwc_rmsnorm_bf16_vec_kernel(const __nv_bfloat16* __restrict__ x,
+                                                   const __nv_bfloat16* __restrict__ gamma,
+                                                   __nv_bfloat16* __restrict__ out, int B_HW, int C8, float scale_c,
+                                                   int apply_silu) {
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int p = blockIdx.x * 8 + warp;
+    if (p >= B_HW) return;
+
+    const uint4* xp = reinterpret_cast<const uint4*>(x) + static_cast<size_t>(p) * C8;
+    const uint4* gp = reinterpret_cast<const uint4*>(gamma);
+    uint4* op = reinterpret_cast<uint4*>(out) + static_cast<size_t>(p) * C8;
+
+    float vals[16];
+    float sum_sq = 0.0f;
+    int count = 0;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        int c8 = lane + i * 32;
+        if (c8 < C8) {
+            uint4 xv = xp[c8];
+            const __nv_bfloat162* x2 = reinterpret_cast<const __nv_bfloat162*>(&xv);
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                float2 f = __bfloat1622float2(x2[k]);
+                vals[i * 8 + k * 2] = f.x;
+                vals[i * 8 + k * 2 + 1] = f.y;
+                sum_sq = fmaf(f.x, f.x, sum_sq);
+                sum_sq = fmaf(f.y, f.y, sum_sq);
+            }
+            count += 1;
+        }
+    }
+#pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        sum_sq += __shfl_xor_sync(0xffffffff, sum_sq, offset);
+    }
+    float inv_norm = rsqrtf(fmaxf(sum_sq, 1e-24f)) * scale_c;
+
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        int c8 = lane + i * 32;
+        if (i < count) {
+            uint4 gv = gp[c8];
+            const __nv_bfloat162* g2 = reinterpret_cast<const __nv_bfloat162*>(&gv);
+            uint4 ov;
+            __nv_bfloat162* o2 = reinterpret_cast<__nv_bfloat162*>(&ov);
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                float2 gf = __bfloat1622float2(g2[k]);
+                float y0 = vals[i * 8 + k * 2] * inv_norm * gf.x;
+                float y1 = vals[i * 8 + k * 2 + 1] * inv_norm * gf.y;
+                if (apply_silu) {
+                    y0 = y0 / (1.0f + __expf(-y0));
+                    y1 = y1 / (1.0f + __expf(-y1));
+                }
+                o2[k] = __floats2bfloat162_rn(y0, y1);
+            }
+            op[c8] = ov;
+        }
+    }
+}
+
 __global__ void fused_nhwc_rmsnorm_bf16_kernel(const __nv_bfloat16* __restrict__ x,
                                                const __nv_bfloat16* __restrict__ gamma, __nv_bfloat16* __restrict__ out,
                                                int B_HW, int C, int apply_silu) {
@@ -459,9 +520,19 @@ extern "C" int anima_fused_nhwc_rmsnorm_bf16(const void* x, const void* gamma, v
     if (B_HW <= 0 || C <= 0) return -1;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     int blocks = (B_HW + 7) / 8;
-    fused_nhwc_rmsnorm_bf16_kernel<<<blocks, 256, 0, stream>>>(
-        reinterpret_cast<const __nv_bfloat16*>(x), reinterpret_cast<const __nv_bfloat16*>(gamma),
-        reinterpret_cast<__nv_bfloat16*>(out), B_HW, C, apply_silu);
+    bool aligned =
+        C <= 384 && (C & 7) == 0 &&
+        ((reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(gamma) | reinterpret_cast<uintptr_t>(out)) &
+         15) == 0;
+    if (aligned) {
+        fused_nhwc_rmsnorm_bf16_vec_kernel<<<blocks, 256, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(x), reinterpret_cast<const __nv_bfloat16*>(gamma),
+            reinterpret_cast<__nv_bfloat16*>(out), B_HW, C >> 3, sqrtf(static_cast<float>(C)), apply_silu);
+    } else {
+        fused_nhwc_rmsnorm_bf16_kernel<<<blocks, 256, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(x), reinterpret_cast<const __nv_bfloat16*>(gamma),
+            reinterpret_cast<__nv_bfloat16*>(out), B_HW, C, apply_silu);
+    }
     return static_cast<int>(cudaGetLastError());
 }
 

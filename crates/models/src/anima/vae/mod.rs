@@ -434,6 +434,12 @@ impl Wan21VaeDecoder {
         }
         let use_nhwc =
             anima_cuda_ops::cudnn_available() && device.is_cuda() && dtype == DType::BF16;
+        if let Ok(file) = std::fs::File::open(path)
+            // SAFETY: best-effort read-only mmap to trigger async OS page-cache prefetch.
+            && let Ok(mmap) = unsafe { memmap2::MmapOptions::new().map(&file) }
+        {
+            anima_cuda_ops::madvise_willneed(&mmap);
+        }
         // SAFETY: read-only memory mapping of local safetensors weights.
         let vb = unsafe { VarBuilder::from_mmaped_safetensors(&[path], dtype, device)? };
         let dec = vb.pp("decoder");

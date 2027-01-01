@@ -1,4 +1,5 @@
 #include "bw_common.cuh"
+#include <array>
 
 extern "C" {
 
@@ -163,29 +164,46 @@ extern "C" int anima_madvise_willneed(const void* ptr, size_t len) {
 
 struct AnimaUploadPool {
     int n_workers = 0;
-    size_t stage_bytes = 0;
-    std::vector<uint8_t*> stage;
+    size_t half_stage_bytes = 0;
+    std::vector<std::array<uint8_t*, 2>> stage;
+    std::vector<std::array<cudaEvent_t, 2>> ev_buf_done;
+    std::vector<std::array<bool, 2>> buf_in_flight;
+    std::vector<int> cur_buf;
     std::vector<cudaStream_t> streams;
     cudaEvent_t ev_alloc_done = nullptr;
 };
+
+static void destroy_upload_pool_worker(AnimaUploadPool* p, int i) {
+    if (p->streams[i]) cudaStreamDestroy(p->streams[i]);
+    for (int k = 0; k < 2; ++k) {
+        if (p->ev_buf_done[i][k]) cudaEventDestroy(p->ev_buf_done[i][k]);
+        if (p->stage[i][k]) cudaFreeHost(p->stage[i][k]);
+    }
+}
 
 extern "C" void* anima_upload_pool_create(int n_workers, size_t stage_bytes) {
     if (n_workers <= 0 || stage_bytes == 0) return nullptr;
     auto* p = new AnimaUploadPool();
     p->n_workers = n_workers;
-    p->stage_bytes = stage_bytes;
-    p->stage.assign(n_workers, nullptr);
+    p->half_stage_bytes = std::max(stage_bytes / 2, static_cast<size_t>(64 * 1024));
+    p->stage.assign(n_workers, {nullptr, nullptr});
+    p->ev_buf_done.assign(n_workers, {nullptr, nullptr});
+    p->buf_in_flight.assign(n_workers, {false, false});
+    p->cur_buf.assign(n_workers, 0);
     p->streams.assign(n_workers, nullptr);
     if (cudaEventCreateWithFlags(&p->ev_alloc_done, cudaEventDisableTiming) != cudaSuccess) {
         delete p;
         return nullptr;
     }
     for (int i = 0; i < n_workers; ++i) {
-        if (cudaHostAlloc(&p->stage[i], stage_bytes, cudaHostAllocDefault) != cudaSuccess ||
-            cudaStreamCreateWithFlags(&p->streams[i], cudaStreamNonBlocking) != cudaSuccess) {
+        bool ok = cudaHostAlloc(&p->stage[i][0], p->half_stage_bytes, cudaHostAllocDefault) == cudaSuccess &&
+                  cudaHostAlloc(&p->stage[i][1], p->half_stage_bytes, cudaHostAllocDefault) == cudaSuccess &&
+                  cudaEventCreateWithFlags(&p->ev_buf_done[i][0], cudaEventDisableTiming) == cudaSuccess &&
+                  cudaEventCreateWithFlags(&p->ev_buf_done[i][1], cudaEventDisableTiming) == cudaSuccess &&
+                  cudaStreamCreateWithFlags(&p->streams[i], cudaStreamNonBlocking) == cudaSuccess;
+        if (!ok) {
             for (int j = 0; j <= i; ++j) {
-                if (p->streams[j]) cudaStreamDestroy(p->streams[j]);
-                if (p->stage[j]) cudaFreeHost(p->stage[j]);
+                destroy_upload_pool_worker(p, j);
             }
             cudaEventDestroy(p->ev_alloc_done);
             delete p;
@@ -214,20 +232,29 @@ extern "C" int anima_upload_pool_copy_h2d(void* pool_ptr, int worker_id, void* d
     auto* p = reinterpret_cast<AnimaUploadPool*>(pool_ptr);
     if (worker_id >= p->n_workers) return -2;
     if (bytes == 0) return 0;
-    uint8_t* stg = p->stage[worker_id];
     cudaStream_t s = p->streams[worker_id];
     const uint8_t* src = reinterpret_cast<const uint8_t*>(src_host);
     uint8_t* dst = reinterpret_cast<uint8_t*>(dst_dev);
+    int cur = p->cur_buf[worker_id];
     size_t off = 0;
     while (off < bytes) {
-        size_t chunk = std::min(bytes - off, p->stage_bytes);
+        if (p->buf_in_flight[worker_id][cur]) {
+            cudaError_t e = cudaEventSynchronize(p->ev_buf_done[worker_id][cur]);
+            if (e != cudaSuccess) return static_cast<int>(e);
+            p->buf_in_flight[worker_id][cur] = false;
+        }
+        size_t chunk = std::min(bytes - off, p->half_stage_bytes);
+        uint8_t* stg = p->stage[worker_id][cur];
         std::memcpy(stg, src + off, chunk);
         cudaError_t e = cudaMemcpyAsync(dst + off, stg, chunk, cudaMemcpyHostToDevice, s);
         if (e != cudaSuccess) return static_cast<int>(e);
-        e = cudaStreamSynchronize(s);
+        e = cudaEventRecord(p->ev_buf_done[worker_id][cur], s);
         if (e != cudaSuccess) return static_cast<int>(e);
+        p->buf_in_flight[worker_id][cur] = true;
         off += chunk;
+        cur ^= 1;
     }
+    p->cur_buf[worker_id] = cur;
     return 0;
 }
 
@@ -237,6 +264,8 @@ extern "C" int anima_upload_pool_sync(void* pool_ptr) {
     for (int i = 0; i < p->n_workers; ++i) {
         cudaError_t e = cudaStreamSynchronize(p->streams[i]);
         if (e != cudaSuccess) return static_cast<int>(e);
+        p->buf_in_flight[i][0] = false;
+        p->buf_in_flight[i][1] = false;
     }
     return 0;
 }
@@ -245,8 +274,7 @@ extern "C" void anima_upload_pool_destroy(void* pool_ptr) {
     if (!pool_ptr) return;
     auto* p = reinterpret_cast<AnimaUploadPool*>(pool_ptr);
     for (int i = 0; i < p->n_workers; ++i) {
-        if (p->streams[i]) cudaStreamDestroy(p->streams[i]);
-        if (p->stage[i]) cudaFreeHost(p->stage[i]);
+        destroy_upload_pool_worker(p, i);
     }
     if (p->ev_alloc_done) cudaEventDestroy(p->ev_alloc_done);
     delete p;

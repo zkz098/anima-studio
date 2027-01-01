@@ -543,6 +543,12 @@ impl Qwen3TextEncoder {
         }
         let tokenizer = AnimaTokenizer::from_dir(tokenizer_dir)?;
         let cfg = Qwen3Config::qwen3_06b();
+        if let Ok(file) = std::fs::File::open(model_path)
+            // SAFETY: best-effort read-only mmap to trigger async OS page-cache prefetch.
+            && let Ok(mmap) = unsafe { memmap2::MmapOptions::new().map(&file) }
+        {
+            anima_cuda_ops::madvise_willneed(&mmap);
+        }
         // SAFETY: read-only memory mapping of local safetensors weights.
         let vb = unsafe { VarBuilder::from_mmaped_safetensors(&[model_path], dtype, device)? };
         Self::build_from_vb(vb.pp("model"), cfg, tokenizer, dtype, device)

@@ -1,5 +1,196 @@
 #include "bw_common.cuh"
 
+namespace {
+
+constexpr uint32_t ANIMA_LT_CACHE_MAGIC = 0x414E4C54u;
+constexpr uint32_t ANIMA_LT_CACHE_VERSION = 1u;
+
+struct LtCacheHeader {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t algo_bytes;
+    uint32_t reserved;
+};
+
+struct LtCacheRecord {
+    int32_t k0, k1, k2, k3, k4, k5;
+    cublasLtMatmulAlgo_t algo;
+};
+
+void ensure_dir_recursive(const std::string& path) {
+#ifdef _WIN32
+    std::string cur;
+    for (char ch : path) {
+        cur.push_back(ch);
+        if ((ch == '\\' || ch == '/') && cur.size() > 3) {
+            CreateDirectoryA(cur.c_str(), nullptr);
+        }
+    }
+    CreateDirectoryA(path.c_str(), nullptr);
+#else
+    std::string cur;
+    for (char ch : path) {
+        cur.push_back(ch);
+        if (ch == '/' && cur.size() > 1) {
+            mkdir(cur.c_str(), 0755);
+        }
+    }
+    mkdir(path.c_str(), 0755);
+#endif
+}
+
+std::string resolve_autotune_cache_path() {
+    std::string dir;
+    if (const char* env_dir = std::getenv("ANIMA_AUTOTUNE_CACHE_DIR")) {
+        if (env_dir[0] != '\0') dir = env_dir;
+    }
+#ifdef _WIN32
+    if (dir.empty()) {
+        if (const char* local = std::getenv("LOCALAPPDATA")) {
+            if (local[0] != '\0') dir = std::string(local) + "\\anima-studio\\cache";
+        }
+    }
+    const char sep = '\\';
+#else
+    if (dir.empty()) {
+        if (const char* xdg = std::getenv("XDG_CACHE_HOME")) {
+            if (xdg[0] != '\0') dir = std::string(xdg) + "/anima-studio";
+        } else if (const char* home = std::getenv("HOME")) {
+            if (home[0] != '\0') dir = std::string(home) + "/.cache/anima-studio";
+        }
+    }
+    const char sep = '/';
+#endif
+    if (dir.empty()) return {};
+    ensure_dir_recursive(dir);
+
+    int dev = 0;
+    cudaGetDevice(&dev);
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess) return {};
+    size_t lt_ver = cublasLtGetVersion();
+    size_t ws_mb = WORKSPACE_BYTES / (1024ULL * 1024ULL);
+    char fname[128];
+    std::snprintf(fname, sizeof(fname), "cublaslt_v1_sm%d%d_lt%zu_ws%zu.bin", prop.major, prop.minor, lt_ver, ws_mb);
+    return dir + sep + fname;
+}
+
+void ensure_disk_autotune_loaded(DeviceState& st) {
+    if (st.disk_cache_loaded) return;
+    st.disk_cache_loaded = true;
+    st.autotune_cache_path = resolve_autotune_cache_path();
+    if (st.autotune_cache_path.empty()) return;
+
+    FILE* fp = std::fopen(st.autotune_cache_path.c_str(), "rb");
+    if (!fp) return;
+    LtCacheHeader hdr{};
+    if (std::fread(&hdr, sizeof(hdr), 1, fp) == 1 && hdr.magic == ANIMA_LT_CACHE_MAGIC &&
+        hdr.version == ANIMA_LT_CACHE_VERSION && hdr.algo_bytes == sizeof(cublasLtMatmulAlgo_t)) {
+        LtCacheRecord rec{};
+        while (std::fread(&rec, sizeof(rec), 1, fp) == 1) {
+            st.disk_algo_cache[std::make_tuple(rec.k0, rec.k1, rec.k2, rec.k3, rec.k4, rec.k5)] = rec.algo;
+        }
+    }
+    std::fclose(fp);
+}
+
+void append_disk_autotune_entry(const DeviceState& st, const DeviceState::PlanKey& key,
+                                const cublasLtMatmulAlgo_t& algo) {
+    if (st.autotune_cache_path.empty()) return;
+    FILE* check = std::fopen(st.autotune_cache_path.c_str(), "rb");
+    bool need_hdr = true;
+    if (check) {
+        LtCacheHeader hdr{};
+        if (std::fread(&hdr, sizeof(hdr), 1, check) == 1 && hdr.magic == ANIMA_LT_CACHE_MAGIC &&
+            hdr.version == ANIMA_LT_CACHE_VERSION && hdr.algo_bytes == sizeof(cublasLtMatmulAlgo_t)) {
+            need_hdr = false;
+        }
+        std::fclose(check);
+    }
+    FILE* fp = std::fopen(st.autotune_cache_path.c_str(), need_hdr ? "wb" : "ab");
+    if (!fp) return;
+    if (need_hdr) {
+        LtCacheHeader hdr{ANIMA_LT_CACHE_MAGIC, ANIMA_LT_CACHE_VERSION,
+                          static_cast<uint32_t>(sizeof(cublasLtMatmulAlgo_t)), 0u};
+        std::fwrite(&hdr, sizeof(hdr), 1, fp);
+    }
+    LtCacheRecord rec{std::get<0>(key),
+                      std::get<1>(key),
+                      std::get<2>(key),
+                      std::get<3>(key),
+                      std::get<4>(key),
+                      std::get<5>(key),
+                      algo};
+    std::fwrite(&rec, sizeof(rec), 1, fp);
+    std::fclose(fp);
+}
+
+bool try_load_cached_algo(DeviceState& st, const DeviceState::PlanKey& key, const DeviceState::CachedPlan& plan,
+                          cublasLtMatmulAlgo_t* out_algo) {
+    ensure_disk_autotune_loaded(st);
+    auto disk_it = st.disk_algo_cache.find(key);
+    if (disk_it == st.disk_algo_cache.end()) return false;
+    cublasLtMatmulHeuristicResult_t chk{};
+    if (cublasLtMatmulAlgoCheck(st.handle, plan.op_desc, plan.a_desc, plan.b_desc, plan.c_desc, plan.c_desc,
+                                &disk_it->second, &chk) == CUBLAS_STATUS_SUCCESS &&
+        chk.workspaceSize <= WORKSPACE_BYTES) {
+        *out_algo = disk_it->second;
+        return true;
+    }
+    return false;
+}
+
+void autotune_block_scaled_algo(DeviceState& st, const DeviceState::PlanKey& key, DeviceState::CachedPlan& plan,
+                                const cublasLtMatmulHeuristicResult_t* heuristics, int returned, const void* alpha_ptr,
+                                const void* w_ptr, const void* x_q_ptr, const void* beta_ptr, void* d_out, int M_pad,
+                                int N, int has_beta, cudaStream_t stream) {
+    void* tune_out = d_out;
+    if (has_beta) {
+        if (!st.ensure_y_pad(static_cast<size_t>(M_pad) * N)) return;
+        tune_out = st.y_pad;
+    }
+    cudaEvent_t ev_start = nullptr;
+    cudaEvent_t ev_stop = nullptr;
+    if (cudaEventCreate(&ev_start) != cudaSuccess || cudaEventCreate(&ev_stop) != cudaSuccess) {
+        if (ev_start) cudaEventDestroy(ev_start);
+        if (ev_stop) cudaEventDestroy(ev_stop);
+        return;
+    }
+    float best_ms = 1e30f;
+    int best_idx = 0;
+    for (int i = 0; i < returned; ++i) {
+        if (cublasLtMatmul(st.handle, plan.op_desc, alpha_ptr, w_ptr, plan.a_desc, x_q_ptr, plan.b_desc, beta_ptr,
+                           tune_out, plan.c_desc, tune_out, plan.c_desc, &heuristics[i].algo, st.workspace,
+                           WORKSPACE_BYTES, stream) != CUBLAS_STATUS_SUCCESS) {
+            continue;
+        }
+        cudaEventRecord(ev_start, stream);
+        bool ok = true;
+        for (int rep = 0; rep < 2; ++rep) {
+            if (cublasLtMatmul(st.handle, plan.op_desc, alpha_ptr, w_ptr, plan.a_desc, x_q_ptr, plan.b_desc, beta_ptr,
+                               tune_out, plan.c_desc, tune_out, plan.c_desc, &heuristics[i].algo, st.workspace,
+                               WORKSPACE_BYTES, stream) != CUBLAS_STATUS_SUCCESS) {
+                ok = false;
+                break;
+            }
+        }
+        cudaEventRecord(ev_stop, stream);
+        if (!ok || cudaEventSynchronize(ev_stop) != cudaSuccess) continue;
+        float ms = 0.0f;
+        if (cudaEventElapsedTime(&ms, ev_start, ev_stop) == cudaSuccess && ms < best_ms) {
+            best_ms = ms;
+            best_idx = i;
+        }
+    }
+    plan.algo = heuristics[best_idx].algo;
+    st.disk_algo_cache[key] = plan.algo;
+    append_disk_autotune_entry(st, key, plan.algo);
+    cudaEventDestroy(ev_start);
+    cudaEventDestroy(ev_stop);
+}
+
+} // namespace
+
 DeviceState& anima_bw_get_state() {
     static DeviceState s;
     return s;
@@ -257,51 +448,13 @@ int run_block_scaled_matmul(DeviceState& st, cudaDataType_t ab_type, cublasLtMat
         }
 
         plan.algo = heuristics[0].algo;
+        static const bool no_autotune = (std::getenv("ANIMA_NO_AUTOTUNE") != nullptr);
+        bool disk_hit = !no_autotune && try_load_cached_algo(st, key, plan, &plan.algo);
         cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
         cudaStreamIsCapturing(stream, &cap_status);
-        if (returned > 1 && cap_status == cudaStreamCaptureStatusNone && std::getenv("ANIMA_NO_AUTOTUNE") == nullptr) {
-            void* tune_out = d_out;
-            bool can_tune = true;
-            if (has_beta) {
-                if (st.ensure_y_pad(static_cast<size_t>(M_pad) * N)) {
-                    tune_out = st.y_pad;
-                } else {
-                    can_tune = false;
-                }
-            }
-            cudaEvent_t ev_start = nullptr, ev_stop = nullptr;
-            if (can_tune && cudaEventCreate(&ev_start) == cudaSuccess && cudaEventCreate(&ev_stop) == cudaSuccess) {
-                float best_ms = 1e30f;
-                int best_idx = 0;
-                for (int i = 0; i < returned; ++i) {
-                    cublasStatus_t w_st =
-                        cublasLtMatmul(st.handle, plan.op_desc, alpha_ptr, w_ptr, plan.a_desc, x_q_ptr, plan.b_desc,
-                                       beta_ptr, tune_out, plan.c_desc, tune_out, plan.c_desc, &heuristics[i].algo,
-                                       st.workspace, WORKSPACE_BYTES, stream);
-                    if (w_st != CUBLAS_STATUS_SUCCESS) continue;
-                    cudaEventRecord(ev_start, stream);
-                    bool ok = true;
-                    for (int rep = 0; rep < 2; ++rep) {
-                        if (cublasLtMatmul(st.handle, plan.op_desc, alpha_ptr, w_ptr, plan.a_desc, x_q_ptr, plan.b_desc,
-                                           beta_ptr, tune_out, plan.c_desc, tune_out, plan.c_desc, &heuristics[i].algo,
-                                           st.workspace, WORKSPACE_BYTES, stream) != CUBLAS_STATUS_SUCCESS) {
-                            ok = false;
-                            break;
-                        }
-                    }
-                    cudaEventRecord(ev_stop, stream);
-                    if (!ok) continue;
-                    if (cudaEventSynchronize(ev_stop) != cudaSuccess) continue;
-                    float ms = 0.0f;
-                    if (cudaEventElapsedTime(&ms, ev_start, ev_stop) == cudaSuccess && ms < best_ms) {
-                        best_ms = ms;
-                        best_idx = i;
-                    }
-                }
-                plan.algo = heuristics[best_idx].algo;
-                cudaEventDestroy(ev_start);
-                cudaEventDestroy(ev_stop);
-            }
+        if (!disk_hit && returned > 1 && cap_status == cudaStreamCaptureStatusNone && !no_autotune) {
+            autotune_block_scaled_algo(st, key, plan, heuristics, returned, alpha_ptr, w_ptr, x_q_ptr, beta_ptr, d_out,
+                                       M_pad, N, has_beta, stream);
         }
         it = st.plan_cache.emplace(key, plan).first;
     }

@@ -25,6 +25,7 @@
 #else
 #include <dlfcn.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #endif
 #include <map>
 #include <mutex>
@@ -76,6 +77,7 @@ struct DeviceState {
     TmapEntry tmap_cache[8]{};
     int tmap_next = 0;
 
+    using PlanKey = std::tuple<int, int, int, int, int, int>;
     struct CachedPlan {
         cublasLtMatmulDesc_t op_desc = nullptr;
         cublasLtMatrixLayout_t a_desc = nullptr;
@@ -83,7 +85,10 @@ struct DeviceState {
         cublasLtMatrixLayout_t c_desc = nullptr;
         cublasLtMatmulAlgo_t algo{};
     };
-    std::map<std::tuple<int, int, int, int, int, int>, CachedPlan> plan_cache;
+    std::map<PlanKey, CachedPlan> plan_cache;
+    std::map<PlanKey, cublasLtMatmulAlgo_t> disk_algo_cache;
+    std::string autotune_cache_path;
+    bool disk_cache_loaded = false;
 
     // Per-layer delayed amax buffers for single-pass NVFP4 activation quantization.
     // Keyed by (w_ptr, float_bits(w_scale_2)) so layers sharing ping-pong slab addresses remain distinct.
