@@ -22,6 +22,9 @@ msgstr "All"
 msgid "Amplified Diff"
 msgstr "Amplified Diff"
 
+msgid "Calibration Prompts (one per line):"
+msgstr "Calibration Prompts (one per line):"
+
 msgid "Calibration file:"
 msgstr "Calibration file:"
 
@@ -45,6 +48,12 @@ msgstr "Candidate:"
 
 msgid "Clear"
 msgstr "Clear"
+
+msgid "Copied coefficients"
+msgstr "Copied coefficients"
+
+msgid "Copy Rust Const"
+msgstr "Copy Rust Const"
 
 msgid "Custom path"
 msgstr "Custom path"
@@ -130,6 +139,9 @@ msgstr "LoRAs"
 msgid "Load File"
 msgstr "Load File"
 
+msgid "Load Preview"
+msgstr "Load Preview"
+
 msgid "Loaded image {}"
 msgstr "Loaded image {}"
 
@@ -163,6 +175,9 @@ msgstr "NVFP4 Mixed (Anima)"
 msgid "NVFP4 SVD64 Hybrid"
 msgstr "NVFP4 SVD64 Hybrid"
 
+msgid "Negative:"
+msgstr "Negative:"
+
 msgid "No models found"
 msgstr "No models found"
 
@@ -171,6 +186,9 @@ msgstr "No output images found"
 
 msgid "No preview"
 msgstr "No preview"
+
+msgid "No saved TeaCache profiles"
+msgstr "No saved TeaCache profiles"
 
 msgid "Only blocks.*"
 msgstr "Only blocks.*"
@@ -277,6 +295,15 @@ msgstr "Save JSON"
 msgid "Save JSON Report"
 msgstr "Save JSON Report"
 
+msgid "Save Profile"
+msgstr "Save Profile"
+
+msgid "Saved Profiles ({})"
+msgstr "Saved Profiles ({})"
+
+msgid "Saved profiles are applied automatically by KSampler when teacache_threshold > 0."
+msgstr "Saved profiles are applied automatically by KSampler when teacache_threshold > 0."
+
 msgid "Saved {}"
 msgstr "Saved {}"
 
@@ -295,6 +322,9 @@ msgstr "Skip AdaLN"
 msgid "Sort worst SQNR first"
 msgstr "Sort worst SQNR first"
 
+msgid "Start Calibration"
+msgstr "Start Calibration"
+
 msgid "Start Quantize"
 msgstr "Start Quantize"
 
@@ -306,6 +336,12 @@ msgstr "Submit failed: {}"
 
 msgid "Submitting {}"
 msgstr "Submitting {}"
+
+msgid "TeaCache"
+msgstr "TeaCache"
+
+msgid "TeaCache Calibration"
+msgstr "TeaCache Calibration"
 
 msgid "Text Encoders"
 msgstr "Text Encoders"

@@ -22,6 +22,9 @@ msgstr "全部"
 msgid "Amplified Diff"
 msgstr "放大差异图"
 
+msgid "Calibration Prompts (one per line):"
+msgstr "校准提示词（每行一条）："
+
 msgid "Calibration file:"
 msgstr "校准文件："
 
@@ -45,6 +48,12 @@ msgstr "候选图："
 
 msgid "Clear"
 msgstr "清空"
+
+msgid "Copied coefficients"
+msgstr "已复制系数"
+
+msgid "Copy Rust Const"
+msgstr "复制 Rust 常量"
 
 msgid "Custom path"
 msgstr "自定义路径"
@@ -130,6 +139,9 @@ msgstr "LoRA"
 msgid "Load File"
 msgstr "加载文件"
 
+msgid "Load Preview"
+msgstr "载入预览"
+
 msgid "Loaded image {}"
 msgstr "已加载图片 {}"
 
@@ -163,6 +175,9 @@ msgstr "NVFP4 混合 (Anima)"
 msgid "NVFP4 SVD64 Hybrid"
 msgstr "NVFP4 SVD64 混合"
 
+msgid "Negative:"
+msgstr "负面提示词："
+
 msgid "No models found"
 msgstr "未检测到模型"
 
@@ -171,6 +186,9 @@ msgstr "未找到输出图片"
 
 msgid "No preview"
 msgstr "无预览"
+
+msgid "No saved TeaCache profiles"
+msgstr "暂无已保存的 TeaCache 配置"
 
 msgid "Only blocks.*"
 msgstr "仅量化 blocks.*"
@@ -277,6 +295,15 @@ msgstr "保存 JSON"
 msgid "Save JSON Report"
 msgstr "保存 JSON 报告"
 
+msgid "Save Profile"
+msgstr "保存配置"
+
+msgid "Saved Profiles ({})"
+msgstr "已保存配置 ({})"
+
+msgid "Saved profiles are applied automatically by KSampler when teacache_threshold > 0."
+msgstr "已保存的配置会在 KSampler 设置 teacache_threshold > 0 时自动应用。"
+
 msgid "Saved {}"
 msgstr "已保存 {}"
 
@@ -295,6 +322,9 @@ msgstr "跳过 AdaLN"
 msgid "Sort worst SQNR first"
 msgstr "按最低 SQNR 排序"
 
+msgid "Start Calibration"
+msgstr "开始校准"
+
 msgid "Start Quantize"
 msgstr "开始量化"
 
@@ -306,6 +336,12 @@ msgstr "提交失败：{}"
 
 msgid "Submitting {}"
 msgstr "正在提交 {}"
+
+msgid "TeaCache"
+msgstr "TeaCache"
+
+msgid "TeaCache Calibration"
+msgstr "TeaCache 校准"
 
 msgid "Text Encoders"
 msgstr "文本编码器"

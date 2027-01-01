@@ -4,6 +4,7 @@ mod cuda_graph;
 mod fbcache_graph;
 mod solvers;
 mod teacache;
+mod teacache_calib;
 #[cfg(feature = "cuda")]
 mod teacache_graph;
 
@@ -12,6 +13,7 @@ pub use solvers::{
     integrate_flow_matching_masked, integrate_flow_matching_with_seed,
 };
 pub use teacache::{ANIMA_2B_TEACACHE_COEFFS, ANIMA_29B_TEACACHE_COEFFS, TeaCacheConfig};
+pub use teacache_calib::*;
 
 use anima_core::ConditioningEntry;
 use anyhow::{Result, bail};

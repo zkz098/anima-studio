@@ -212,7 +212,7 @@ pub fn build_default_registry_with_pool(
     });
 
     reg.register(LoadVaeNode {
-        models_dir,
+        models_dir: models_dir.clone(),
         device: device.clone(),
         dtype,
         pool: Arc::clone(&pool),
@@ -327,6 +327,7 @@ pub fn build_default_registry_with_pool(
     });
 
     reg.register(KSamplerNode {
+        models_dir,
         device,
         dtype,
         pool,

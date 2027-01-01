@@ -1,10 +1,12 @@
 mod app;
+mod app_helpers;
 mod fonts;
 mod gallery_panel;
 mod graph;
 mod i18n;
 mod quality_panel;
 mod quant_panel;
+mod teacache_panel;
 mod viewer;
 mod widgets;
 mod worker;

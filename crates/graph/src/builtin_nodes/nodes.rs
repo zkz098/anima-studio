@@ -339,6 +339,7 @@ impl NodeExecutor for EmptyLatentImageNode {
 
 pub(super) struct KSamplerNode {
     pub(super) schema: NodeSchema,
+    pub(super) models_dir: PathBuf,
     pub(super) device: Device,
     pub(super) dtype: DType,
     pub(super) pool: Arc<ModelPool>,
@@ -399,7 +400,17 @@ impl NodeExecutor for KSamplerNode {
         let dit_guard = dit_lock.read().unwrap_or_else(|e| e.into_inner());
         let dit = &*dit_guard;
         let latent_fmt = anima_models::common::Wan21LatentFormat::default();
-        let base_opts = parse_base_sampler_opts(params, lw * 8, lh * 8, dit.total_block_count());
+        let custom_teacache = anima_models::anima::lookup_teacache_coeffs(
+            &self.models_dir,
+            std::path::Path::new(model_path),
+        );
+        let base_opts = parse_base_sampler_opts(
+            params,
+            lw * 8,
+            lh * 8,
+            dit.total_block_count(),
+            custom_teacache,
+        );
         let use_init = base_opts.denoise < 1.0 - 1e-6 || latent_in.noise_mask.is_some();
 
         // Offload CPU RGB conversion + JPEG encoding to a bounded worker thread so
@@ -481,6 +492,7 @@ fn parse_base_sampler_opts(
     width: usize,
     height: usize,
     num_blocks: usize,
+    custom_teacache_coeffs: Option<[f32; 5]>,
 ) -> SamplerOptions {
     let steps = params.get("steps").and_then(|v| v.as_u64()).unwrap_or(24) as usize;
     let cfg = params.get("cfg").and_then(|v| v.as_f64()).unwrap_or(4.5) as f32;
@@ -518,8 +530,10 @@ fn parse_base_sampler_opts(
         .get("teacache_threshold")
         .and_then(|v| v.as_f64())
         .unwrap_or(0.0) as f32;
-    let teacache = (teacache_threshold > 0.0)
-        .then(|| TeaCacheConfig::for_num_blocks(teacache_threshold, num_blocks));
+    let teacache = (teacache_threshold > 0.0).then(|| match custom_teacache_coeffs {
+        Some(coeffs) => TeaCacheConfig::with_coefficients(teacache_threshold, coeffs),
+        None => TeaCacheConfig::for_num_blocks(teacache_threshold, num_blocks),
+    });
     SamplerOptions {
         width,
         height,
