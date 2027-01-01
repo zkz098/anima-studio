@@ -69,6 +69,7 @@ pub struct AnimaDesktopApp {
     run_states: HashMap<String, NodeRunState>,
     progress: HashMap<String, NodeProgress>,
     previews: HashMap<String, TextureHandle>,
+    node_sizes: HashMap<String, egui::Vec2>,
     status_text: String,
     is_running: bool,
     pending_jobs: usize,
@@ -133,6 +134,7 @@ impl AnimaDesktopApp {
             run_states: HashMap::new(),
             progress: HashMap::new(),
             previews: HashMap::new(),
+            node_sizes: HashMap::new(),
             status_text,
             is_running: false,
             pending_jobs: 0,
@@ -286,6 +288,7 @@ impl AnimaDesktopApp {
         self.run_states.clear();
         self.progress.clear();
         self.previews.clear();
+        self.node_sizes.clear();
         self.status_text = tr("Workflow reset", self.lang).to_string();
     }
 
@@ -319,6 +322,7 @@ impl AnimaDesktopApp {
         self.snarl = workflow_to_snarl(workflow, &self.schema_map);
         self.run_states.clear();
         self.progress.clear();
+        self.node_sizes.clear();
         self.active_tab = WorkspaceTab::Workflow;
         self.status_text = tr_fmt("Loaded {}", self.lang, &[&label]);
     }
@@ -737,6 +741,8 @@ impl eframe::App for AnimaDesktopApp {
                         run_states: &self.run_states,
                         progress: &self.progress,
                         previews: &self.previews,
+                        node_sizes: &mut self.node_sizes,
+                        output_max_y: HashMap::new(),
                         next_node_seq: &mut self.next_node_seq,
                         lang: self.lang,
                     };

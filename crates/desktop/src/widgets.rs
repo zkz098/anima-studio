@@ -7,28 +7,56 @@ use serde_json::json;
 use crate::graph::UiNode;
 use crate::i18n::{Language, tr};
 
-const WIDGET_WIDTH: f32 = 210.0;
+pub const DEFAULT_WIDGET_WIDTH: f32 = 210.0;
+pub const MIN_NODE_WIDTH: f32 = 180.0;
+pub const MAX_NODE_WIDTH: f32 = 960.0;
+pub const MIN_EXTRA_HEIGHT: f32 = 0.0;
+pub const MAX_EXTRA_HEIGHT: f32 = 720.0;
 
-pub fn render_widget(ui: &mut Ui, node: &mut UiNode, port: &PortSchema, lang: Language) {
+pub fn clamp_node_size(size: egui::Vec2) -> egui::Vec2 {
+    egui::Vec2::new(
+        size.x.clamp(MIN_NODE_WIDTH, MAX_NODE_WIDTH),
+        size.y.clamp(MIN_EXTRA_HEIGHT, MAX_EXTRA_HEIGHT),
+    )
+}
+
+pub fn render_widget(
+    ui: &mut Ui,
+    node: &mut UiNode,
+    port: &PortSchema,
+    widget_width: f32,
+    extra_height: f32,
+    lang: Language,
+) {
     let Some(widget) = &port.widget else {
         return;
     };
+    let width = widget_width.clamp(MIN_NODE_WIDTH, MAX_NODE_WIDTH);
+    let extra_h = extra_height.clamp(MIN_EXTRA_HEIGHT, MAX_EXTRA_HEIGHT);
     let name = port.name.as_str();
     match widget {
         WidgetConfig::Combo { options, default } => {
-            render_combo(ui, node, name, options, default);
+            render_combo(ui, node, name, options, default, width);
         }
         WidgetConfig::MultilineText {
             default,
             placeholder,
         } => {
-            render_multiline(ui, node, name, default, placeholder.as_deref());
+            render_multiline(
+                ui,
+                node,
+                name,
+                default,
+                placeholder.as_deref(),
+                width,
+                extra_h,
+            );
         }
         WidgetConfig::Text {
             default,
             placeholder,
         } => {
-            render_text(ui, node, name, default, placeholder.as_deref(), lang);
+            render_text(ui, node, name, default, placeholder.as_deref(), width, lang);
         }
         WidgetConfig::IntSlider {
             min,
@@ -36,7 +64,7 @@ pub fn render_widget(ui: &mut Ui, node: &mut UiNode, port: &PortSchema, lang: La
             step,
             default,
         } => {
-            render_int_slider(ui, node, name, *min, *max, *step, *default);
+            render_int_slider(ui, node, name, *min, *max, *step, *default, width);
         }
         WidgetConfig::FloatSlider {
             min,
@@ -44,7 +72,7 @@ pub fn render_widget(ui: &mut Ui, node: &mut UiNode, port: &PortSchema, lang: La
             step,
             default,
         } => {
-            render_float_slider(ui, node, name, *min, *max, *step, *default);
+            render_float_slider(ui, node, name, *min, *max, *step, *default, width);
         }
         WidgetConfig::Seed { default } => {
             render_seed(ui, node, name, *default, lang);
@@ -55,7 +83,14 @@ pub fn render_widget(ui: &mut Ui, node: &mut UiNode, port: &PortSchema, lang: La
     }
 }
 
-fn render_combo(ui: &mut Ui, node: &mut UiNode, name: &str, options: &[String], default: &str) {
+fn render_combo(
+    ui: &mut Ui,
+    node: &mut UiNode,
+    name: &str,
+    options: &[String],
+    default: &str,
+    widget_width: f32,
+) {
     let mut current = node
         .params
         .get(name)
@@ -68,7 +103,8 @@ fn render_combo(ui: &mut Ui, node: &mut UiNode, name: &str, options: &[String], 
         ui.label(name);
         let mut changed = false;
         egui::ComboBox::from_id_salt(salt)
-            .width(WIDGET_WIDTH)
+            .width(widget_width)
+            .truncate()
             .selected_text(current.clone())
             .show_ui(ui, |ui| {
                 if options.is_empty() {
@@ -101,6 +137,8 @@ fn render_multiline(
     name: &str,
     default: &str,
     placeholder: Option<&str>,
+    widget_width: f32,
+    extra_height: f32,
 ) {
     let mut text = node
         .params
@@ -114,9 +152,11 @@ fn render_multiline(
         let mut changed = false;
         ui.horizontal(|ui| {
             ui.add_space(4.0);
+            let min_h = (64.0 + extra_height).clamp(56.0, 640.0);
             let mut edit = egui::TextEdit::multiline(&mut text)
                 .desired_rows(3)
-                .desired_width(WIDGET_WIDTH);
+                .desired_width(widget_width)
+                .min_size(egui::Vec2::new(widget_width, min_h));
             if let Some(hint) = placeholder {
                 edit = edit.hint_text(hint);
             }
@@ -134,6 +174,7 @@ fn render_text(
     name: &str,
     default: &str,
     placeholder: Option<&str>,
+    widget_width: f32,
     lang: Language,
 ) {
     let mut text = node
@@ -148,9 +189,9 @@ fn render_text(
         let mut changed = false;
         let is_image_path = name == "image_path";
         let width = if is_image_path {
-            WIDGET_WIDTH - 58.0
+            (widget_width - 58.0).max(100.0)
         } else {
-            WIDGET_WIDTH
+            widget_width
         };
         ui.horizontal(|ui| {
             ui.add_space(4.0);
@@ -174,6 +215,7 @@ fn render_text(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_int_slider(
     ui: &mut Ui,
     node: &mut UiNode,
@@ -182,6 +224,7 @@ fn render_int_slider(
     max: i64,
     step: i64,
     default: i64,
+    widget_width: f32,
 ) {
     let mut val = node
         .params
@@ -190,6 +233,7 @@ fn render_int_slider(
         .unwrap_or(default);
 
     ui.vertical(|ui| {
+        ui.spacing_mut().slider_width = (widget_width - 68.0).max(80.0);
         ui.label(name);
         let mut slider = egui::Slider::new(&mut val, min..=max);
         if step > 0 {
@@ -201,6 +245,7 @@ fn render_int_slider(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_float_slider(
     ui: &mut Ui,
     node: &mut UiNode,
@@ -209,6 +254,7 @@ fn render_float_slider(
     max: f64,
     step: f64,
     default: f64,
+    widget_width: f32,
 ) {
     let mut val = node
         .params
@@ -217,6 +263,7 @@ fn render_float_slider(
         .unwrap_or(default);
 
     ui.vertical(|ui| {
+        ui.spacing_mut().slider_width = (widget_width - 68.0).max(80.0);
         ui.label(name);
         let mut slider = egui::Slider::new(&mut val, min..=max);
         if step > 0.0 {
@@ -325,5 +372,21 @@ mod tests {
     fn decode_invalid_data_url_returns_none() {
         assert!(decode_data_url_to_color_image("not-a-data-url").is_none());
         assert!(decode_data_url_to_color_image("data:image/png;base64,%%%").is_none());
+    }
+
+    #[test]
+    fn clamp_node_size_bounds_width_and_height() {
+        assert_eq!(
+            clamp_node_size(egui::Vec2::new(10.0, -50.0)),
+            egui::Vec2::new(MIN_NODE_WIDTH, MIN_EXTRA_HEIGHT)
+        );
+        assert_eq!(
+            clamp_node_size(egui::Vec2::new(5000.0, 2000.0)),
+            egui::Vec2::new(MAX_NODE_WIDTH, MAX_EXTRA_HEIGHT)
+        );
+        assert_eq!(
+            clamp_node_size(egui::Vec2::new(320.0, 120.0)),
+            egui::Vec2::new(320.0, 120.0)
+        );
     }
 }
