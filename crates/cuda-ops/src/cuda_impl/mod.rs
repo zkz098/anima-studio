@@ -4,6 +4,7 @@ mod cutile_aot;
 #[cfg(feature = "cutile")]
 mod cutile_ext;
 mod cutile_fa_aot;
+mod cutile_fa_cubins;
 #[cfg(feature = "cutile")]
 mod cutile_poc;
 mod ffi;

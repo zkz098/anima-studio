@@ -10,37 +10,15 @@ use candle_core::{
 use half::bf16;
 
 use super::bf16_ptr;
+use super::cutile_fa_cubins::{FaArch, FaLayout, lookup_cubin};
 
 const AOT_BM: usize = 64;
 const AOT_BN: usize = 64;
 
-const BSHD_D64_C0_E0: &[u8] = include_bytes!("../../cubins/sm_120/bshd_d64_c0_e0.cubin");
-const BSHD_D64_C0_E1: &[u8] = include_bytes!("../../cubins/sm_120/bshd_d64_c0_e1.cubin");
-const BSHD_D64_C1_E0: &[u8] = include_bytes!("../../cubins/sm_120/bshd_d64_c1_e0.cubin");
-const BSHD_D64_C1_E1: &[u8] = include_bytes!("../../cubins/sm_120/bshd_d64_c1_e1.cubin");
-const BSHD_D128_C0_E0: &[u8] = include_bytes!("../../cubins/sm_120/bshd_d128_c0_e0.cubin");
-const BSHD_D128_C0_E1: &[u8] = include_bytes!("../../cubins/sm_120/bshd_d128_c0_e1.cubin");
-const BSHD_D128_C1_E0: &[u8] = include_bytes!("../../cubins/sm_120/bshd_d128_c1_e0.cubin");
-const BSHD_D128_C1_E1: &[u8] = include_bytes!("../../cubins/sm_120/bshd_d128_c1_e1.cubin");
-
-const BHSD_D64_C0_E0: &[u8] = include_bytes!("../../cubins/sm_120/bhsd_d64_c0_e0.cubin");
-const BHSD_D64_C0_E1: &[u8] = include_bytes!("../../cubins/sm_120/bhsd_d64_c0_e1.cubin");
-const BHSD_D64_C1_E0: &[u8] = include_bytes!("../../cubins/sm_120/bhsd_d64_c1_e0.cubin");
-const BHSD_D64_C1_E1: &[u8] = include_bytes!("../../cubins/sm_120/bhsd_d64_c1_e1.cubin");
-const BHSD_D128_C0_E0: &[u8] = include_bytes!("../../cubins/sm_120/bhsd_d128_c0_e0.cubin");
-const BHSD_D128_C0_E1: &[u8] = include_bytes!("../../cubins/sm_120/bhsd_d128_c0_e1.cubin");
-const BHSD_D128_C1_E0: &[u8] = include_bytes!("../../cubins/sm_120/bhsd_d128_c1_e0.cubin");
-const BHSD_D128_C1_E1: &[u8] = include_bytes!("../../cubins/sm_120/bhsd_d128_c1_e1.cubin");
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum FaLayout {
-    Bshd,
-    Bhsd,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct KernelKey {
     device_ordinal: usize,
+    arch: FaArch,
     layout: FaLayout,
     d: usize,
     is_causal: bool,
@@ -56,38 +34,6 @@ struct LoadedKernel {
 // callers always bind the device context before launching via `cuLaunchKernel`.
 unsafe impl Send for LoadedKernel {}
 
-fn lookup_cubin(
-    layout: FaLayout,
-    d: usize,
-    is_causal: bool,
-    even_k: bool,
-) -> Result<(&'static [u8], &'static str)> {
-    let bytes = match (layout, d, is_causal, even_k) {
-        (FaLayout::Bshd, 64, false, false) => BSHD_D64_C0_E0,
-        (FaLayout::Bshd, 64, false, true) => BSHD_D64_C0_E1,
-        (FaLayout::Bshd, 64, true, false) => BSHD_D64_C1_E0,
-        (FaLayout::Bshd, 64, true, true) => BSHD_D64_C1_E1,
-        (FaLayout::Bshd, 128, false, false) => BSHD_D128_C0_E0,
-        (FaLayout::Bshd, 128, false, true) => BSHD_D128_C0_E1,
-        (FaLayout::Bshd, 128, true, false) => BSHD_D128_C1_E0,
-        (FaLayout::Bshd, 128, true, true) => BSHD_D128_C1_E1,
-        (FaLayout::Bhsd, 64, false, false) => BHSD_D64_C0_E0,
-        (FaLayout::Bhsd, 64, false, true) => BHSD_D64_C0_E1,
-        (FaLayout::Bhsd, 64, true, false) => BHSD_D64_C1_E0,
-        (FaLayout::Bhsd, 64, true, true) => BHSD_D64_C1_E1,
-        (FaLayout::Bhsd, 128, false, false) => BHSD_D128_C0_E0,
-        (FaLayout::Bhsd, 128, false, true) => BHSD_D128_C0_E1,
-        (FaLayout::Bhsd, 128, true, false) => BHSD_D128_C1_E0,
-        (FaLayout::Bhsd, 128, true, true) => BHSD_D128_C1_E1,
-        _ => bail!("cutile_fa_aot unsupported specialization: layout={layout:?} D={d}"),
-    };
-    let entry = match layout {
-        FaLayout::Bshd => "fmha_bshd_bf16_entry",
-        FaLayout::Bhsd => "fmha_bhsd_bf16_entry",
-    };
-    Ok((bytes, entry))
-}
-
 fn get_or_load_kernel(stream: &CudaStream, key: KernelKey) -> Result<sys::CUfunction> {
     static CACHE: OnceLock<Mutex<HashMap<KernelKey, LoadedKernel>>> = OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
@@ -96,12 +42,12 @@ fn get_or_load_kernel(stream: &CudaStream, key: KernelKey) -> Result<sys::CUfunc
         return Ok(loaded.func);
     }
 
-    let (cubin, entry_name) = lookup_cubin(key.layout, key.d, key.is_causal, key.even_k)?;
+    let (cubin, entry_name) = lookup_cubin(key.arch, key.layout, key.d, key.is_causal, key.even_k)?;
     stream
         .context()
         .bind_to_thread()
         .map_err(|e| candle_core::Error::Msg(format!("cutile_fa_aot bind_to_thread: {e}")))?;
-    // SAFETY: `cubin` is an embedded, complete ELF cubin image produced by `tileiras` for sm_120.
+    // SAFETY: `cubin` is an embedded, complete ELF cubin image produced by `tileiras` for this SM.
     let module = unsafe { result::module::load_data(cubin.as_ptr().cast::<c_void>()) }
         .map_err(|e| candle_core::Error::Msg(format!("cutile_fa_aot load_data: {e}")))?;
     let cname = CString::new(entry_name)
@@ -119,6 +65,19 @@ fn get_or_load_kernel(stream: &CudaStream, key: KernelKey) -> Result<sys::CUfunc
     Ok(func)
 }
 
+fn stream_arch(stream: &CudaStream) -> Result<FaArch> {
+    let cc = stream
+        .context()
+        .compute_capability()
+        .map_err(|e| candle_core::Error::Msg(format!("compute_capability failed: {e}")))?;
+    FaArch::from_cc(cc).ok_or_else(|| {
+        candle_core::Error::Msg(format!(
+            "cutile_fa_aot has no embedded cubin for sm_{}{}",
+            cc.0, cc.1
+        ))
+    })
+}
+
 pub fn cutile_fa_aot_supported(dev: &Device) -> bool {
     let Ok(cuda_dev) = dev.as_cuda_device() else {
         return false;
@@ -127,7 +86,7 @@ pub fn cutile_fa_aot_supported(dev: &Device) -> bool {
         .cuda_stream()
         .context()
         .compute_capability()
-        .is_ok_and(|cc| cc == (12, 0))
+        .is_ok_and(|cc| FaArch::from_cc(cc).is_some())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -149,6 +108,7 @@ fn launch_bshd_common(
 ) -> Result<()> {
     let key = KernelKey {
         device_ordinal: stream.context().ordinal(),
+        arch: stream_arch(stream)?,
         layout: FaLayout::Bshd,
         d,
         is_causal,
@@ -259,6 +219,7 @@ fn launch_bhsd_common(
 ) -> Result<()> {
     let key = KernelKey {
         device_ordinal: stream.context().ordinal(),
+        arch: stream_arch(stream)?,
         layout: FaLayout::Bhsd,
         d,
         is_causal,
