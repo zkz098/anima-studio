@@ -94,13 +94,13 @@ pub fn cutile_fa_aot_bshd_strided_v_bf16(
 
 #[cfg(feature = "cutile")]
 pub use cuda_impl::{
-    AotFmhaBshdModule, compile_fmha_bhsd_aot_cubin, compile_fmha_bshd_aot_cubin,
-    cutile_flash_attn_bf16, cutile_flash_attn_bf16_into, cutile_flash_attn_bf16_tuned_into,
-    cutile_flash_attn_bshd_bf16, cutile_flash_attn_bshd_bf16_into,
-    cutile_flash_attn_bshd_strided_v_bf16, cutile_flash_attn_bshd_strided_v_bf16_into,
-    cutile_rmsnorm_bf16, cutile_rmsnorm_bf16_into, cutile_rmsnorm_bf16_tuned_into,
-    cutile_vae_attn_d384_qkv_bf16, cutile_vae_attn_d384_qkv_bf16_into,
-    cutile_vae_attn_d384_qkv_bf16_tuned_into,
+    AotFmhaBshdModule, compile_fmha_bhsd_aot_cubin, compile_fmha_bhsd_aot_cubin_for_host,
+    compile_fmha_bshd_aot_cubin, compile_fmha_bshd_aot_cubin_for_host, cutile_flash_attn_bf16,
+    cutile_flash_attn_bf16_into, cutile_flash_attn_bf16_tuned_into, cutile_flash_attn_bshd_bf16,
+    cutile_flash_attn_bshd_bf16_into, cutile_flash_attn_bshd_strided_v_bf16,
+    cutile_flash_attn_bshd_strided_v_bf16_into, cutile_rmsnorm_bf16, cutile_rmsnorm_bf16_into,
+    cutile_rmsnorm_bf16_tuned_into, cutile_vae_attn_d384_qkv_bf16,
+    cutile_vae_attn_d384_qkv_bf16_into, cutile_vae_attn_d384_qkv_bf16_tuned_into,
 };
 
 pub fn clear_nvfp4_delayed_amax_cache() {

@@ -1,5 +1,8 @@
 use std::ffi::c_void;
+use std::path::PathBuf;
+use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use candle_core::{Device, Result, Storage, Tensor, bail};
 use cutile::compile_api::KernelCompiler;
@@ -9,7 +12,6 @@ use cutile::cuda_core::{
     Context as CutileContext, Function as CutileFunction, LaunchConfig, Module as CutileModule,
     Stream as CutileStream,
 };
-use cutile::cutile_compiler::cuda_tile_runtime_utils::{TileirasOptions, run_tileiras};
 use cutile::cutile_compiler::specialization::DivHint;
 
 use super::bf16_ptr;
@@ -128,9 +130,90 @@ pub(super) mod cutile_bhsd_aot_kernels {
     }
 }
 
-/// Offline-compiles `fmha_bshd_bf16` to a raw `.cubin` for embedding via `include_bytes!`.
+fn find_tileiras_binary() -> PathBuf {
+    let exe_name = if cfg!(windows) {
+        "tileiras.exe"
+    } else {
+        "tileiras"
+    };
+    for env_key in ["CUDA_TOOLKIT_PATH", "CUDA_HOME", "CUDA_PATH"] {
+        if let Ok(root) = std::env::var(env_key) {
+            let candidate = PathBuf::from(root).join("bin").join(exe_name);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    let default_unix = PathBuf::from("/usr/local/cuda/bin").join(exe_name);
+    if default_unix.is_file() {
+        return default_unix;
+    }
+    PathBuf::from(exe_name)
+}
+
+fn run_tileiras_for_host(
+    bytecode: &[u8],
+    target_sm: &str,
+    host_os: &str,
+    host_arch: &str,
+    opt_level: u32,
+) -> Result<Vec<u8>> {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+    let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+    let stem = format!("anima_tileir_{}_{seq}", std::process::id());
+    let bc_path = std::env::temp_dir().join(format!("{stem}.bc"));
+    let cubin_path = std::env::temp_dir().join(format!("{stem}.cubin"));
+
+    std::fs::write(&bc_path, bytecode)
+        .map_err(|e| candle_core::Error::Msg(format!("AOT write bytecode failed: {e}")))?;
+
+    let tileiras = find_tileiras_binary();
+    let opt_str = opt_level.to_string();
+    let output = Command::new(&tileiras)
+        .args([
+            "--gpu-name",
+            target_sm,
+            "--host-os",
+            host_os,
+            "--host-arch",
+            host_arch,
+            "--opt-level",
+            &opt_str,
+            "-o",
+        ])
+        .arg(&cubin_path)
+        .arg(&bc_path)
+        .output();
+
+    let _ = std::fs::remove_file(&bc_path);
+    let output = match output {
+        Ok(out) => out,
+        Err(e) => {
+            let _ = std::fs::remove_file(&cubin_path);
+            bail!(
+                "AOT tileiras launch failed ({}): {e}",
+                tileiras.to_string_lossy()
+            );
+        }
+    };
+    if !output.status.success() {
+        let _ = std::fs::remove_file(&cubin_path);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        bail!(
+            "AOT tileiras ({host_os}/{host_arch}/{target_sm}) failed ({}): {stderr}{stdout}",
+            output.status
+        );
+    }
+    let cubin = std::fs::read(&cubin_path);
+    let _ = std::fs::remove_file(&cubin_path);
+    cubin.map_err(|e| candle_core::Error::Msg(format!("AOT read cubin failed: {e}")))
+}
+
+/// Offline-compiles `fmha_bshd_bf16` to a raw `.cubin` for a specified host OS/arch.
 /// Uses dynamic BSHD strides (last dim contiguous = 1) and 16-byte aligned pointers.
-pub fn compile_fmha_bshd_aot_cubin(
+#[allow(clippy::too_many_arguments)]
+pub fn compile_fmha_bshd_aot_cubin_for_host(
     bm: usize,
     bn: usize,
     d: usize,
@@ -138,9 +221,10 @@ pub fn compile_fmha_bshd_aot_cubin(
     even_k: bool,
     occupancy: Option<i32>,
     target_sm: &str,
+    host_os: &str,
+    host_arch: &str,
 ) -> Result<Vec<u8>> {
     let opts = build_compile_options(occupancy);
-    let tileiras_opts = TileirasOptions::from_compile_options(&opts);
     let generics = vec![
         bm.to_string(),
         bn.to_string(),
@@ -173,13 +257,11 @@ pub fn compile_fmha_bshd_aot_cubin(
     let bytecode = artifacts
         .bytecode()
         .map_err(|e| candle_core::Error::Msg(format!("AOT bytecode failed: {e}")))?;
-    run_tileiras(&bytecode, target_sm, &tileiras_opts)
-        .map_err(|e| candle_core::Error::Msg(format!("AOT tileiras failed: {e}")))
+    run_tileiras_for_host(&bytecode, target_sm, host_os, host_arch, 3)
 }
 
-/// Offline-compiles `fmha_bhsd_bf16` to a raw `.cubin` for embedding via `include_bytes!`.
-/// Uses contiguous BHSD strides and 16-byte aligned pointers.
-pub fn compile_fmha_bhsd_aot_cubin(
+/// Offline-compiles `fmha_bshd_bf16` to a raw Linux x86_64 `.cubin` for embedding.
+pub fn compile_fmha_bshd_aot_cubin(
     bm: usize,
     bn: usize,
     d: usize,
@@ -188,8 +270,26 @@ pub fn compile_fmha_bhsd_aot_cubin(
     occupancy: Option<i32>,
     target_sm: &str,
 ) -> Result<Vec<u8>> {
+    compile_fmha_bshd_aot_cubin_for_host(
+        bm, bn, d, is_causal, even_k, occupancy, target_sm, "linux", "x86_64",
+    )
+}
+
+/// Offline-compiles `fmha_bhsd_bf16` to a raw `.cubin` for a specified host OS/arch.
+/// Uses contiguous BHSD strides and 16-byte aligned pointers.
+#[allow(clippy::too_many_arguments)]
+pub fn compile_fmha_bhsd_aot_cubin_for_host(
+    bm: usize,
+    bn: usize,
+    d: usize,
+    is_causal: bool,
+    even_k: bool,
+    occupancy: Option<i32>,
+    target_sm: &str,
+    host_os: &str,
+    host_arch: &str,
+) -> Result<Vec<u8>> {
     let opts = build_compile_options(occupancy);
-    let tileiras_opts = TileirasOptions::from_compile_options(&opts);
     let generics = vec![
         bm.to_string(),
         bn.to_string(),
@@ -222,8 +322,22 @@ pub fn compile_fmha_bhsd_aot_cubin(
     let bytecode = artifacts
         .bytecode()
         .map_err(|e| candle_core::Error::Msg(format!("AOT BHSD bytecode failed: {e}")))?;
-    run_tileiras(&bytecode, target_sm, &tileiras_opts)
-        .map_err(|e| candle_core::Error::Msg(format!("AOT BHSD tileiras failed: {e}")))
+    run_tileiras_for_host(&bytecode, target_sm, host_os, host_arch, 3)
+}
+
+/// Offline-compiles `fmha_bhsd_bf16` to a raw Linux x86_64 `.cubin` for embedding.
+pub fn compile_fmha_bhsd_aot_cubin(
+    bm: usize,
+    bn: usize,
+    d: usize,
+    is_causal: bool,
+    even_k: bool,
+    occupancy: Option<i32>,
+    target_sm: &str,
+) -> Result<Vec<u8>> {
+    compile_fmha_bhsd_aot_cubin_for_host(
+        bm, bn, d, is_causal, even_k, occupancy, target_sm, "linux", "x86_64",
+    )
 }
 
 /// Pre-loaded `.cubin` module executed via CUDA driver API with zero `tileiras` / JIT dependency.

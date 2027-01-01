@@ -79,25 +79,14 @@ fn stream_arch(stream: &CudaStream) -> Result<FaArch> {
 }
 
 pub fn cutile_fa_aot_supported(dev: &Device) -> bool {
-    // Embedded Tile IR `.cubin`s are built on Linux and contain ELF64 `.nv.host` callbacks
-    // incompatible with Windows x64 `nvcuda.dll` (Win64 PE/COFF ABI). Fall back to native
-    // CUDA kernels (Sage2++ / WMMA FlashAttention) on Windows.
-    #[cfg(target_os = "windows")]
-    {
-        let _ = dev;
-        false
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let Ok(cuda_dev) = dev.as_cuda_device() else {
-            return false;
-        };
-        cuda_dev
-            .cuda_stream()
-            .context()
-            .compute_capability()
-            .is_ok_and(|cc| FaArch::from_cc(cc).is_some())
-    }
+    let Ok(cuda_dev) = dev.as_cuda_device() else {
+        return false;
+    };
+    cuda_dev
+        .cuda_stream()
+        .context()
+        .compute_capability()
+        .is_ok_and(|cc| FaArch::from_cc(cc).is_some())
 }
 
 #[allow(clippy::too_many_arguments)]
