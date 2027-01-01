@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use anima_core::{WORKFLOW_PNG_KEY, WorkflowGraph, extract_png_text_chunk};
+use anima_core::{WorkflowGraph, extract_workflow_from_image_bytes};
 use anyhow::{Context, Result, bail};
 
 pub enum DroppedAction {
@@ -30,27 +30,33 @@ pub fn load_workflow_json(path: &Path) -> Result<WorkflowGraph> {
     Ok(wf)
 }
 
-pub fn load_workflow_from_png(path: &Path) -> Result<WorkflowGraph> {
+pub fn load_workflow_from_image(path: &Path) -> Result<WorkflowGraph> {
     let bytes =
-        std::fs::read(path).with_context(|| format!("failed to read PNG {}", path.display()))?;
-    let json = extract_png_text_chunk(&bytes, WORKFLOW_PNG_KEY)
-        .ok_or_else(|| anyhow::anyhow!("PNG does not contain embedded Anima workflow metadata"))?;
+        std::fs::read(path).with_context(|| format!("failed to read image {}", path.display()))?;
+    let json = extract_workflow_from_image_bytes(&bytes).ok_or_else(|| {
+        anyhow::anyhow!("image does not contain embedded Anima workflow metadata")
+    })?;
     let wf: WorkflowGraph = serde_json::from_str(&json)
         .with_context(|| format!("invalid embedded workflow JSON in {}", path.display()))?;
     Ok(wf)
 }
 
+#[cfg(test)]
+pub fn load_workflow_from_png(path: &Path) -> Result<WorkflowGraph> {
+    load_workflow_from_image(path)
+}
+
 pub fn has_embedded_workflow(path: &Path) -> bool {
-    let is_png = path
+    let supports_meta = path
         .extension()
         .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("png"));
-    if !is_png {
+        .is_some_and(|e| e.eq_ignore_ascii_case("png") || e.eq_ignore_ascii_case("webp"));
+    if !supports_meta {
         return false;
     }
     std::fs::read(path)
         .ok()
-        .and_then(|bytes| extract_png_text_chunk(&bytes, WORKFLOW_PNG_KEY))
+        .and_then(|bytes| extract_workflow_from_image_bytes(&bytes))
         .is_some()
 }
 
@@ -99,11 +105,11 @@ pub fn inspect_dropped_file(path: &Path) -> Result<DroppedAction> {
             load_workflow_json(path)?,
             label,
         )),
-        "png" => match load_workflow_from_png(path) {
+        "png" | "webp" => match load_workflow_from_image(path) {
             Ok(wf) => Ok(DroppedAction::LoadWorkflow(wf, label)),
             Err(_) => Ok(DroppedAction::LoadImagePath(path.to_path_buf())),
         },
-        "jpg" | "jpeg" | "webp" => Ok(DroppedAction::LoadImagePath(path.to_path_buf())),
+        "jpg" | "jpeg" => Ok(DroppedAction::LoadImagePath(path.to_path_buf())),
         other => bail!("unsupported dropped file type: .{other}"),
     }
 }
@@ -111,7 +117,7 @@ pub fn inspect_dropped_file(path: &Path) -> Result<DroppedAction> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use anima_core::{NodeInstance, embed_png_text_chunk};
+    use anima_core::{NodeInstance, WORKFLOW_PNG_KEY, embed_png_text_chunk, embed_webp_text_chunk};
     use image::{ImageFormat, RgbImage};
     use std::collections::HashMap;
     use std::io::Cursor;
@@ -163,6 +169,28 @@ mod tests {
         assert!(!has_embedded_workflow(&plain_png));
         assert!(matches!(
             inspect_dropped_file(&plain_png)?,
+            DroppedAction::LoadImagePath(_)
+        ));
+
+        let mut raw_webp = Cursor::new(Vec::new());
+        rgb.write_to(&mut raw_webp, ImageFormat::WebP)?;
+        let tagged_webp =
+            embed_webp_text_chunk(&raw_webp.into_inner(), WORKFLOW_PNG_KEY, &wf_json)?;
+        let webp_path = dir.join("out.webp");
+        std::fs::write(&webp_path, tagged_webp)?;
+        assert!(has_embedded_workflow(&webp_path));
+        let loaded_webp = load_workflow_from_image(&webp_path)?;
+        assert_eq!(loaded_webp.nodes[0].node_type, "anima.EmptyLatentImage");
+        assert!(matches!(
+            inspect_dropped_file(&webp_path)?,
+            DroppedAction::LoadWorkflow(_, _)
+        ));
+
+        let plain_webp = dir.join("plain.webp");
+        rgb.save(&plain_webp)?;
+        assert!(!has_embedded_workflow(&plain_webp));
+        assert!(matches!(
+            inspect_dropped_file(&plain_webp)?,
             DroppedAction::LoadImagePath(_)
         ));
 

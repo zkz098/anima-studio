@@ -626,10 +626,12 @@ fn scan_image_files() -> Vec<PathBuf> {
             if !path.is_file() {
                 continue;
             }
-            let is_img = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "png" | "jpg" | "jpeg"));
+            let is_img = path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                matches!(
+                    e.to_ascii_lowercase().as_str(),
+                    "png" | "webp" | "jpg" | "jpeg"
+                )
+            });
             if is_img {
                 found.push(path);
             }

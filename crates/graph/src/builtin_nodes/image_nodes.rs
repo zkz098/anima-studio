@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anima_core::{
     LatentTensor, NodeSchema, ServerEvent, TilingConfig, Value, WORKFLOW_PNG_KEY,
-    embed_png_text_chunk,
+    embed_png_text_chunk, embed_webp_text_chunk,
 };
 use anyhow::{Context, Result, bail};
 use candle_core::{DType, Device, Tensor};
@@ -460,6 +460,19 @@ pub(super) fn encode_png_with_metadata(
     Ok(bytes)
 }
 
+pub(super) fn encode_webp_with_metadata(
+    rgb: &RgbImage,
+    workflow_json: Option<&str>,
+) -> Result<Vec<u8>> {
+    let mut buf = Cursor::new(Vec::new());
+    rgb.write_to(&mut buf, ImageFormat::WebP)?;
+    let bytes = buf.into_inner();
+    if let Some(wf) = workflow_json {
+        return embed_webp_text_chunk(&bytes, WORKFLOW_PNG_KEY, wf);
+    }
+    Ok(bytes)
+}
+
 impl NodeExecutor for SaveImageNode {
     fn schema(&self) -> NodeSchema {
         self.schema.clone()
@@ -494,7 +507,14 @@ impl NodeExecutor for SaveImageNode {
             .and_then(|v| v.as_bool())
             .unwrap_or(true);
         let is_jpeg = format.eq_ignore_ascii_case("jpeg") || format.eq_ignore_ascii_case("jpg");
-        let ext = if is_jpeg { "jpg" } else { "png" };
+        let is_webp = format.eq_ignore_ascii_case("webp");
+        let ext = if is_jpeg {
+            "jpg"
+        } else if is_webp {
+            "webp"
+        } else {
+            "png"
+        };
         let stamp_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis())
@@ -524,7 +544,11 @@ impl NodeExecutor for SaveImageNode {
                 } else {
                     None
                 };
-                let bytes = encode_png_with_metadata(&rgb, wf)?;
+                let bytes = if is_webp {
+                    encode_webp_with_metadata(&rgb, wf)?
+                } else {
+                    encode_png_with_metadata(&rgb, wf)?
+                };
                 std::fs::write(&out_path, bytes)?;
             }
             if preview_rgb.is_none() {
@@ -663,6 +687,24 @@ mod tests {
             extract_png_text_chunk(&bytes, WORKFLOW_PNG_KEY).as_deref(),
             Some(wf)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn encode_webp_with_metadata_roundtrips_workflow_and_pixels() -> Result<()> {
+        let mut rgb = RgbImage::new(4, 3);
+        for (x, y, px) in rgb.enumerate_pixels_mut() {
+            *px = image::Rgb([(x * 60) as u8, (y * 80) as u8, 123]);
+        }
+        let wf = r#"{"nodes":[{"id":"n1"}],"edges":[]}"#;
+        let bytes = encode_webp_with_metadata(&rgb, Some(wf))?;
+        assert_eq!(
+            anima_core::extract_workflow_from_image_bytes(&bytes).as_deref(),
+            Some(wf)
+        );
+        let decoded = image::load_from_memory(&bytes)?.to_rgb8();
+        assert_eq!(decoded.dimensions(), rgb.dimensions());
+        assert_eq!(decoded.as_raw(), rgb.as_raw());
         Ok(())
     }
 }

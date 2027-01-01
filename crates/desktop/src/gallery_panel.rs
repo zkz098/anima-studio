@@ -267,7 +267,7 @@ impl GalleryPanelState {
                         egui::Button::new(tr("Restore Workflow", lang)),
                     );
                     if restore_btn.clicked() {
-                        match workflow_io::load_workflow_from_png(&item.path) {
+                        match workflow_io::load_workflow_from_image(&item.path) {
                             Ok(wf) => {
                                 action =
                                     Some(GalleryAction::RestoreWorkflow(wf, item.filename.clone()));
@@ -316,7 +316,7 @@ fn scan_output_dir(dir: &Path) -> Vec<GalleryItem> {
                 .and_then(|e| e.to_str())
                 .unwrap_or_default()
                 .to_ascii_lowercase();
-            if !matches!(ext.as_str(), "png" | "jpg" | "jpeg") || !path.is_file() {
+            if !matches!(ext.as_str(), "png" | "webp" | "jpg" | "jpeg") || !path.is_file() {
                 return None;
             }
             let meta = entry.metadata().ok()?;

@@ -18,7 +18,7 @@ fn load_image_schema() -> NodeSchema {
             optional: false,
             widget: Some(WidgetConfig::Text {
                 default: String::new(),
-                placeholder: Some("Path to PNG/JPG image...".into()),
+                placeholder: Some("Path to PNG/WebP/JPG image...".into()),
             }),
         }],
         outputs: vec![
@@ -215,7 +215,8 @@ fn save_image_schema() -> NodeSchema {
         id: "anima.SaveImage".into(),
         display_name: "Save Image".into(),
         category: "output".into(),
-        description: "Save generated images with optional embedded workflow PNG metadata.".into(),
+        description: "Save generated images with optional embedded workflow PNG/WebP metadata."
+            .into(),
         inputs: vec![
             PortSchema {
                 name: "image".into(),
@@ -238,7 +239,7 @@ fn save_image_schema() -> NodeSchema {
                 optional: false,
                 widget: Some(WidgetConfig::Combo {
                     default: "png".into(),
-                    options: vec!["png".into(), "jpeg".into()],
+                    options: vec!["png".into(), "webp".into(), "jpeg".into()],
                 }),
             },
             PortSchema {
