@@ -2,6 +2,8 @@ mod app;
 mod fonts;
 mod graph;
 mod i18n;
+mod quality_panel;
+mod quant_panel;
 mod viewer;
 mod widgets;
 mod worker;

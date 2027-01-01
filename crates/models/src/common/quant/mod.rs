@@ -29,8 +29,9 @@ pub use self::lora::{
 };
 pub use self::lora_bypass::{LoraAdapterEntry, LoraBypass, LoraSigmaGuard, set_active_lora_sigma};
 pub use self::quantize::{
-    KeepReason, LayerQuantMetrics, LayerQuantStatus, QuantFormat, QuantizeConfig, QuantizeReport,
-    quantize_safetensors_file, quantize_safetensors_file_with_calibration,
+    KeepReason, LayerQuantMetrics, LayerQuantStatus, QuantFormat, QuantizeConfig, QuantizeProgress,
+    QuantizeReport, quantize_safetensors_file, quantize_safetensors_file_with_calibration,
+    quantize_safetensors_file_with_progress,
 };
 pub use self::quantize_ops::{
     Mxfp8QuantizedWeight, Nvfp4QuantizedWeight, ScaleCalibration, compute_weight_quant_metrics,

@@ -15,11 +15,16 @@ pub struct WorkflowJob {
     pub cancel: CancellationToken,
 }
 
+enum WorkerCommand {
+    Run(WorkflowJob),
+    ReloadRegistry(anima_graph::NodeRegistry),
+}
+
 pub struct DesktopBackend {
     models_dir: PathBuf,
     models: Vec<ModelInfo>,
     schemas: Vec<NodeSchema>,
-    job_tx: Sender<WorkflowJob>,
+    job_tx: Sender<WorkerCommand>,
     event_rx: Receiver<ServerEvent>,
     active_cancel: Arc<Mutex<Option<CancellationToken>>>,
 }
@@ -30,7 +35,7 @@ impl DesktopBackend {
         let registry = build_default_registry(&models, models_dir.clone());
         let schemas = registry.schemas();
 
-        let (job_tx, job_rx) = mpsc::channel::<WorkflowJob>();
+        let (job_tx, job_rx) = mpsc::channel::<WorkerCommand>();
         let (event_tx, event_rx) = mpsc::channel::<ServerEvent>();
         let active_cancel: Arc<Mutex<Option<CancellationToken>>> = Arc::new(Mutex::new(None));
 
@@ -52,16 +57,24 @@ impl DesktopBackend {
         })
     }
 
+    pub fn refresh_models(&mut self) {
+        let models = scan_models_dir(&self.models_dir);
+        let registry = build_default_registry(&models, self.models_dir.clone());
+        self.schemas = registry.schemas();
+        self.models = models;
+        let _ = self.job_tx.send(WorkerCommand::ReloadRegistry(registry));
+    }
+
     pub fn submit(&self, workflow: WorkflowGraph) -> Result<String, String> {
         let job_id = Uuid::new_v4().to_string();
         let cancel = CancellationToken::new();
 
         self.job_tx
-            .send(WorkflowJob {
+            .send(WorkerCommand::Run(WorkflowJob {
                 job_id: job_id.clone(),
                 workflow,
                 cancel,
-            })
+            }))
             .map_err(|_| "worker queue closed".to_string())?;
 
         Ok(job_id)
@@ -100,13 +113,20 @@ impl DesktopBackend {
 
 fn run_worker_loop(
     registry: anima_graph::NodeRegistry,
-    job_rx: Receiver<WorkflowJob>,
+    job_rx: Receiver<WorkerCommand>,
     event_tx: Sender<ServerEvent>,
     active_cancel: Arc<Mutex<Option<CancellationToken>>>,
     egui_ctx: egui::Context,
 ) {
     let mut executor = DagExecutor::new(registry);
-    while let Ok(job) = job_rx.recv() {
+    while let Ok(cmd) = job_rx.recv() {
+        let job = match cmd {
+            WorkerCommand::Run(job) => job,
+            WorkerCommand::ReloadRegistry(new_registry) => {
+                executor = DagExecutor::new(new_registry);
+                continue;
+            }
+        };
         if let Ok(mut slot) = active_cancel.lock() {
             *slot = Some(job.cancel.clone());
         }

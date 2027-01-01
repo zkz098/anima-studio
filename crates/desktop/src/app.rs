@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use anima_core::{NodeSchema, ServerEvent};
 use anima_weights::ModelInfo;
@@ -13,9 +14,19 @@ use crate::graph::{
     NodeProgress, NodeRunState, UiNode, default_workflow, snarl_to_workflow, workflow_to_snarl,
 };
 use crate::i18n::{Language, tr, tr_fmt};
+use crate::quality_panel::{PreviewRgb, QualityPanelState};
+use crate::quant_panel::QuantizePanelState;
 use crate::viewer::AnimaSnarlViewer;
 use crate::widgets;
 use crate::worker::DesktopBackend;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum WorkspaceTab {
+    #[default]
+    Workflow,
+    Quantize,
+    Quality,
+}
 
 pub struct AnimaDesktopApp {
     backend: DesktopBackend,
@@ -29,6 +40,10 @@ pub struct AnimaDesktopApp {
     next_node_seq: u64,
     renderer_name: &'static str,
     lang: Language,
+    active_tab: WorkspaceTab,
+    quant_panel: QuantizePanelState,
+    quality_panel: QualityPanelState,
+    latest_preview_rgb: Option<PreviewRgb>,
 }
 
 impl AnimaDesktopApp {
@@ -52,6 +67,8 @@ impl AnimaDesktopApp {
             lang,
             &[&backend.models().len(), &backend.models_dir().display()],
         );
+        let quant_panel = QuantizePanelState::new(backend.models());
+        let quality_panel = QualityPanelState::new(backend.models_dir());
 
         Ok(Self {
             backend,
@@ -65,13 +82,42 @@ impl AnimaDesktopApp {
             next_node_seq: 1,
             renderer_name,
             lang,
+            active_tab: WorkspaceTab::Workflow,
+            quant_panel,
+            quality_panel,
+            latest_preview_rgb: None,
         })
+    }
+
+    fn refresh_models(&mut self) {
+        self.backend.refresh_models();
+        self.schema_map = self
+            .backend
+            .schemas()
+            .iter()
+            .cloned()
+            .map(|s| (s.id.clone(), s))
+            .collect();
+        if !self.is_running {
+            self.status_text = tr_fmt(
+                "Ready ({} models, {})",
+                self.lang,
+                &[
+                    &self.backend.models().len(),
+                    &self.backend.models_dir().display(),
+                ],
+            );
+        }
     }
 
     fn poll_events(&mut self, ctx: &Context) {
         for event in self.backend.drain_events() {
             self.handle_event(ctx, event);
         }
+        if self.quant_panel.poll() {
+            self.refresh_models();
+        }
+        self.quality_panel.poll(ctx);
     }
 
     fn handle_event(&mut self, ctx: &Context, event: ServerEvent) {
@@ -116,6 +162,15 @@ impl AnimaDesktopApp {
                 node_id, data_url, ..
             } => {
                 if let Some(color_image) = widgets::decode_data_url_to_color_image(&data_url) {
+                    let [w, h] = color_image.resolution();
+                    let mut rgb = Vec::with_capacity(w * h * 3);
+                    for px in color_image.pixels() {
+                        rgb.push(px.r());
+                        rgb.push(px.g());
+                        rgb.push(px.b());
+                    }
+                    self.latest_preview_rgb =
+                        Some((format!("preview_{node_id}"), Arc::new(rgb), w, h));
                     let tex = ctx.load_texture(
                         format!("preview-{node_id}"),
                         color_image,
@@ -177,6 +232,22 @@ impl AnimaDesktopApp {
             ui.horizontal(|ui| {
                 ui.strong("Anima Studio");
                 ui.separator();
+                ui.selectable_value(
+                    &mut self.active_tab,
+                    WorkspaceTab::Workflow,
+                    tr("Workflow", self.lang),
+                );
+                ui.selectable_value(
+                    &mut self.active_tab,
+                    WorkspaceTab::Quantize,
+                    tr("Quantize", self.lang),
+                );
+                ui.selectable_value(
+                    &mut self.active_tab,
+                    WorkspaceTab::Quality,
+                    tr("Quality", self.lang),
+                );
+                ui.separator();
                 ui.monospace(self.renderer_name);
                 ui.separator();
                 ui.label(&self.status_text);
@@ -216,16 +287,24 @@ impl AnimaDesktopApp {
     }
 
     fn render_sidebar(&mut self, ui: &mut egui::Ui) {
+        let mut do_refresh = false;
+        let lang = self.lang;
         let models = self.backend.models();
         let categories = ordered_model_categories(models);
-        let lang = self.lang;
 
         egui::Panel::left("sidebar")
             .default_size(260.0)
             .resizable(true)
             .show(ui, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
-                    ui.heading(tr_fmt("Models ({})", lang, &[&models.len()]));
+                    ui.horizontal(|ui| {
+                        ui.heading(tr_fmt("Models ({})", lang, &[&models.len()]));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button(tr("Refresh", lang)).clicked() {
+                                do_refresh = true;
+                            }
+                        });
+                    });
                     ui.add_space(4.0);
                     for (cat, items) in categories {
                         let header =
@@ -248,6 +327,10 @@ impl AnimaDesktopApp {
                     ui.small(tr("Tip: right-click canvas to add nodes", lang));
                 });
             });
+
+        if do_refresh {
+            self.refresh_models();
+        }
     }
 }
 
@@ -257,22 +340,35 @@ impl eframe::App for AnimaDesktopApp {
         self.render_topbar(ui);
         self.render_sidebar(ui);
 
-        egui::CentralPanel::default().show(ui, |ui| {
-            let mut viewer = AnimaSnarlViewer {
-                schemas: &self.schema_map,
-                schema_list: self.backend.schemas(),
-                run_states: &self.run_states,
-                progress: &self.progress,
-                previews: &self.previews,
-                next_node_seq: &mut self.next_node_seq,
-                lang: self.lang,
-            };
-            let snarl_style = build_snarl_style(ui.visuals().dark_mode);
-            SnarlWidget::new()
-                .id(egui::Id::unique("anima-snarl"))
-                .style(snarl_style)
-                .show(&mut self.snarl, &mut viewer, ui);
+        let mut refresh_from_quant = false;
+        egui::CentralPanel::default().show(ui, |ui| match self.active_tab {
+            WorkspaceTab::Workflow => {
+                let mut viewer = AnimaSnarlViewer {
+                    schemas: &self.schema_map,
+                    schema_list: self.backend.schemas(),
+                    run_states: &self.run_states,
+                    progress: &self.progress,
+                    previews: &self.previews,
+                    next_node_seq: &mut self.next_node_seq,
+                    lang: self.lang,
+                };
+                let snarl_style = build_snarl_style(ui.visuals().dark_mode);
+                SnarlWidget::new()
+                    .id(egui::Id::unique("anima-snarl"))
+                    .style(snarl_style)
+                    .show(&mut self.snarl, &mut viewer, ui);
+            }
+            WorkspaceTab::Quantize => {
+                refresh_from_quant = self.quant_panel.ui(ui, self.backend.models(), self.lang);
+            }
+            WorkspaceTab::Quality => {
+                self.quality_panel
+                    .ui(ui, self.latest_preview_rgb.as_ref(), self.lang);
+            }
         });
+        if refresh_from_quant {
+            self.refresh_models();
+        }
     }
 }
 

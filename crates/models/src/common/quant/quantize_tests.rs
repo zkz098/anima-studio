@@ -460,3 +460,55 @@ fn alternating_svdquant_improves_over_single_shot() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn quantize_with_progress_reports_and_cancels() -> Result<()> {
+    let tmp = std::env::temp_dir().join("anima_quant_progress_test");
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp)?;
+    let src = tmp.join("model.safetensors");
+    let out_ok = tmp.join("out_ok.safetensors");
+    let out_cancel = tmp.join("out_cancel.safetensors");
+
+    let mut tensors: BTreeMap<String, OutputTensor<'_>> = BTreeMap::new();
+    tensors.insert(
+        "net.blocks.0.mlp.layer1.weight".to_string(),
+        OutputTensor::owned(
+            StDtype::BF16,
+            vec![32, 64],
+            f32_to_bf16_bytes(&make_normal_like(32, 64, 7)),
+        ),
+    );
+    tensors.insert(
+        "net.x_embedder.weight".to_string(),
+        OutputTensor::owned(
+            StDtype::BF16,
+            vec![32, 64],
+            f32_to_bf16_bytes(&make_normal_like(32, 64, 8)),
+        ),
+    );
+    safetensors::tensor::serialize_to_file(tensors, None, &src)?;
+
+    let cfg = QuantizeConfig::new(QuantFormat::Mxfp8);
+    let mut updates = Vec::new();
+    quantize_safetensors_file_with_progress(&src, &out_ok, &cfg, None, |p| {
+        assert!(p.processed <= p.total);
+        updates.push(p);
+        true
+    })?;
+    assert!(!updates.is_empty());
+    let last = updates.last().expect("expected progress updates");
+    assert_eq!(last.processed, last.total);
+    assert!(out_ok.exists());
+
+    let err = quantize_safetensors_file_with_progress(&src, &out_cancel, &cfg, None, |_| false)
+        .expect_err("expected cancellation error");
+    assert!(
+        err.to_string().contains("cancelled"),
+        "unexpected error: {err}"
+    );
+    assert!(!out_cancel.exists());
+
+    let _ = std::fs::remove_dir_all(&tmp);
+    Ok(())
+}

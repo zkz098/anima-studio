@@ -623,6 +623,17 @@ fn write_quantized_file(
         .with_context(|| format!("failed to write quantized checkpoint {}", output.display()))
 }
 
+/// Progress update emitted during offline checkpoint quantization.
+#[derive(Debug, Clone)]
+pub struct QuantizeProgress {
+    pub processed: usize,
+    pub total: usize,
+    pub current_layer: String,
+    pub mxfp8_layers: usize,
+    pub nvfp4_layers: usize,
+    pub kept_dense_layers: usize,
+}
+
 /// Quantize a safetensors checkpoint file to MXFP8 or NVFP4 in ComfyUI `.comfy_quant` format.
 pub fn quantize_safetensors_file(
     input: &Path,
@@ -639,6 +650,22 @@ pub fn quantize_safetensors_file_with_calibration(
     cfg: &QuantizeConfig,
     calibration: Option<&CalibrationDataset>,
 ) -> Result<QuantizeReport> {
+    quantize_safetensors_file_with_progress(input, output, cfg, calibration, |_| true)
+}
+
+/// Quantize a safetensors checkpoint file with a progress and cancellation callback.
+///
+/// Returning `false` from `on_progress` aborts quantization before writing the output file.
+pub fn quantize_safetensors_file_with_progress<F>(
+    input: &Path,
+    output: &Path,
+    cfg: &QuantizeConfig,
+    calibration: Option<&CalibrationDataset>,
+    mut on_progress: F,
+) -> Result<QuantizeReport>
+where
+    F: FnMut(QuantizeProgress) -> bool,
+{
     let t0 = Instant::now();
     let file =
         File::open(input).with_context(|| format!("failed to open input {}", input.display()))?;
@@ -651,6 +678,7 @@ pub fn quantize_safetensors_file_with_calibration(
 
     let mut names: Vec<String> = st.names().into_iter().map(str::to_string).collect();
     names.sort();
+    let total = names.len();
     let max_block_idx = names.iter().filter_map(|n| tensor_block_index(n)).max();
     let quant_bases: HashSet<String> = names
         .iter()
@@ -661,7 +689,17 @@ pub fn quantize_safetensors_file_with_calibration(
     let mut stats = QuantStats::new();
     let svd_device = select_svd_device(cfg.svd_rank);
 
-    for name in &names {
+    for (idx, name) in names.iter().enumerate() {
+        if !on_progress(QuantizeProgress {
+            processed: idx,
+            total,
+            current_layer: name.clone(),
+            mxfp8_layers: stats.mxfp8_layers,
+            nvfp4_layers: stats.nvfp4_layers,
+            kept_dense_layers: stats.kept_dense_layers,
+        }) {
+            bail!("quantization cancelled");
+        }
         let view = st.tensor(name)?;
         let orig_bytes = view.data().len();
         stats.total_orig_bytes += orig_bytes;
@@ -705,6 +743,17 @@ pub fn quantize_safetensors_file_with_calibration(
             orig_bytes,
             out_bytes,
         );
+    }
+
+    if !on_progress(QuantizeProgress {
+        processed: total,
+        total,
+        current_layer: "writing safetensors...".to_string(),
+        mxfp8_layers: stats.mxfp8_layers,
+        nvfp4_layers: stats.nvfp4_layers,
+        kept_dense_layers: stats.kept_dense_layers,
+    }) {
+        bail!("quantization cancelled");
     }
 
     write_quantized_file(

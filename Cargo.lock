@@ -208,9 +208,11 @@ version = "0.1.0"
 dependencies = [
  "anima-core",
  "anima-graph",
+ "anima-models",
  "anima-weights",
  "anyhow",
  "base64 0.22.1",
+ "candle-core",
  "eframe",
  "egui",
  "egui-snarl",

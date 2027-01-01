@@ -7,8 +7,26 @@ msgstr ""
 "Language: en\n"
 "Plural-Forms: nplurals=2; plural=(n != 1);\n"
 
+msgid "Add Candidate"
+msgstr "Add Candidate"
+
+msgid "Add Workflow Preview"
+msgstr "Add Workflow Preview"
+
 msgid "Add node"
 msgstr "Add node"
+
+msgid "All"
+msgstr "All"
+
+msgid "Amplified Diff"
+msgstr "Amplified Diff"
+
+msgid "Calibration file:"
+msgstr "Calibration file:"
+
+msgid "Calibration:"
+msgstr "Calibration:"
 
 msgid "Cancel"
 msgstr "Cancel"
@@ -19,8 +37,26 @@ msgstr "Cancelled"
 msgid "Cancelling..."
 msgstr "Cancelling..."
 
+msgid "Candidate"
+msgstr "Candidate"
+
+msgid "Candidate:"
+msgstr "Candidate:"
+
+msgid "Clear"
+msgstr "Clear"
+
+msgid "Custom path"
+msgstr "Custom path"
+
 msgid "Delete Node"
 msgstr "Delete Node"
+
+msgid "Device: {} · LPIPS: {}"
+msgstr "Device: {} · LPIPS: {}"
+
+msgid "Diff Gain:"
+msgstr "Diff Gain:"
 
 msgid "Diffusion Models"
 msgstr "Diffusion Models"
@@ -28,17 +64,113 @@ msgstr "Diffusion Models"
 msgid "Done in {} ms"
 msgstr "Done in {} ms"
 
+msgid "Edge blocks MXFP8:"
+msgstr "Edge blocks MXFP8:"
+
 msgid "Error: {}"
 msgstr "Error: {}"
+
+msgid "Evaluate"
+msgstr "Evaluate"
+
+msgid "Fallback to MXFP8"
+msgstr "Fallback to MXFP8"
+
+msgid "Filter layer..."
+msgstr "Filter layer..."
+
+msgid "Force CPU"
+msgstr "Force CPU"
+
+msgid "Format:"
+msgstr "Format:"
+
+msgid "Image Quality Inspection"
+msgstr "Image Quality Inspection"
+
+msgid "Input path:"
+msgstr "Input path:"
+
+msgid "Keep patterns:"
+msgstr "Keep patterns:"
+
+msgid "Kept Dense"
+msgstr "Kept Dense"
+
+msgid "LPIPS weights:"
+msgstr "LPIPS weights:"
+
+msgid "Layer"
+msgstr "Layer"
 
 msgid "LoRAs"
 msgstr "LoRAs"
 
+msgid "MXFP8 patterns:"
+msgstr "MXFP8 patterns:"
+
+msgid "Max Err"
+msgstr "Max Err"
+
+msgid "Min SQNR (dB)"
+msgstr "Min SQNR (dB)"
+
+msgid "Model Quantization"
+msgstr "Model Quantization"
+
+msgid "Model:"
+msgstr "Model:"
+
 msgid "Models ({})"
 msgstr "Models ({})"
 
+msgid "NVFP4 Fast (Amax)"
+msgstr "NVFP4 Fast (Amax)"
+
+msgid "NVFP4 Mixed (Anima)"
+msgstr "NVFP4 Mixed (Anima)"
+
+msgid "NVFP4 SVD64 Hybrid"
+msgstr "NVFP4 SVD64 Hybrid"
+
 msgid "No models found"
 msgstr "No models found"
+
+msgid "Only blocks.*"
+msgstr "Only blocks.*"
+
+msgid "Optional calib.safetensors (AWQ/GPTQ)"
+msgstr "Optional calib.safetensors (AWQ/GPTQ)"
+
+msgid "Optional lpips_alex.safetensors"
+msgstr "Optional lpips_alex.safetensors"
+
+msgid "Output path:"
+msgstr "Output path:"
+
+msgid "Parameters"
+msgstr "Parameters"
+
+msgid "Path to candidate PNG/JPG"
+msgstr "Path to candidate PNG/JPG"
+
+msgid "Path to reference PNG/JPG"
+msgstr "Path to reference PNG/JPG"
+
+msgid "Presets:"
+msgstr "Presets:"
+
+msgid "Quality"
+msgstr "Quality"
+
+msgid "Quantization Report"
+msgstr "Quantization Report"
+
+msgid "Quantize"
+msgstr "Quantize"
+
+msgid "Quantized"
+msgstr "Quantized"
 
 msgid "Queued {}"
 msgstr "Queued {}"
@@ -48,6 +180,18 @@ msgstr "Rand"
 
 msgid "Ready ({} models, {})"
 msgstr "Ready ({} models, {})"
+
+msgid "Reference"
+msgstr "Reference"
+
+msgid "Reference:"
+msgstr "Reference:"
+
+msgid "Refresh"
+msgstr "Refresh"
+
+msgid "Rescan Images"
+msgstr "Rescan Images"
 
 msgid "Reset"
 msgstr "Reset"
@@ -61,8 +205,41 @@ msgstr "Run workflow to preview"
 msgid "Running {}"
 msgstr "Running {}"
 
+msgid "SVD Iters:"
+msgstr "SVD Iters:"
+
+msgid "SVD Rank:"
+msgstr "SVD Rank:"
+
 msgid "Sampling {}/{} ({} it/s)"
 msgstr "Sampling {}/{} ({} it/s)"
+
+msgid "Save JSON Report"
+msgstr "Save JSON Report"
+
+msgid "Saved {}"
+msgstr "Saved {}"
+
+msgid "Select image"
+msgstr "Select image"
+
+msgid "Shape"
+msgstr "Shape"
+
+msgid "Size"
+msgstr "Size"
+
+msgid "Skip AdaLN"
+msgstr "Skip AdaLN"
+
+msgid "Sort worst SQNR first"
+msgstr "Sort worst SQNR first"
+
+msgid "Start Quantize"
+msgstr "Start Quantize"
+
+msgid "Status"
+msgstr "Status"
 
 msgid "Submit failed: {}"
 msgstr "Submit failed: {}"
@@ -73,11 +250,23 @@ msgstr "Submitting {}"
 msgid "Text Encoders"
 msgstr "Text Encoders"
 
+msgid "Time (ms)"
+msgstr "Time (ms)"
+
 msgid "Tip: right-click canvas to add nodes"
 msgstr "Tip: right-click canvas to add nodes"
+
+msgid "Use Workflow Preview"
+msgstr "Use Workflow Preview"
 
 msgid "VAE"
 msgstr "VAE"
 
+msgid "Workflow"
+msgstr "Workflow"
+
 msgid "Workflow reset"
 msgstr "Workflow reset"
+
+msgid "Worst layer: {}"
+msgstr "Worst layer: {}"

@@ -7,8 +7,26 @@ msgstr ""
 "Language: zh_CN\n"
 "Plural-Forms: nplurals=1; plural=0;\n"
 
+msgid "Add Candidate"
+msgstr "添加候选图"
+
+msgid "Add Workflow Preview"
+msgstr "添加工作流预览"
+
 msgid "Add node"
 msgstr "添加节点"
+
+msgid "All"
+msgstr "全部"
+
+msgid "Amplified Diff"
+msgstr "放大差异图"
+
+msgid "Calibration file:"
+msgstr "校准文件："
+
+msgid "Calibration:"
+msgstr "校准策略："
 
 msgid "Cancel"
 msgstr "取消"
@@ -19,8 +37,26 @@ msgstr "已取消"
 msgid "Cancelling..."
 msgstr "正在取消..."
 
+msgid "Candidate"
+msgstr "候选图"
+
+msgid "Candidate:"
+msgstr "候选图："
+
+msgid "Clear"
+msgstr "清空"
+
+msgid "Custom path"
+msgstr "自定义路径"
+
 msgid "Delete Node"
 msgstr "删除节点"
+
+msgid "Device: {} · LPIPS: {}"
+msgstr "设备：{} · LPIPS：{}"
+
+msgid "Diff Gain:"
+msgstr "差异增益："
 
 msgid "Diffusion Models"
 msgstr "扩散模型"
@@ -28,17 +64,113 @@ msgstr "扩散模型"
 msgid "Done in {} ms"
 msgstr "完成，耗时 {} ms"
 
+msgid "Edge blocks MXFP8:"
+msgstr "首尾块 MXFP8 数："
+
 msgid "Error: {}"
 msgstr "错误：{}"
+
+msgid "Evaluate"
+msgstr "开始评估"
+
+msgid "Fallback to MXFP8"
+msgstr "回退到 MXFP8"
+
+msgid "Filter layer..."
+msgstr "筛选层名..."
+
+msgid "Force CPU"
+msgstr "强制 CPU"
+
+msgid "Format:"
+msgstr "格式："
+
+msgid "Image Quality Inspection"
+msgstr "图像质量检查"
+
+msgid "Input path:"
+msgstr "输入路径："
+
+msgid "Keep patterns:"
+msgstr "保留模式："
+
+msgid "Kept Dense"
+msgstr "保持稠密"
+
+msgid "LPIPS weights:"
+msgstr "LPIPS 权重："
+
+msgid "Layer"
+msgstr "层名"
 
 msgid "LoRAs"
 msgstr "LoRA"
 
+msgid "MXFP8 patterns:"
+msgstr "MXFP8 模式："
+
+msgid "Max Err"
+msgstr "最大误差"
+
+msgid "Min SQNR (dB)"
+msgstr "最小 SQNR (dB)"
+
+msgid "Model Quantization"
+msgstr "模型量化"
+
+msgid "Model:"
+msgstr "模型："
+
 msgid "Models ({})"
 msgstr "模型 ({})"
 
+msgid "NVFP4 Fast (Amax)"
+msgstr "NVFP4 快速 (Amax)"
+
+msgid "NVFP4 Mixed (Anima)"
+msgstr "NVFP4 混合 (Anima)"
+
+msgid "NVFP4 SVD64 Hybrid"
+msgstr "NVFP4 SVD64 混合"
+
 msgid "No models found"
 msgstr "未检测到模型"
+
+msgid "Only blocks.*"
+msgstr "仅量化 blocks.*"
+
+msgid "Optional calib.safetensors (AWQ/GPTQ)"
+msgstr "可选 calib.safetensors（AWQ/GPTQ）"
+
+msgid "Optional lpips_alex.safetensors"
+msgstr "可选 lpips_alex.safetensors"
+
+msgid "Output path:"
+msgstr "输出路径："
+
+msgid "Parameters"
+msgstr "参数"
+
+msgid "Path to candidate PNG/JPG"
+msgstr "候选 PNG/JPG 路径"
+
+msgid "Path to reference PNG/JPG"
+msgstr "参考 PNG/JPG 路径"
+
+msgid "Presets:"
+msgstr "预设："
+
+msgid "Quality"
+msgstr "质量检查"
+
+msgid "Quantization Report"
+msgstr "量化报告"
+
+msgid "Quantize"
+msgstr "模型量化"
+
+msgid "Quantized"
+msgstr "已量化"
 
 msgid "Queued {}"
 msgstr "已入队 {}"
@@ -48,6 +180,18 @@ msgstr "随机"
 
 msgid "Ready ({} models, {})"
 msgstr "就绪（{} 个模型，{}）"
+
+msgid "Reference"
+msgstr "参考图"
+
+msgid "Reference:"
+msgstr "参考图："
+
+msgid "Refresh"
+msgstr "刷新"
+
+msgid "Rescan Images"
+msgstr "重新扫描图片"
 
 msgid "Reset"
 msgstr "重置"
@@ -61,8 +205,41 @@ msgstr "运行工作流以预览"
 msgid "Running {}"
 msgstr "正在运行 {}"
 
+msgid "SVD Iters:"
+msgstr "SVD 迭代数："
+
+msgid "SVD Rank:"
+msgstr "SVD 秩："
+
 msgid "Sampling {}/{} ({} it/s)"
 msgstr "采样 {}/{}（{} it/s）"
+
+msgid "Save JSON Report"
+msgstr "保存 JSON 报告"
+
+msgid "Saved {}"
+msgstr "已保存 {}"
+
+msgid "Select image"
+msgstr "选择图片"
+
+msgid "Shape"
+msgstr "形状"
+
+msgid "Size"
+msgstr "大小"
+
+msgid "Skip AdaLN"
+msgstr "跳过 AdaLN"
+
+msgid "Sort worst SQNR first"
+msgstr "按最低 SQNR 排序"
+
+msgid "Start Quantize"
+msgstr "开始量化"
+
+msgid "Status"
+msgstr "状态"
 
 msgid "Submit failed: {}"
 msgstr "提交失败：{}"
@@ -73,11 +250,23 @@ msgstr "正在提交 {}"
 msgid "Text Encoders"
 msgstr "文本编码器"
 
+msgid "Time (ms)"
+msgstr "耗时 (ms)"
+
 msgid "Tip: right-click canvas to add nodes"
 msgstr "提示：右键画布可添加节点"
+
+msgid "Use Workflow Preview"
+msgstr "使用工作流预览"
 
 msgid "VAE"
 msgstr "VAE"
 
+msgid "Workflow"
+msgstr "工作流"
+
 msgid "Workflow reset"
 msgstr "工作流已重置"
+
+msgid "Worst layer: {}"
+msgstr "最差层：{}"
