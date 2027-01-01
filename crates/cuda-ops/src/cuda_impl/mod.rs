@@ -1,4 +1,6 @@
 mod attention;
+#[cfg(feature = "cutile")]
+mod cutile_poc;
 mod ffi;
 mod fused_gate;
 mod fused_norm;
@@ -15,6 +17,8 @@ use candle_core::{CudaStorage, Layout, Result};
 use half::bf16;
 
 pub use self::attention::*;
+#[cfg(feature = "cutile")]
+pub use self::cutile_poc::*;
 pub use self::ffi::clear_nvfp4_delayed_amax_cache;
 pub use self::fused_gate::*;
 pub use self::fused_norm::*;

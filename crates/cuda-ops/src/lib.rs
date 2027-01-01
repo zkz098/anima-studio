@@ -12,6 +12,12 @@ pub use cuda_impl::{
     copy_tensor_inplace, launch_cuda_graph,
 };
 
+#[cfg(feature = "cutile")]
+pub use cuda_impl::{
+    cutile_flash_attn_bf16, cutile_flash_attn_bf16_into, cutile_flash_attn_bf16_tuned_into,
+    cutile_rmsnorm_bf16, cutile_rmsnorm_bf16_into, cutile_rmsnorm_bf16_tuned_into,
+};
+
 pub fn clear_nvfp4_delayed_amax_cache() {
     #[cfg(feature = "cuda")]
     {

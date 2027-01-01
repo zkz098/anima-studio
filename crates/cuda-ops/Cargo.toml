@@ -8,10 +8,12 @@ license.workspace = true
 default = []
 cuda = ["candle-core/cuda"]
 flash-attn = ["cuda"]
+cutile = ["cuda", "dep:cutile"]
 
 [dependencies]
 candle-core.workspace = true
 half.workspace = true
+cutile = { version = "0.5.1", optional = true }
 
 [dev-dependencies]
 safetensors.workspace = true
