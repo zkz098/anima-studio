@@ -233,7 +233,11 @@ extern "C" int anima_fbcache_cond_graph_begin_child(void* stream_ptr, void* chil
 extern "C" int anima_fbcache_cond_graph_end_child(void* stream_ptr) {
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     cudaGraph_t unused = nullptr;
-    return static_cast<int>(cudaStreamEndCapture(stream, &unused));
+    cudaError_t err = cudaStreamEndCapture(stream, &unused);
+    if (err != cudaSuccess) {
+        (void)cudaGetLastError();
+    }
+    return static_cast<int>(err);
 }
 
 extern "C" int anima_fbcache_cond_graph_create_root(void** out_ctx, void** out_head_graph, void** out_tail_graph) {

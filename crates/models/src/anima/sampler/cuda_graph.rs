@@ -172,9 +172,10 @@ impl BatchGraphSlot {
             }) {
                 Ok(g) => self.single_graph = Some(g),
                 Err(e) => {
-                    eprintln!(
-                        "warning: CUDA Graph capture failed (B={}), falling back to eager: {e}",
-                        self.batch
+                    tracing::warn!(
+                        batch = self.batch,
+                        error = %e,
+                        "CUDA Graph capture failed, falling back to eager"
                     );
                     self.failed = true;
                 }

@@ -72,6 +72,10 @@ impl FbCacheCondGraph {
             let res = f();
             // SAFETY: `raw_stream` is a live CUDA stream and `child` is a valid graph handle created by `anima_fbcache_cond_graph_create_root`.
             let end_rc = unsafe { anima_fbcache_cond_graph_end_child(raw_stream) };
+            if res.is_err() || end_rc != 0 {
+                // Drain deferred cudarc errors (e.g. from CudaSlice::drop during invalidated capture).
+                let _ = stream.context().check_err();
+            }
             res?;
             if end_rc != 0 {
                 bail!("anima_fbcache_cond_graph_end_child failed: {end_rc}");
@@ -320,6 +324,9 @@ pub fn capture_cuda_graph<F: FnOnce() -> Result<()>>(
         unsafe {
             let _ = anima_cuda_graph_abort_capture(raw_stream);
         }
+        // Drain deferred cudarc errors (e.g. STREAM_CAPTURE_INVALIDATED recorded by CudaSlice::drop)
+        // so the caller's eager fallback starts from a clean context state.
+        let _ = stream.context().check_err();
         return Err(err);
     }
 
@@ -327,6 +334,7 @@ pub fn capture_cuda_graph<F: FnOnce() -> Result<()>>(
     // SAFETY: `raw_stream` is actively capturing and `&mut exec` is a valid writable output pointer.
     let rc = unsafe { anima_cuda_graph_end_capture(raw_stream, &mut exec) };
     if rc != 0 || exec.is_null() {
+        let _ = stream.context().check_err();
         bail!("anima_cuda_graph_end_capture failed: {rc}");
     }
     Ok(CudaGraphExec { raw: exec })

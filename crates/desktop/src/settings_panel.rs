@@ -8,6 +8,7 @@ use crate::settings::{
     settings_file_path,
 };
 use crate::updater::UpdaterPanelState;
+use anima_core::{MAX_VRAM_BUDGET_PERCENT, MIN_VRAM_BUDGET_PERCENT};
 
 #[derive(Debug, Default)]
 pub struct SettingsAction {
@@ -256,13 +257,30 @@ impl SettingsPanelState {
                     "settings-vram-strategy",
                     &mut settings.performance.vram_strategy,
                     &[
-                        (VramStrategySetting::Auto, tr("Auto (Env)", lang)),
+                        (VramStrategySetting::Auto, tr("Auto (Budget)", lang)),
                         (VramStrategySetting::High, "High"),
                         (VramStrategySetting::Normal, "Norm"),
                         (VramStrategySetting::Low, "Low"),
                     ],
                 );
                 if settings.performance.vram_strategy != prev {
+                    action.mark_runtime_save();
+                }
+            });
+
+            ui.horizontal(|ui| {
+                ui.label(tr("Max VRAM Budget (ANIMA_VRAM_BUDGET_PERCENT):", lang));
+                let enabled = settings.performance.vram_strategy == VramStrategySetting::Auto;
+                let prev = settings.performance.vram_budget_percent;
+                ui.add_enabled(
+                    enabled,
+                    egui::Slider::new(
+                        &mut settings.performance.vram_budget_percent,
+                        MIN_VRAM_BUDGET_PERCENT..=MAX_VRAM_BUDGET_PERCENT,
+                    )
+                    .suffix("%"),
+                );
+                if settings.performance.vram_budget_percent != prev {
                     action.mark_runtime_save();
                 }
             });

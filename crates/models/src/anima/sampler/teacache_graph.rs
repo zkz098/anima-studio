@@ -197,8 +197,9 @@ impl TeaCacheGraphState {
             }) {
                 Ok(g) => self.graph_body = Some(g),
                 Err(e) => {
-                    eprintln!(
-                        "warning: TeaCache Body CUDA Graph capture failed, falling back to eager: {e}"
+                    tracing::warn!(
+                        error = %e,
+                        "TeaCache Body CUDA Graph capture failed, falling back to eager"
                     );
                     self.failed = true;
                 }
@@ -223,8 +224,9 @@ impl TeaCacheGraphState {
             }) {
                 Ok(g) => self.graph_hit_tail = Some(g),
                 Err(e) => {
-                    eprintln!(
-                        "warning: TeaCache HitTail CUDA Graph capture failed, falling back to eager: {e}"
+                    tracing::warn!(
+                        error = %e,
+                        "TeaCache HitTail CUDA Graph capture failed, falling back to eager"
                     );
                     self.failed = true;
                 }
@@ -246,8 +248,9 @@ impl TeaCacheGraphState {
             }) {
                 Ok(g) => self.graph_tail = Some(g),
                 Err(e) => {
-                    eprintln!(
-                        "warning: TeaCache Tail CUDA Graph capture failed, falling back to eager: {e}"
+                    tracing::warn!(
+                        error = %e,
+                        "TeaCache Tail CUDA Graph capture failed, falling back to eager"
                     );
                     self.failed = true;
                 }
@@ -276,8 +279,9 @@ impl TeaCacheGraphState {
             }) {
                 Ok(g) => self.graph_head = Some(g),
                 Err(e) => {
-                    eprintln!(
-                        "warning: TeaCache Head CUDA Graph capture failed, falling back to eager: {e}"
+                    tracing::warn!(
+                        error = %e,
+                        "TeaCache Head CUDA Graph capture failed, falling back to eager"
                     );
                     self.failed = true;
                 }

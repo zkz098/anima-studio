@@ -78,10 +78,12 @@ impl DesktopBackend {
 
     pub fn refresh_models(&mut self) {
         let prev_strategy = self.pool.vram_strategy();
+        let prev_budget = self.pool.vram_budget_percent();
         self.pool.unload_all();
         let models = scan_models_dir(&self.models_dir);
         let (registry, pool) = build_default_registry_with_pool(&models, self.models_dir.clone());
         pool.set_vram_strategy(prev_strategy);
+        pool.set_vram_budget_percent(prev_budget);
         self.schemas = registry.schemas();
         self.models = models;
         self.pool = pool;
@@ -94,6 +96,14 @@ impl DesktopBackend {
 
     pub fn set_vram_strategy(&self, strategy: VramStrategy) {
         self.pool.set_vram_strategy(strategy);
+    }
+
+    pub fn vram_budget_percent(&self) -> u8 {
+        self.pool.vram_budget_percent()
+    }
+
+    pub fn set_vram_budget_percent(&self, percent: u8) {
+        self.pool.set_vram_budget_percent(percent);
     }
 
     pub fn unload_models(&self) {

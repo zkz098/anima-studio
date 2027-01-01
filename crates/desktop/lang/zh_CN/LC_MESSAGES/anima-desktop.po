@@ -561,3 +561,12 @@ msgstr "输入命令或节点名称..."
 
 msgid "View"
 msgstr "视图"
+
+msgid "Auto (Budget)"
+msgstr "自动（预算）"
+
+msgid "Budget:"
+msgstr "预算："
+
+msgid "Max VRAM Budget (ANIMA_VRAM_BUDGET_PERCENT):"
+msgstr "最大显存占用上限 (ANIMA_VRAM_BUDGET_PERCENT)："

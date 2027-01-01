@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use anima_core::{
     AutoEncoder, ConditioningEntry, LatentTensor, NodeSchema, ParsedPrompt, ServerEvent,
-    TextEncoder, TilingConfig, Value,
+    TextEncoder, TilingConfig, Value, VramStrategy,
 };
 use anima_models::anima::{
     AnimaTokenizer, FBCacheConfig, SamplerKind, SamplerOptions, TeaCacheConfig,
@@ -20,6 +20,9 @@ use candle_core::{DType, Device, Tensor};
 use image::{ImageFormat, Rgb, RgbImage};
 
 use super::pool::{ManagedTe, ManagedVae, ModelPool};
+use super::vram_budget::{
+    estimate_sampler_peak_bytes, estimate_vae_decode_peak_bytes, plan_auto_sampler_options,
+};
 use crate::registry::{ExecutionContext, NodeExecutor};
 
 pub(super) fn tensor_to_rgb_image(img: &Tensor) -> Result<RgbImage> {
@@ -345,6 +348,68 @@ pub(super) struct KSamplerNode {
     pub(super) pool: Arc<ModelPool>,
 }
 
+impl KSamplerNode {
+    fn prepare_dit_and_sampler_opts(
+        &self,
+        dit_lock: &Arc<std::sync::RwLock<anima_models::anima::AnimaDiT>>,
+        lw: usize,
+        lh: usize,
+        base_opts: &mut SamplerOptions,
+    ) -> Result<()> {
+        if self.device.is_cuda() && self.pool.vram_strategy() == VramStrategy::AutoBudget {
+            let has_step_cache = base_opts.fbcache.is_some() || base_opts.teacache.is_some();
+            let initial_peak = estimate_sampler_peak_bytes(
+                lw * 8,
+                lh * 8,
+                base_opts.batched_cfg,
+                base_opts.use_cuda_graph,
+                has_step_cache,
+            );
+            self.pool
+                .ensure_dit_ready_with_peak(dit_lock, &self.device, initial_peak)?;
+            if let Some(budget_free) = self.pool.budget_free_vram_bytes() {
+                let plan = plan_auto_sampler_options(
+                    budget_free,
+                    lw * 8,
+                    lh * 8,
+                    base_opts.use_cuda_graph,
+                    base_opts.batched_cfg,
+                    has_step_cache,
+                );
+                if plan.use_cuda_graph != base_opts.use_cuda_graph
+                    || plan.batched_cfg != base_opts.batched_cfg
+                {
+                    tracing::info!(
+                        budget_free_mb = budget_free / (1024 * 1024),
+                        est_peak_mb = plan.estimated_peak_bytes / (1024 * 1024),
+                        use_cuda_graph = plan.use_cuda_graph,
+                        batched_cfg = plan.batched_cfg,
+                        "AutoBudget: adjusted KSampler options to fit VRAM budget"
+                    );
+                    base_opts.use_cuda_graph = plan.use_cuda_graph;
+                    base_opts.batched_cfg = plan.batched_cfg;
+                }
+            }
+            return Ok(());
+        }
+        self.pool.ensure_dit_ready(dit_lock, &self.device)?;
+        if base_opts.use_cuda_graph
+            && self.device.is_cuda()
+            && let Ok((free, total)) = anima_models::cuda_mem_info()
+            && total > 0
+            && free < 512 * 1024 * 1024
+        {
+            tracing::warn!(
+                free_mb = free / (1024 * 1024),
+                total_mb = total / (1024 * 1024),
+                "low free VRAM (< 512 MiB) before KSampler; disabling CUDA Graph for this run"
+            );
+            base_opts.use_cuda_graph = false;
+        }
+        Ok(())
+    }
+}
+
 impl NodeExecutor for KSamplerNode {
     fn schema(&self) -> NodeSchema {
         self.schema.clone()
@@ -396,21 +461,20 @@ impl NodeExecutor for KSamplerNode {
             &self.device,
             self.dtype,
         )?;
-        self.pool.ensure_dit_ready(&dit_lock, &self.device)?;
-        let dit_guard = dit_lock.read().unwrap_or_else(|e| e.into_inner());
-        let dit = &*dit_guard;
+        let num_blocks = dit_lock
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .total_block_count();
         let latent_fmt = anima_models::common::Wan21LatentFormat::default();
         let custom_teacache = anima_models::anima::lookup_teacache_coeffs(
             &self.models_dir,
             std::path::Path::new(model_path),
         );
-        let base_opts = parse_base_sampler_opts(
-            params,
-            lw * 8,
-            lh * 8,
-            dit.total_block_count(),
-            custom_teacache,
-        );
+        let mut base_opts =
+            parse_base_sampler_opts(params, lw * 8, lh * 8, num_blocks, custom_teacache);
+        self.prepare_dit_and_sampler_opts(&dit_lock, lw, lh, &mut base_opts)?;
+        let dit_guard = dit_lock.read().unwrap_or_else(|e| e.into_inner());
+        let dit = &*dit_guard;
         let use_init = base_opts.denoise < 1.0 - 1e-6 || latent_in.noise_mask.is_some();
 
         // Offload CPU RGB conversion + JPEG encoding to a bounded worker thread so
@@ -594,6 +658,7 @@ fn drain_preview_events(ctx: &ExecutionContext<'_>, result_rx: &std::sync::mpsc:
 
 pub(super) struct VaeDecodeNode {
     pub(super) schema: NodeSchema,
+    pub(super) pool: Arc<ModelPool>,
 }
 
 impl NodeExecutor for VaeDecodeNode {
@@ -625,11 +690,27 @@ impl NodeExecutor for VaeDecodeNode {
             .get("tiled")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let tiling = if tiled || lh * 8 > 1536 || lw * 8 > 1536 {
+        let mut tiling = if tiled || lh * 8 > 1536 || lw * 8 > 1536 {
             Some(TilingConfig::default())
         } else {
             None
         };
+        if tiling.is_none()
+            && self.pool.vram_strategy() == VramStrategy::AutoBudget
+            && let Some(budget_free) = self.pool.budget_free_vram_bytes()
+        {
+            let peak = estimate_vae_decode_peak_bytes(lw * 8, lh * 8);
+            if budget_free < peak {
+                tracing::info!(
+                    budget_free_mb = budget_free / (1024 * 1024),
+                    est_peak_mb = peak / (1024 * 1024),
+                    width = lw * 8,
+                    height = lh * 8,
+                    "AutoBudget: enabling tiled VAE decode to fit VRAM budget"
+                );
+                tiling = Some(TilingConfig::default());
+            }
+        }
 
         let latent_fmt = anima_models::common::Wan21LatentFormat::default();
         let unscaled = latent_fmt.process_out(&latent.tensor)?;

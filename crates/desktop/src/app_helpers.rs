@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use anima_core::{NodeSchema, VramStrategy};
+use anima_core::{MAX_VRAM_BUDGET_PERCENT, MIN_VRAM_BUDGET_PERCENT, NodeSchema, VramStrategy};
 use anima_weights::ModelInfo;
 use egui_remixicon::icons;
 use egui_snarl::Snarl;
@@ -159,6 +159,7 @@ pub(crate) fn render_hardware_section(
             "sidebar-vram-strategy",
             &mut strategy,
             &[
+                (VramStrategy::AutoBudget, "Auto"),
                 (VramStrategy::HighVram, "High"),
                 (VramStrategy::NormalVram, "Norm"),
                 (VramStrategy::LowVram, "Low"),
@@ -167,6 +168,24 @@ pub(crate) fn render_hardware_section(
     });
     if strategy != backend.vram_strategy() {
         backend.set_vram_strategy(strategy);
+    }
+    if strategy == VramStrategy::AutoBudget {
+        let mut budget = backend.vram_budget_percent();
+        ui.horizontal(|ui| {
+            ui.label(tr("Budget:", lang));
+            if ui
+                .add(
+                    egui::Slider::new(
+                        &mut budget,
+                        MIN_VRAM_BUDGET_PERCENT..=MAX_VRAM_BUDGET_PERCENT,
+                    )
+                    .suffix("%"),
+                )
+                .changed()
+            {
+                backend.set_vram_budget_percent(budget);
+            }
+        });
     }
     if let Some((used_mb, total_mb)) = cached_vram_mb {
         ui_kit::vram_gauge(ui, used_mb, total_mb);

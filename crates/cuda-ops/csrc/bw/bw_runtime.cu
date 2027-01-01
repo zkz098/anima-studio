@@ -19,6 +19,7 @@ int anima_cuda_graph_end_capture(void* stream_ptr, void** out_exec) {
     cudaGraph_t graph = nullptr;
     cudaError_t err = cudaStreamEndCapture(stream, &graph);
     if (err != cudaSuccess || !graph) {
+        (void)cudaGetLastError();
         fprintf(stderr, "cudaStreamEndCapture failed: %d (%s)\n", (int)err, cudaGetErrorString(err));
         fflush(stderr);
         return err != cudaSuccess ? static_cast<int>(err) : -1;
@@ -27,6 +28,7 @@ int anima_cuda_graph_end_capture(void* stream_ptr, void** out_exec) {
     err = cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
     cudaGraphDestroy(graph);
     if (err != cudaSuccess || !exec) {
+        (void)cudaGetLastError();
         fprintf(stderr, "cudaGraphInstantiate failed: %d (%s)\n", (int)err, cudaGetErrorString(err));
         fflush(stderr);
         return err != cudaSuccess ? static_cast<int>(err) : -2;
@@ -40,6 +42,8 @@ int anima_cuda_graph_abort_capture(void* stream_ptr) {
     cudaGraph_t graph = nullptr;
     cudaError_t err = cudaStreamEndCapture(stream, &graph);
     if (graph) cudaGraphDestroy(graph);
+    // Clear any sticky runtime per-thread error left by the invalidated capture.
+    (void)cudaGetLastError();
     return static_cast<int>(err);
 }
 

@@ -114,16 +114,8 @@ impl AnimaDesktopApp {
         let canvas_shader_ready = canvas_shader::init_canvas_shader(cc);
         let lang = settings.resolved_language();
         let backend = DesktopBackend::new(models_dir, cc.egui_ctx.clone())?;
-        if let Some(strategy) = settings.resolved_vram_strategy() {
-            backend.set_vram_strategy(strategy);
-        }
-        backend.set_cache_max_entries(settings.performance.cache_max_entries);
-        let schema_map: HashMap<String, NodeSchema> = backend
-            .schemas()
-            .iter()
-            .cloned()
-            .map(|s| (s.id.clone(), s))
-            .collect();
+        sync_backend_perf(&backend, &settings);
+        let schema_map = build_schema_map(&backend);
         let snarl = workflow_to_snarl(&default_workflow(), &schema_map);
         let status_text = tr_fmt(
             "Ready ({} models, {})",
@@ -562,11 +554,7 @@ impl AnimaDesktopApp {
         }
         if action.runtime_changed {
             self.settings.apply_runtime_overrides();
-            if let Some(strategy) = self.settings.resolved_vram_strategy() {
-                self.backend.set_vram_strategy(strategy);
-            }
-            self.backend
-                .set_cache_max_entries(self.settings.performance.cache_max_entries);
+            sync_backend_perf(&self.backend, &self.settings);
         }
         if action.clear_cache {
             self.backend.clear_cache();
@@ -583,13 +571,7 @@ impl AnimaDesktopApp {
         let models = self.backend.models();
         self.teacache_panel.set_models_dir(&dir, models);
         self.quality_panel.set_models_dir(&dir);
-        self.schema_map = self
-            .backend
-            .schemas()
-            .iter()
-            .cloned()
-            .map(|s| (s.id.clone(), s))
-            .collect();
+        self.schema_map = build_schema_map(&self.backend);
         self.refresh_ready_status();
     }
 
@@ -691,11 +673,14 @@ impl AnimaDesktopApp {
 
     fn render_sidebar(&mut self, ui: &mut egui::Ui) {
         let prev_strategy = self.backend.vram_strategy();
+        let prev_budget = self.backend.vram_budget_percent();
         let res = render_sidebar_panel(ui, &self.backend, self.cached_vram_mb, self.lang);
         let new_strategy = self.backend.vram_strategy();
-        if new_strategy != prev_strategy {
+        let new_budget = self.backend.vram_budget_percent();
+        if new_strategy != prev_strategy || new_budget != prev_budget {
             self.settings.performance.vram_strategy =
                 VramStrategySetting::from_strategy(new_strategy);
+            self.settings.performance.vram_budget_percent = new_budget;
             let _ = self.settings.save();
         }
         if res.do_unload {
@@ -709,6 +694,21 @@ impl AnimaDesktopApp {
             self.refresh_models();
         }
     }
+}
+
+fn sync_backend_perf(backend: &DesktopBackend, settings: &AppSettings) {
+    backend.set_vram_strategy(settings.resolved_vram_strategy());
+    backend.set_vram_budget_percent(settings.performance.vram_budget_percent);
+    backend.set_cache_max_entries(settings.performance.cache_max_entries);
+}
+
+fn build_schema_map(backend: &DesktopBackend) -> HashMap<String, NodeSchema> {
+    backend
+        .schemas()
+        .iter()
+        .cloned()
+        .map(|s| (s.id.clone(), s))
+        .collect()
 }
 
 impl eframe::App for AnimaDesktopApp {

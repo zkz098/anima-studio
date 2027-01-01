@@ -1,7 +1,9 @@
 use std::fs;
 use std::path::PathBuf;
 
-use anima_core::VramStrategy;
+use anima_core::{
+    DEFAULT_VRAM_BUDGET_PERCENT, MAX_VRAM_BUDGET_PERCENT, MIN_VRAM_BUDGET_PERCENT, VramStrategy,
+};
 use anima_cuda_ops::AttnBackend;
 use anima_models::anima::{
     set_fbcache_cond_graph_override, set_nvfp4_fused_qkv_override, set_sage_qkv_rope_override,
@@ -82,6 +84,7 @@ impl VramStrategySetting {
 
     pub const fn from_strategy(strategy: VramStrategy) -> Self {
         match strategy {
+            VramStrategy::AutoBudget => VramStrategySetting::Auto,
             VramStrategy::HighVram => VramStrategySetting::High,
             VramStrategy::NormalVram => VramStrategySetting::Normal,
             VramStrategy::LowVram => VramStrategySetting::Low,
@@ -134,6 +137,7 @@ pub struct PathSettings {
 #[serde(default)]
 pub struct PerformanceSettings {
     pub vram_strategy: VramStrategySetting,
+    pub vram_budget_percent: u8,
     pub cache_max_entries: usize,
     pub attn_backend: AttnBackendSetting,
     pub vae_flash_attn: bool,
@@ -146,6 +150,7 @@ impl Default for PerformanceSettings {
     fn default() -> Self {
         Self {
             vram_strategy: VramStrategySetting::Auto,
+            vram_budget_percent: DEFAULT_VRAM_BUDGET_PERCENT,
             cache_max_entries: DEFAULT_CACHE_MAX_ENTRIES,
             attn_backend: AttnBackendSetting::Auto,
             vae_flash_attn: true,
@@ -178,6 +183,10 @@ impl AppSettings {
                 Ok(mut settings) => {
                     settings.performance.cache_max_entries =
                         settings.performance.cache_max_entries.max(1);
+                    settings.performance.vram_budget_percent = settings
+                        .performance
+                        .vram_budget_percent
+                        .clamp(MIN_VRAM_BUDGET_PERCENT, MAX_VRAM_BUDGET_PERCENT);
                     settings
                 }
                 Err(err) => {
@@ -238,8 +247,20 @@ impl AppSettings {
         self.general.language.resolve()
     }
 
-    pub fn resolved_vram_strategy(&self) -> Option<VramStrategy> {
-        self.performance.vram_strategy.to_strategy()
+    pub fn resolved_vram_strategy(&self) -> VramStrategy {
+        match self.performance.vram_strategy.to_strategy() {
+            Some(strategy) => strategy,
+            None => match std::env::var("ANIMA_VRAM_STRATEGY")
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "high" | "highvram" => VramStrategy::HighVram,
+                "normal" | "normalvram" => VramStrategy::NormalVram,
+                "low" | "lowvram" => VramStrategy::LowVram,
+                _ => VramStrategy::AutoBudget,
+            },
+        }
     }
 
     pub fn apply_runtime_overrides(&self) {
@@ -290,6 +311,7 @@ mod tests {
             },
             performance: PerformanceSettings {
                 vram_strategy: VramStrategySetting::Low,
+                vram_budget_percent: 80,
                 cache_max_entries: 128,
                 attn_backend: AttnBackendSetting::Fa2,
                 vae_flash_attn: false,
@@ -317,6 +339,10 @@ models_dir = "D:\\Models"
         assert_eq!(
             decoded.performance.cache_max_entries,
             DEFAULT_CACHE_MAX_ENTRIES
+        );
+        assert_eq!(
+            decoded.performance.vram_budget_percent,
+            DEFAULT_VRAM_BUDGET_PERCENT
         );
         assert!(decoded.performance.vae_flash_attn);
         assert!(!decoded.performance.fbcache_cond_graph);

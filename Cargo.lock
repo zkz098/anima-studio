@@ -246,6 +246,7 @@ dependencies = [
  "proptest",
  "serde_json",
  "tokio-util",
+ "tracing",
 ]
 
 [[package]]
@@ -267,6 +268,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokenizers",
+ "tracing",
 ]
 
 [[package]]

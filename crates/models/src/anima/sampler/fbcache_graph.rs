@@ -265,8 +265,9 @@ impl FbCacheGraphState {
                 self.cond_graph_needs_reset = true;
             }
             Err(e) => {
-                eprintln!(
-                    "warning: Conditional FBCache graph failed, falling back to 3-stage graph: {e}"
+                tracing::warn!(
+                    error = %e,
+                    "Conditional FBCache graph failed, falling back to 3-stage graph"
                 );
                 self.cond_graph_failed = true;
             }
@@ -274,15 +275,16 @@ impl FbCacheGraphState {
     }
 
     fn run_3stage(&mut self, args: &FbCacheExecArgs<'_>, fbcache_hits: &mut usize) -> Result<()> {
-        if self.graph_head.is_none() {
+        if !self.failed && self.graph_head.is_none() {
             match anima_cuda_ops::capture_cuda_graph(args.device, || {
                 self.run_head_eager(args)
                     .map_err(|e| candle_core::Error::Msg(e.to_string()))
             }) {
                 Ok(g) => self.graph_head = Some(g),
                 Err(e) => {
-                    eprintln!(
-                        "warning: FBCache Head CUDA Graph capture failed, falling back to eager: {e}"
+                    tracing::warn!(
+                        error = %e,
+                        "FBCache Head CUDA Graph capture failed, falling back to eager"
                     );
                     self.failed = true;
                 }
@@ -323,8 +325,9 @@ impl FbCacheGraphState {
             }) {
                 Ok(g) => self.graph_body = Some(g),
                 Err(e) => {
-                    eprintln!(
-                        "warning: FBCache Body CUDA Graph capture failed, falling back to eager: {e}"
+                    tracing::warn!(
+                        error = %e,
+                        "FBCache Body CUDA Graph capture failed, falling back to eager"
                     );
                     self.failed = true;
                 }
@@ -353,8 +356,9 @@ impl FbCacheGraphState {
             }) {
                 Ok(g) => self.graph_tail = Some(g),
                 Err(e) => {
-                    eprintln!(
-                        "warning: FBCache Tail CUDA Graph capture failed, falling back to eager: {e}"
+                    tracing::warn!(
+                        error = %e,
+                        "FBCache Tail CUDA Graph capture failed, falling back to eager"
                     );
                     self.failed = true;
                 }

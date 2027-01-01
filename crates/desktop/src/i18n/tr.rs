@@ -53,4 +53,16 @@ mod tests {
         const ABSENT: &str = "a message that is not in any catalog";
         assert_eq!(tr(ABSENT, Language::ZhCn), ABSENT);
     }
+
+    #[test]
+    fn catalog_is_strictly_sorted_by_msgid() {
+        for pair in CATALOG.windows(2) {
+            assert!(
+                pair[0].msgid < pair[1].msgid,
+                "CATALOG not strictly sorted: {:?} >= {:?}",
+                pair[0].msgid,
+                pair[1].msgid
+            );
+        }
+    }
 }

@@ -88,9 +88,14 @@ impl std::fmt::Debug for Value {
     }
 }
 
+pub const DEFAULT_VRAM_BUDGET_PERCENT: u8 = 85;
+pub const MIN_VRAM_BUDGET_PERCENT: u8 = 50;
+pub const MAX_VRAM_BUDGET_PERCENT: u8 = 95;
+
 /// Explicit memory management strategy for NVIDIA GPU + CPU systems.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum VramStrategy {
+    AutoBudget,
     HighVram,
     NormalVram,
     LowVram,

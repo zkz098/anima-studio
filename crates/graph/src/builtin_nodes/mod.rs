@@ -2,6 +2,7 @@ mod image_nodes;
 mod image_schemas;
 mod nodes;
 mod pool;
+mod vram_budget;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -330,7 +331,7 @@ pub fn build_default_registry_with_pool(
         models_dir,
         device,
         dtype,
-        pool,
+        pool: Arc::clone(&pool),
         schema: NodeSchema {
             id: "anima.KSampler".into(),
             display_name: "KSampler (Flow Matching)".into(),
@@ -486,6 +487,7 @@ pub fn build_default_registry_with_pool(
     });
 
     reg.register(VaeDecodeNode {
+        pool: Arc::clone(&pool),
         schema: NodeSchema {
             id: "anima.VAEDecode".into(),
             display_name: "VAE Decode".into(),

@@ -561,3 +561,12 @@ msgstr "Type a command or node..."
 
 msgid "View"
 msgstr "View"
+
+msgid "Auto (Budget)"
+msgstr "Auto (Budget)"
+
+msgid "Budget:"
+msgstr "Budget:"
+
+msgid "Max VRAM Budget (ANIMA_VRAM_BUDGET_PERCENT):"
+msgstr "Max VRAM Budget (ANIMA_VRAM_BUDGET_PERCENT):"
