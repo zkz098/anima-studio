@@ -77,19 +77,45 @@ fn step_euler_ancestral(
     v: &Tensor,
     sigma: f32,
     sigma_next: f32,
+    seed: u64,
+    step_idx: usize,
     rng: &mut StdRng,
 ) -> Result<Tensor> {
     let s = sigma as f64;
+    let sn = sigma_next as f64;
+    let (s_down, s_up) = if sigma_next <= 1e-6 {
+        (0.0, 0.0)
+    } else {
+        let su = ((sn * sn * (s * s - sn * sn).max(0.0)) / (s * s).max(1e-12))
+            .sqrt()
+            .min(sn);
+        let sd = (sn * sn - su * su).max(0.0).sqrt();
+        (sd, su)
+    };
+    if anima_cuda_ops::cuda_available()
+        && x.device().is_cuda()
+        && x.dtype() == DType::F32
+        && v.dtype() == DType::F32
+        && x.is_contiguous()
+    {
+        anima_cuda_ops::euler_ancestral_step_f32(
+            x,
+            v,
+            sigma,
+            sigma_next,
+            s_down as f32,
+            s_up as f32,
+            seed,
+            step_idx as u64,
+        )?;
+        return Ok(x.clone());
+    }
+
     let x0 = (x - (v * s)?)?;
     if sigma_next <= 1e-6 {
         return Ok(x0);
     }
-    let sn = sigma_next as f64;
     let eps_hat = (&x0 + v)?;
-    let s_up = ((sn * sn * (s * s - sn * sn).max(0.0)) / (s * s).max(1e-12))
-        .sqrt()
-        .min(sn);
-    let s_down = (sn * sn - s_up * s_up).max(0.0).sqrt();
     // Preserve exact rectified-flow marginal: x_{t_next} = (1 - sn) * x0 + s_down * eps_hat + s_up * noise.
     let x_det = ((&x0 * (1.0 - sn))? + (&eps_hat * s_down)?)?;
     if s_up > 1e-9 {
@@ -108,8 +134,42 @@ fn step_dpmpp2m(
     prev_x0: &mut Option<Tensor>,
     prev_h: &mut f64,
 ) -> Result<Tensor> {
-    let x0 = (x - (v * sigma as f64)?)?;
     let h = log_snr_step(sigma, sigma_next);
+    let ratio = if sigma > 1e-6 {
+        (sigma_next / sigma) as f64
+    } else {
+        0.0
+    };
+    if anima_cuda_ops::cuda_available()
+        && x.device().is_cuda()
+        && x.dtype() == DType::F32
+        && v.dtype() == DType::F32
+        && x.is_contiguous()
+    {
+        let has_prev = prev_x0.is_some() && prev_h.abs() > 1e-9 && sigma_next > 1e-6;
+        let corr_coeff = if has_prev {
+            (0.5 * (h / *prev_h)) as f32
+        } else {
+            0.0
+        };
+        let prev_buf = match prev_x0 {
+            Some(buf) => buf,
+            None => prev_x0.insert(Tensor::zeros_like(x)?),
+        };
+        anima_cuda_ops::dpmpp2m_step_f32_v(
+            x,
+            v,
+            prev_buf,
+            has_prev,
+            sigma,
+            ratio as f32,
+            corr_coeff,
+        )?;
+        *prev_h = h;
+        return Ok(x.clone());
+    }
+
+    let x0 = (x - (v * sigma as f64)?)?;
     let d_eff = if let Some(ref last_x0) = *prev_x0
         && prev_h.abs() > 1e-9
         && sigma_next > 1e-6
@@ -119,16 +179,12 @@ fn step_dpmpp2m(
     } else {
         x0.clone()
     };
-    let ratio = if sigma > 1e-6 {
-        (sigma_next / sigma) as f64
-    } else {
-        0.0
-    };
     *prev_x0 = Some(x0);
     *prev_h = h;
     Ok(((x * ratio)? + (&d_eff * (1.0 - ratio))?)?)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn step_dpmpp2m_sde(
     x: &Tensor,
     v: &Tensor,
@@ -136,16 +192,63 @@ fn step_dpmpp2m_sde(
     sigma_next: f32,
     prev_x0: &mut Option<Tensor>,
     prev_h: &mut f64,
+    seed: u64,
+    step_idx: usize,
     rng: &mut StdRng,
 ) -> Result<Tensor> {
     let s = sigma as f64;
+    let sn = sigma_next as f64;
+    let h = if sigma_next <= 1e-6 {
+        0.0
+    } else {
+        log_snr_step(sigma, sigma_next)
+    };
+    if anima_cuda_ops::cuda_available()
+        && x.device().is_cuda()
+        && x.dtype() == DType::F32
+        && v.dtype() == DType::F32
+        && x.is_contiguous()
+    {
+        let has_prev = prev_x0.is_some() && prev_h.abs() > 1e-9 && sigma_next > 1e-6;
+        let corr_coeff = if has_prev {
+            (0.5 * (h / *prev_h).clamp(0.0, 2.0)) as f32
+        } else {
+            0.0
+        };
+        let (s_down, s_up) = if sigma_next <= 1e-6 {
+            (0.0, 0.0)
+        } else {
+            let su = (-(-2.0 * h).exp_m1()).max(0.0).sqrt() * sn;
+            let sd = (sn * sn - su * su).max(0.0).sqrt();
+            (sd, su)
+        };
+        let prev_buf = match prev_x0 {
+            Some(buf) => buf,
+            None => prev_x0.insert(Tensor::zeros_like(x)?),
+        };
+        anima_cuda_ops::dpmpp2m_sde_step_f32(
+            x,
+            v,
+            prev_buf,
+            has_prev,
+            sigma,
+            sigma_next,
+            corr_coeff,
+            s_down as f32,
+            s_up as f32,
+            seed,
+            step_idx as u64,
+        )?;
+        *prev_h = h;
+        return Ok(x.clone());
+    }
+
     let x0 = (x - (v * s)?)?;
     if sigma_next <= 1e-6 {
         *prev_x0 = Some(x0.clone());
         *prev_h = 0.0;
         return Ok(x0);
     }
-    let h = log_snr_step(sigma, sigma_next);
     let d_eff = if let Some(ref last_x0) = *prev_x0
         && prev_h.abs() > 1e-9
     {
@@ -154,7 +257,6 @@ fn step_dpmpp2m_sde(
     } else {
         x0.clone()
     };
-    let sn = sigma_next as f64;
     // Preserve exact rectified-flow marginal: x_{t_next} = (1 - sn) * d_eff + s_down * eps_hat + s_up * noise.
     let eps_hat = (&x0 + v)?;
     let s_up = (-(-2.0 * h).exp_m1()).max(0.0).sqrt() * sn;
@@ -187,6 +289,55 @@ impl UniPcState {
 
     /// 2nd-order UniPC (UniP predictor + UniC corrector) using 1 NFE per step in log-SNR space.
     fn step(&mut self, x: &Tensor, v: &Tensor, sigma: f32, sigma_next: f32) -> Result<Tensor> {
+        let h = log_snr_step(sigma, sigma_next);
+        let ratio = if sigma > 1e-6 {
+            (sigma_next / sigma) as f64
+        } else {
+            0.0
+        };
+        if anima_cuda_ops::cuda_available()
+            && x.device().is_cuda()
+            && x.dtype() == DType::F32
+            && v.dtype() == DType::F32
+            && x.is_contiguous()
+        {
+            let has_prev_corr = self.prev_x.is_some()
+                && self.prev_x0.is_some()
+                && self.prev_h.abs() > 1e-9
+                && self.prev_sigma > 1e-6;
+            let has_prev_pred =
+                self.prev_x0.is_some() && self.prev_h.abs() > 1e-9 && sigma_next > 1e-6;
+            let pred_corr_coeff = if has_prev_pred {
+                (0.5 * (h / self.prev_h)) as f32
+            } else {
+                0.0
+            };
+            let px_buf = match &mut self.prev_x {
+                Some(buf) => buf,
+                None => self.prev_x.insert(Tensor::zeros_like(x)?),
+            };
+            let px0_buf = match &mut self.prev_x0 {
+                Some(buf) => buf,
+                None => self.prev_x0.insert(Tensor::zeros_like(x)?),
+            };
+            anima_cuda_ops::unipc_step_f32(
+                x,
+                v,
+                px_buf,
+                px0_buf,
+                has_prev_corr,
+                has_prev_pred,
+                sigma,
+                ratio as f32,
+                self.prev_ratio as f32,
+                pred_corr_coeff,
+            )?;
+            self.prev_h = h;
+            self.prev_sigma = sigma as f64;
+            self.prev_ratio = ratio;
+            return Ok(x.clone());
+        }
+
         let x0 = (x - (v * sigma as f64)?)?;
         // UniC corrector refinement on the current state using the newly evaluated x0.
         let x_corr = if let (Some(px), Some(px0)) = (&self.prev_x, &self.prev_x0)
@@ -200,12 +351,6 @@ impl UniPcState {
             x.clone()
         };
 
-        let h = log_snr_step(sigma, sigma_next);
-        let ratio = if sigma > 1e-6 {
-            (sigma_next / sigma) as f64
-        } else {
-            0.0
-        };
         let d_pred = if let Some(ref px0) = self.prev_x0
             && self.prev_h.abs() > 1e-9
             && sigma_next > 1e-6
@@ -262,15 +407,20 @@ where
     F: FnMut(usize, usize, f32, &Tensor) -> bool,
 {
     let mut x = if x.dtype() == DType::F32 {
-        x
+        x.contiguous()?
     } else {
-        x.to_dtype(DType::F32)?
+        x.to_dtype(DType::F32)?.contiguous()?
     };
+    if anima_cuda_ops::cuda_available() && x.device().is_cuda() {
+        // Detach storage so in-place fused CUDA step kernels never mutate caller-held buffers.
+        x = x.copy()?;
+    }
     let total_steps = sigmas.len().saturating_sub(1);
     let mut prev_x0: Option<Tensor> = None;
     let mut prev_h: f64 = 0.0;
     let mut unipc = UniPcState::new();
-    let mut rng = StdRng::seed_from_u64(seed.wrapping_add(0x9E37_79B9_7F4A_7C15));
+    let sde_seed = seed.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut rng = StdRng::seed_from_u64(sde_seed);
 
     for i in 0..total_steps {
         let step_start = Instant::now();
@@ -285,9 +435,21 @@ where
         };
 
         let x_step = match sampler {
-            SamplerKind::Euler => (&x + (&v * dt)?)?,
+            SamplerKind::Euler => {
+                if anima_cuda_ops::cuda_available()
+                    && x.device().is_cuda()
+                    && x.dtype() == DType::F32
+                    && v.dtype() == DType::F32
+                    && x.is_contiguous()
+                {
+                    anima_cuda_ops::euler_step_f32_v(&x, &v, dt as f32)?;
+                    x.clone()
+                } else {
+                    (&x + (&v * dt)?)?
+                }
+            }
             SamplerKind::EulerAncestral => {
-                step_euler_ancestral(&x, &v, sigma, sigma_next, &mut rng)?
+                step_euler_ancestral(&x, &v, sigma, sigma_next, sde_seed, i, &mut rng)?
             }
             SamplerKind::Heun => step_heun(&x, &v, sigma_next, dt, i, &mut eval_v)?,
             SamplerKind::DpmPlusPlus2M => {
@@ -300,6 +462,8 @@ where
                 sigma_next,
                 &mut prev_x0,
                 &mut prev_h,
+                sde_seed,
+                i,
                 &mut rng,
             )?,
             SamplerKind::UniPC => unipc.step(&x, &v, sigma, sigma_next)?,

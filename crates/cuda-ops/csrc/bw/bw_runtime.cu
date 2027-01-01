@@ -506,5 +506,242 @@ extern "C" int anima_cfg_dpmpp2m_step_f32(void* x_f32_inout, const void* v_b_bf1
 }
 
 // ============================================================================
+// GPU Deterministic Philox-4x32-10 PRNG + Fused Flow-Matching ODE/SDE Solvers
+// ============================================================================
+
+__device__ __forceinline__ uint4 philox4x32_10(uint4 ctr, uint2 key) {
+    constexpr uint32_t M0 = 0xD2511F53u;
+    constexpr uint32_t M1 = 0xCD9E8D57u;
+    constexpr uint32_t W0 = 0x9E3779B9u;
+    constexpr uint32_t W1 = 0xBB67AE85u;
+#pragma unroll
+    for (int r = 0; r < 10; ++r) {
+        uint32_t hi0 = __umulhi(M0, ctr.x);
+        uint32_t lo0 = M0 * ctr.x;
+        uint32_t hi1 = __umulhi(M1, ctr.z);
+        uint32_t lo1 = M1 * ctr.z;
+        ctr = make_uint4(hi1 ^ ctr.y ^ key.x, lo1, hi0 ^ ctr.w ^ key.y, lo0);
+        key.x += W0;
+        key.y += W1;
+    }
+    return ctr;
+}
+
+__device__ __forceinline__ float4 philox_normal4(uint64_t seed, uint64_t offset, uint32_t idx4) {
+    constexpr float INV_2_32 = 2.3283064365386963e-10f; // 1.0 / 2^32
+    constexpr float TWO_PI = 6.2831853071795864769f;
+    uint4 ctr = make_uint4(idx4, 0u, static_cast<uint32_t>(offset), static_cast<uint32_t>(offset >> 32));
+    uint2 key = make_uint2(static_cast<uint32_t>(seed), static_cast<uint32_t>(seed >> 32));
+    uint4 u = philox4x32_10(ctr, key);
+    // Map to (0, 1] open at 0 so logf is finite.
+    float u0 = (static_cast<float>(u.x) + 0.5f) * INV_2_32;
+    float u1 = (static_cast<float>(u.y) + 0.5f) * INV_2_32;
+    float u2 = (static_cast<float>(u.z) + 0.5f) * INV_2_32;
+    float u3 = (static_cast<float>(u.w) + 0.5f) * INV_2_32;
+    float r0 = sqrtf(-2.0f * logf(fmaxf(u0, 1e-37f)));
+    float r1 = sqrtf(-2.0f * logf(fmaxf(u2, 1e-37f)));
+    float s0, c0, s1, c1;
+    __sincosf(TWO_PI * u1, &s0, &c0);
+    __sincosf(TWO_PI * u3, &s1, &c1);
+    return make_float4(r0 * c0, r0 * s0, r1 * c1, r1 * s1);
+}
+
+__global__ void philox_randn_f32_kernel(float* __restrict__ out, size_t n_elems, uint64_t seed, uint64_t offset) {
+    size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    size_t base = tid * 4;
+    if (base >= n_elems) return;
+    float4 z = philox_normal4(seed, offset, static_cast<uint32_t>(tid));
+    out[base] = z.x;
+    if (base + 1 < n_elems) out[base + 1] = z.y;
+    if (base + 2 < n_elems) out[base + 2] = z.z;
+    if (base + 3 < n_elems) out[base + 3] = z.w;
+}
+
+extern "C" int anima_philox_randn_f32(void* out_f32, size_t n_elems, uint64_t seed, uint64_t offset, void* stream_ptr) {
+    if (n_elems == 0) return 0;
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    size_t n4 = (n_elems + 3) / 4;
+    int threads = 256;
+    int blocks = static_cast<int>((n4 + threads - 1) / threads);
+    philox_randn_f32_kernel<<<blocks, threads, 0, stream>>>(reinterpret_cast<float*>(out_f32), n_elems, seed, offset);
+    return static_cast<int>(cudaGetLastError());
+}
+
+__global__ void euler_step_f32_v_kernel(float* __restrict__ x_inout, const float* __restrict__ v, float dt,
+                                        size_t n_elems) {
+    size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i < n_elems) {
+        x_inout[i] += v[i] * dt;
+    }
+}
+
+extern "C" int anima_euler_step_f32_v(void* x_f32_inout, const void* v_f32, float dt, size_t n_elems,
+                                      void* stream_ptr) {
+    if (n_elems == 0) return 0;
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    int threads = 256;
+    int blocks = static_cast<int>((n_elems + threads - 1) / threads);
+    euler_step_f32_v_kernel<<<blocks, threads, 0, stream>>>(reinterpret_cast<float*>(x_f32_inout),
+                                                            reinterpret_cast<const float*>(v_f32), dt, n_elems);
+    return static_cast<int>(cudaGetLastError());
+}
+
+__global__ void dpmpp2m_step_f32_v_kernel(float* __restrict__ x_inout, const float* __restrict__ v,
+                                          float* __restrict__ prev_x0_inout, int has_prev, float sigma, float ratio,
+                                          float corr_coeff, size_t n_elems) {
+    size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n_elems) return;
+    float x = x_inout[i];
+    float x0 = x - sigma * v[i];
+    float d_eff = x0;
+    if (has_prev) {
+        float last_x0 = prev_x0_inout[i];
+        d_eff = x0 + (x0 - last_x0) * corr_coeff;
+    }
+    prev_x0_inout[i] = x0;
+    x_inout[i] = x * ratio + d_eff * (1.0f - ratio);
+}
+
+extern "C" int anima_dpmpp2m_step_f32_v(void* x_f32_inout, const void* v_f32, void* prev_x0_f32_inout, int has_prev,
+                                        float sigma, float ratio, float corr_coeff, size_t n_elems, void* stream_ptr) {
+    if (n_elems == 0) return 0;
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    int threads = 256;
+    int blocks = static_cast<int>((n_elems + threads - 1) / threads);
+    dpmpp2m_step_f32_v_kernel<<<blocks, threads, 0, stream>>>(
+        reinterpret_cast<float*>(x_f32_inout), reinterpret_cast<const float*>(v_f32),
+        reinterpret_cast<float*>(prev_x0_f32_inout), has_prev, sigma, ratio, corr_coeff, n_elems);
+    return static_cast<int>(cudaGetLastError());
+}
+
+__global__ void euler_ancestral_step_f32_kernel(float* __restrict__ x_inout, const float* __restrict__ v, float sigma,
+                                                float sigma_next, float s_down, float s_up, uint64_t seed,
+                                                uint64_t offset, size_t n_elems) {
+    size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    size_t base = tid * 4;
+    if (base >= n_elems) return;
+    float4 z = (s_up > 1e-9f) ? philox_normal4(seed, offset, static_cast<uint32_t>(tid)) : make_float4(0.f, 0.f, 0.f, 0.f);
+    float zs[4] = {z.x, z.y, z.z, z.w};
+    float one_minus_sn = 1.0f - sigma_next;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        size_t idx = base + k;
+        if (idx >= n_elems) break;
+        float x = x_inout[idx];
+        float vi = v[idx];
+        float x0 = x - vi * sigma;
+        if (sigma_next <= 1e-6f) {
+            x_inout[idx] = x0;
+        } else {
+            float eps_hat = x0 + vi;
+            x_inout[idx] = x0 * one_minus_sn + eps_hat * s_down + zs[k] * s_up;
+        }
+    }
+}
+
+extern "C" int anima_euler_ancestral_step_f32(void* x_f32_inout, const void* v_f32, float sigma, float sigma_next,
+                                              float s_down, float s_up, uint64_t seed, uint64_t offset, size_t n_elems,
+                                              void* stream_ptr) {
+    if (n_elems == 0) return 0;
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    size_t n4 = (n_elems + 3) / 4;
+    int threads = 256;
+    int blocks = static_cast<int>((n4 + threads - 1) / threads);
+    euler_ancestral_step_f32_kernel<<<blocks, threads, 0, stream>>>(
+        reinterpret_cast<float*>(x_f32_inout), reinterpret_cast<const float*>(v_f32), sigma, sigma_next, s_down, s_up,
+        seed, offset, n_elems);
+    return static_cast<int>(cudaGetLastError());
+}
+
+__global__ void dpmpp2m_sde_step_f32_kernel(float* __restrict__ x_inout, const float* __restrict__ v,
+                                            float* __restrict__ prev_x0_inout, int has_prev, float sigma,
+                                            float sigma_next, float corr_coeff, float s_down, float s_up, uint64_t seed,
+                                            uint64_t offset, size_t n_elems) {
+    size_t tid = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    size_t base = tid * 4;
+    if (base >= n_elems) return;
+    float4 z = (sigma_next > 1e-6f && s_up > 1e-9f) ? philox_normal4(seed, offset, static_cast<uint32_t>(tid))
+                                                    : make_float4(0.f, 0.f, 0.f, 0.f);
+    float zs[4] = {z.x, z.y, z.z, z.w};
+    float one_minus_sn = 1.0f - sigma_next;
+#pragma unroll
+    for (int k = 0; k < 4; ++k) {
+        size_t idx = base + k;
+        if (idx >= n_elems) break;
+        float x = x_inout[idx];
+        float vi = v[idx];
+        float x0 = x - vi * sigma;
+        if (sigma_next <= 1e-6f) {
+            prev_x0_inout[idx] = x0;
+            x_inout[idx] = x0;
+        } else {
+            float d_eff = x0;
+            if (has_prev) {
+                float last_x0 = prev_x0_inout[idx];
+                d_eff = x0 + (x0 - last_x0) * corr_coeff;
+            }
+            float eps_hat = x0 + vi;
+            prev_x0_inout[idx] = x0;
+            x_inout[idx] = d_eff * one_minus_sn + eps_hat * s_down + zs[k] * s_up;
+        }
+    }
+}
+
+extern "C" int anima_dpmpp2m_sde_step_f32(void* x_f32_inout, const void* v_f32, void* prev_x0_f32_inout, int has_prev,
+                                          float sigma, float sigma_next, float corr_coeff, float s_down, float s_up,
+                                          uint64_t seed, uint64_t offset, size_t n_elems, void* stream_ptr) {
+    if (n_elems == 0) return 0;
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    size_t n4 = (n_elems + 3) / 4;
+    int threads = 256;
+    int blocks = static_cast<int>((n4 + threads - 1) / threads);
+    dpmpp2m_sde_step_f32_kernel<<<blocks, threads, 0, stream>>>(
+        reinterpret_cast<float*>(x_f32_inout), reinterpret_cast<const float*>(v_f32),
+        reinterpret_cast<float*>(prev_x0_f32_inout), has_prev, sigma, sigma_next, corr_coeff, s_down, s_up, seed,
+        offset, n_elems);
+    return static_cast<int>(cudaGetLastError());
+}
+
+__global__ void unipc_step_f32_kernel(float* __restrict__ x_inout, const float* __restrict__ v,
+                                      float* __restrict__ prev_x_inout, float* __restrict__ prev_x0_inout,
+                                      int has_prev_corr, int has_prev_pred, float sigma, float ratio, float prev_ratio,
+                                      float pred_corr_coeff, size_t n_elems) {
+    size_t i = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= n_elems) return;
+    float x = x_inout[i];
+    float x0 = x - sigma * v[i];
+    float px0 = prev_x0_inout[i];
+    float x_corr = x;
+    if (has_prev_corr) {
+        float px = prev_x_inout[i];
+        float d_corr = x0 - px0;
+        float x_pred_corr = px * prev_ratio + px0 * (1.0f - prev_ratio);
+        x_corr = x_pred_corr + d_corr * (0.5f * (1.0f - prev_ratio));
+    }
+    float d_pred = x0;
+    if (has_prev_pred) {
+        d_pred = x0 + (x0 - px0) * pred_corr_coeff;
+    }
+    prev_x_inout[i] = x_corr;
+    prev_x0_inout[i] = x0;
+    x_inout[i] = x_corr * ratio + d_pred * (1.0f - ratio);
+}
+
+extern "C" int anima_unipc_step_f32(void* x_f32_inout, const void* v_f32, void* prev_x_f32_inout,
+                                    void* prev_x0_f32_inout, int has_prev_corr, int has_prev_pred, float sigma,
+                                    float ratio, float prev_ratio, float pred_corr_coeff, size_t n_elems,
+                                    void* stream_ptr) {
+    if (n_elems == 0) return 0;
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    int threads = 256;
+    int blocks = static_cast<int>((n_elems + threads - 1) / threads);
+    unipc_step_f32_kernel<<<blocks, threads, 0, stream>>>(
+        reinterpret_cast<float*>(x_f32_inout), reinterpret_cast<const float*>(v_f32),
+        reinterpret_cast<float*>(prev_x_f32_inout), reinterpret_cast<float*>(prev_x0_f32_inout), has_prev_corr,
+        has_prev_pred, sigma, ratio, prev_ratio, pred_corr_coeff, n_elems);
+    return static_cast<int>(cudaGetLastError());
+}
+
+// ============================================================================
 // Phase 2.2: CUDA 12.4+/13.1 Conditional Graph Node for Zero-Sync FBCache
 // ============================================================================

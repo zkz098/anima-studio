@@ -515,6 +515,94 @@ pub fn vae_accum_nhwc_f32_to_image_f32_inplace(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn vae_tile_scatter_add_nchw_bf16(
+    tile_nchw: &Tensor,
+    accum_nchw: &Tensor,
+    weight_sum: &Tensor,
+    gy: usize,
+    gx: usize,
+    feather: usize,
+    has_top: bool,
+    has_bottom: bool,
+    has_left: bool,
+    has_right: bool,
+) -> Result<()> {
+    let (b, c, oh, ow) = tile_nchw.dims4()?;
+    let (ab, ac, out_h, out_w) = accum_nchw.dims4()?;
+    if ac != c || ab != b {
+        bail!("vae_tile_scatter_add_nchw_bf16 shape mismatch");
+    }
+    let tile = tile_nchw.to_dtype(DType::BF16)?.contiguous()?;
+    let (ts, tl) = tile.storage_and_layout();
+    let (acs, acl) = accum_nchw.storage_and_layout();
+    let (ws, wl) = weight_sum.storage_and_layout();
+    let (Storage::Cuda(tc), Storage::Cuda(acc), Storage::Cuda(wc)) = (&*ts, &*acs, &*ws) else {
+        bail!("vae_tile_scatter_add_nchw_bf16 requires CUDA tensors");
+    };
+    let stream = tc.device.cuda_stream();
+    let (tp, _gt) = bf16_ptr(tc, tl, &stream)?;
+    let (ap, _ga) = f32_ptr(acc, acl, &stream)?;
+    let (wp, _gw) = f32_ptr(wc, wl, &stream)?;
+    // SAFETY: All device pointers passed to `anima_vae_tile_scatter_add_nchw_bf16` come from live `CudaStorage` allocations with validated shapes/dtypes on the active stream.
+    let rc = unsafe {
+        anima_vae_tile_scatter_add_nchw_bf16(
+            tp as *const c_void,
+            ap as *mut c_void,
+            wp as *mut c_void,
+            b as i32,
+            c as i32,
+            oh as i32,
+            ow as i32,
+            out_h as i32,
+            out_w as i32,
+            gy as i32,
+            gx as i32,
+            feather as i32,
+            i32::from(has_top),
+            i32::from(has_bottom),
+            i32::from(has_left),
+            i32::from(has_right),
+            stream.cu_stream() as *mut c_void,
+        )
+    };
+    if rc != 0 {
+        bail!("anima_vae_tile_scatter_add_nchw_bf16 failed with error code {rc}");
+    }
+    Ok(())
+}
+
+pub fn vae_accum_nchw_f32_normalize_inplace(
+    accum_nchw: &Tensor,
+    weight_sum: &Tensor,
+) -> Result<()> {
+    let (b, c, h, w) = accum_nchw.dims4()?;
+    let (acs, acl) = accum_nchw.storage_and_layout();
+    let (ws, wl) = weight_sum.storage_and_layout();
+    let (Storage::Cuda(acc), Storage::Cuda(wc)) = (&*acs, &*ws) else {
+        bail!("vae_accum_nchw_f32_normalize_inplace requires CUDA tensors");
+    };
+    let stream = acc.device.cuda_stream();
+    let (ap, _ga) = f32_ptr(acc, acl, &stream)?;
+    let (wp, _gw) = f32_ptr(wc, wl, &stream)?;
+    // SAFETY: All device pointers passed to `anima_vae_accum_nchw_f32_normalize` come from live `CudaStorage` allocations with validated shapes/dtypes on the active stream.
+    let rc = unsafe {
+        anima_vae_accum_nchw_f32_normalize(
+            ap as *mut c_void,
+            wp as *const c_void,
+            b as i32,
+            c as i32,
+            h as i32,
+            w as i32,
+            stream.cu_stream() as *mut c_void,
+        )
+    };
+    if rc != 0 {
+        bail!("anima_vae_accum_nchw_f32_normalize failed with error code {rc}");
+    }
+    Ok(())
+}
+
 struct VaeAttnD384QkvOp {
     scale: f32,
 }

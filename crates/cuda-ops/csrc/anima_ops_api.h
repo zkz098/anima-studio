@@ -176,11 +176,28 @@ int anima_cfg_euler_step_f32(void* x_f32_inout, const void* v_b_bf16, int batch,
 int anima_cfg_dpmpp2m_step_f32(void* x_f32_inout, const void* v_b_bf16, void* prev_x0_f32_inout, int has_prev,
                                int batch, float cfg, float sigma, float ratio, float corr_coeff, size_t n_elems,
                                void* stream_ptr);
+int anima_philox_randn_f32(void* out_f32, size_t n_elems, uint64_t seed, uint64_t offset, void* stream_ptr);
+int anima_euler_step_f32_v(void* x_f32_inout, const void* v_f32, float dt, size_t n_elems, void* stream_ptr);
+int anima_dpmpp2m_step_f32_v(void* x_f32_inout, const void* v_f32, void* prev_x0_f32_inout, int has_prev, float sigma,
+                             float ratio, float corr_coeff, size_t n_elems, void* stream_ptr);
+int anima_euler_ancestral_step_f32(void* x_f32_inout, const void* v_f32, float sigma, float sigma_next, float s_down,
+                                   float s_up, uint64_t seed, uint64_t offset, size_t n_elems, void* stream_ptr);
+int anima_dpmpp2m_sde_step_f32(void* x_f32_inout, const void* v_f32, void* prev_x0_f32_inout, int has_prev, float sigma,
+                               float sigma_next, float corr_coeff, float s_down, float s_up, uint64_t seed,
+                               uint64_t offset, size_t n_elems, void* stream_ptr);
+int anima_unipc_step_f32(void* x_f32_inout, const void* v_f32, void* prev_x_f32_inout, void* prev_x0_f32_inout,
+                         int has_prev_corr, int has_prev_pred, float sigma, float ratio, float prev_ratio,
+                         float pred_corr_coeff, size_t n_elems, void* stream_ptr);
 
 /* bw_vae.cu */
 int anima_vae_tile_scatter_add_nhwc_bf16(const void* tile_nhwc, void* accum_nhwc, void* weight_sum, int B, int oh,
                                          int ow, int out_h, int out_w, int gy, int gx, int feather, int has_top,
                                          int has_bottom, int has_left, int has_right, void* stream_ptr);
+int anima_vae_tile_scatter_add_nchw_bf16(const void* tile_nchw, void* accum_nchw, void* weight_sum, int B, int C,
+                                         int oh, int ow, int out_h, int out_w, int gy, int gx, int feather, int has_top,
+                                         int has_bottom, int has_left, int has_right, void* stream_ptr);
+int anima_vae_accum_nchw_f32_normalize(void* accum_nchw, const void* weight_sum, int B, int C, int H, int W,
+                                       void* stream_ptr);
 int anima_vae_accum_nhwc_f32_to_rgb_u8(const void* accum_nhwc, const void* weight_sum, void* out_u8, int H, int W,
                                        void* stream_ptr);
 int anima_vae_accum_nhwc_f32_to_image_f32(void* accum_nhwc, const void* weight_sum, int B, int H, int W,

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anima_core::{
@@ -13,8 +13,113 @@ use candle_core::{DType, Device, Tensor};
 use image::imageops::{self, FilterType};
 use image::{ImageFormat, RgbImage};
 
-use super::nodes::{encode_data_url, tensor_to_rgb_image};
+use super::nodes::tensor_to_rgb_image;
 use crate::registry::{ExecutionContext, NodeExecutor};
+
+pub(super) enum SaveImageFormat {
+    Png,
+    WebP,
+    Jpeg,
+}
+
+pub(super) struct PendingImageSave {
+    pub(super) path: PathBuf,
+    pub(super) width: u32,
+    pub(super) height: u32,
+    pub(super) rgb: Arc<Vec<u8>>,
+    pub(super) format: SaveImageFormat,
+    pub(super) workflow_json: Option<String>,
+}
+
+struct AsyncImageSaver {
+    tx: Mutex<mpsc::Sender<PendingImageSave>>,
+    pending: Arc<(Mutex<usize>, Condvar)>,
+}
+
+static IMAGE_SAVER: OnceLock<AsyncImageSaver> = OnceLock::new();
+
+fn image_saver() -> &'static AsyncImageSaver {
+    IMAGE_SAVER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<PendingImageSave>();
+        let pending = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let worker_pending = Arc::clone(&pending);
+        let _ = std::thread::Builder::new()
+            .name("anima-image-saver".into())
+            .spawn(move || {
+                while let Ok(job) = rx.recv() {
+                    if let Err(err) = write_pending_image_save(job) {
+                        tracing::warn!(error = %err, "background image save failed");
+                    }
+                    let (lock, cvar) = &*worker_pending;
+                    let mut count = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        cvar.notify_all();
+                    }
+                }
+            });
+        AsyncImageSaver {
+            tx: Mutex::new(tx),
+            pending,
+        }
+    })
+}
+
+fn write_pending_image_save(job: PendingImageSave) -> Result<()> {
+    let raw = Arc::try_unwrap(job.rgb).unwrap_or_else(|arc| (*arc).clone());
+    let rgb = RgbImage::from_raw(job.width, job.height, raw)
+        .context("invalid RGB buffer size for background image save")?;
+    let wf = job.workflow_json.as_deref();
+    match job.format {
+        SaveImageFormat::Jpeg => {
+            rgb.save(&job.path)?;
+        }
+        SaveImageFormat::WebP => {
+            let bytes = encode_webp_with_metadata(&rgb, wf)?;
+            std::fs::write(&job.path, bytes)?;
+        }
+        SaveImageFormat::Png => {
+            if let Ok(bytes) = encode_png_with_metadata(&rgb, wf) {
+                std::fs::write(&job.path, bytes)?;
+            } else {
+                rgb.save(&job.path)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn enqueue_image_save(job: PendingImageSave) {
+    let saver = image_saver();
+    {
+        let (lock, _) = &*saver.pending;
+        let mut count = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *count += 1;
+    }
+    let send_res = saver.tx.lock().unwrap_or_else(|e| e.into_inner()).send(job);
+    if let Err(mpsc::SendError(job)) = send_res {
+        if let Err(err) = write_pending_image_save(job) {
+            tracing::warn!(error = %err, "fallback synchronous image save failed");
+        }
+        let (lock, cvar) = &*saver.pending;
+        let mut count = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *count = count.saturating_sub(1);
+        if *count == 0 {
+            cvar.notify_all();
+        }
+    }
+}
+
+/// Block until all background image encode/save tasks queued by `SaveImage` / `PreviewImage` finish.
+pub fn flush_pending_image_saves() {
+    if let Some(saver) = IMAGE_SAVER.get() {
+        let (lock, cvar) = &*saver.pending;
+        let mut count = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while *count > 0 {
+            count = cvar.wait(count).unwrap_or_else(|e| e.into_inner());
+        }
+    }
+}
 
 fn resolve_image_path(raw: &str) -> PathBuf {
     let direct = PathBuf::from(raw);
@@ -171,6 +276,10 @@ impl NodeExecutor for LoadImageNode {
         self.schema.clone()
     }
 
+    fn is_parallel_safe(&self) -> bool {
+        true
+    }
+
     fn execute(
         &self,
         _ctx: &ExecutionContext<'_>,
@@ -273,6 +382,10 @@ impl NodeExecutor for SetLatentNoiseMaskNode {
         self.schema.clone()
     }
 
+    fn is_parallel_safe(&self) -> bool {
+        true
+    }
+
     fn execute(
         &self,
         _ctx: &ExecutionContext<'_>,
@@ -344,6 +457,10 @@ impl NodeExecutor for LatentUpscaleNode {
         self.schema.clone()
     }
 
+    fn is_parallel_safe(&self) -> bool {
+        true
+    }
+
     fn execute(
         &self,
         _ctx: &ExecutionContext<'_>,
@@ -386,6 +503,10 @@ pub(super) struct ImageUpscaleNode {
 impl NodeExecutor for ImageUpscaleNode {
     fn schema(&self) -> NodeSchema {
         self.schema.clone()
+    }
+
+    fn is_parallel_safe(&self) -> bool {
+        true
     }
 
     fn execute(
@@ -482,6 +603,10 @@ impl NodeExecutor for SaveImageNode {
         false
     }
 
+    fn is_parallel_safe(&self) -> bool {
+        true
+    }
+
     fn execute(
         &self,
         ctx: &ExecutionContext<'_>,
@@ -508,12 +633,12 @@ impl NodeExecutor for SaveImageNode {
             .unwrap_or(true);
         let is_jpeg = format.eq_ignore_ascii_case("jpeg") || format.eq_ignore_ascii_case("jpg");
         let is_webp = format.eq_ignore_ascii_case("webp");
-        let ext = if is_jpeg {
-            "jpg"
+        let (ext, save_fmt) = if is_jpeg {
+            ("jpg", SaveImageFormat::Jpeg)
         } else if is_webp {
-            "webp"
+            ("webp", SaveImageFormat::WebP)
         } else {
-            "png"
+            ("png", SaveImageFormat::Png)
         };
         let stamp_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -527,7 +652,11 @@ impl NodeExecutor for SaveImageNode {
         } else {
             1
         };
-        let mut preview_rgb: Option<RgbImage> = None;
+        let workflow_json = if embed_workflow {
+            ctx.workflow_json.map(str::to_string)
+        } else {
+            None
+        };
         for b in 0..batch {
             let slice = if image.rank() == 4 {
                 image.narrow(0, b, 1)?
@@ -535,32 +664,29 @@ impl NodeExecutor for SaveImageNode {
                 image.as_ref().clone()
             };
             let rgb = tensor_to_rgb_image(&slice)?;
+            let (width, height) = rgb.dimensions();
+            let raw = Arc::new(rgb.into_raw());
+            if b == 0 {
+                ctx.emit_event(ServerEvent::ImagePreviewRaw {
+                    job_id: ctx.job_id.to_string(),
+                    node_id: ctx.node_id.to_string(),
+                    width: width as usize,
+                    height: height as usize,
+                    rgb: Arc::clone(&raw),
+                });
+            }
             let out_path = out_dir.join(format!("{prefix}_{stamp_ms}_{b}.{ext}"));
-            if is_jpeg {
-                rgb.save(&out_path)?;
-            } else {
-                let wf = if embed_workflow {
-                    ctx.workflow_json
-                } else {
-                    None
-                };
-                let bytes = if is_webp {
-                    encode_webp_with_metadata(&rgb, wf)?
-                } else {
-                    encode_png_with_metadata(&rgb, wf)?
-                };
-                std::fs::write(&out_path, bytes)?;
-            }
-            if preview_rgb.is_none() {
-                preview_rgb = Some(rgb);
-            }
-        }
-        if let Some(rgb) = preview_rgb {
-            let data_url = encode_data_url(&rgb, ImageFormat::Png, "image/png")?;
-            ctx.emit_event(ServerEvent::ImagePreview {
-                job_id: ctx.job_id.to_string(),
-                node_id: ctx.node_id.to_string(),
-                data_url,
+            enqueue_image_save(PendingImageSave {
+                path: out_path,
+                width,
+                height,
+                rgb: raw,
+                format: match save_fmt {
+                    SaveImageFormat::Png => SaveImageFormat::Png,
+                    SaveImageFormat::WebP => SaveImageFormat::WebP,
+                    SaveImageFormat::Jpeg => SaveImageFormat::Jpeg,
+                },
+                workflow_json: workflow_json.clone(),
             });
         }
         Ok(HashMap::new())
@@ -577,7 +703,7 @@ mod tests {
 
     fn dummy_ctx<'a>(
         cancel: &'a CancellationToken,
-        emit: &'a dyn Fn(ServerEvent),
+        emit: &'a (dyn Fn(ServerEvent) + Send + Sync),
     ) -> ExecutionContext<'a> {
         ExecutionContext {
             job_id: "test-job",

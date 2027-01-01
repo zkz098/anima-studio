@@ -9,7 +9,7 @@ use egui_snarl::Snarl;
 use egui_snarl::ui::SnarlWidget;
 
 use crate::app_helpers::{
-    apply_seed_policy_to_snarl, build_snarl_style, decode_preview_texture, icon_pill_button,
+    apply_preview_event, apply_seed_policy_to_snarl, build_snarl_style, icon_pill_button,
     render_sidebar_panel, render_workflow_io_contents, set_or_spawn_load_image_node, theme_icon,
     topbar_tab_labels,
 };
@@ -240,13 +240,8 @@ impl AnimaDesktopApp {
                     &[&step, &total_steps, &ips],
                 );
             }
-            ServerEvent::ImagePreview {
-                node_id, data_url, ..
-            } => {
-                if let Some((rgb, tex)) = decode_preview_texture(ctx, &node_id, &data_url) {
-                    self.latest_preview_rgb = Some(rgb);
-                    self.previews.insert(node_id, tex);
-                }
+            ev @ (ServerEvent::ImagePreview { .. } | ServerEvent::ImagePreviewRaw { .. }) => {
+                apply_preview_event(ctx, ev, &mut self.latest_preview_rgb, &mut self.previews);
             }
             ServerEvent::NodeFinished { node_id, .. } => {
                 self.run_states.insert(node_id, NodeRunState::Done);

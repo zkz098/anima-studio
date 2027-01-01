@@ -153,6 +153,35 @@ impl Wan21VaeDecoder {
     ) -> candle_core::Result<Tensor> {
         let out_h = lh * 8;
         let out_w = lw * 8;
+        if anima_cuda_ops::cuda_available() && self.dtype == DType::BF16 {
+            let accum = Tensor::zeros((b, 3, out_h, out_w), DType::F32, &self.device)?;
+            let weight_sum = Tensor::zeros((out_h, out_w), DType::F32, &self.device)?;
+            for &ty in ys {
+                let th = tile_lat.min(lh - ty);
+                let gy = ty * 8;
+                for &tx in xs {
+                    let tw = tile_lat.min(lw - tx);
+                    let gx = tx * 8;
+                    let tile_z = z4.narrow(2, ty, th)?.narrow(3, tx, tw)?.contiguous()?;
+                    let tile_rgb = self.decode_raw_4d(&tile_z)?;
+                    anima_cuda_ops::vae_tile_scatter_add_nchw_bf16(
+                        &tile_rgb,
+                        &accum,
+                        &weight_sum,
+                        gy,
+                        gx,
+                        feather,
+                        ty > 0,
+                        ty + th < lh,
+                        tx > 0,
+                        tx + tw < lw,
+                    )?;
+                }
+            }
+            anima_cuda_ops::vae_accum_nchw_f32_normalize_inplace(&accum, &weight_sum)?;
+            return accum.to_dtype(self.dtype);
+        }
+
         let mut accum = Tensor::zeros((b, 3, out_h, out_w), DType::F32, &self.device)?;
         let mut weight_sum = Tensor::zeros((1, 1, out_h, out_w), DType::F32, &self.device)?;
 

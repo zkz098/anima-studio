@@ -11,6 +11,7 @@ use anima_core::{NodeSchema, PortSchema, PortType, WidgetConfig};
 use anima_weights::ModelInfo;
 use candle_core::{DType, Device};
 
+pub use self::image_nodes::flush_pending_image_saves;
 use self::nodes::{
     EmptyLatentImageNode, KSamplerNode, LoadDiffusionModelNode, LoadLoraNode, LoadTextEncoderNode,
     LoadVaeNode, PreviewImageNode, TextEncodeNode, VaeDecodeNode,

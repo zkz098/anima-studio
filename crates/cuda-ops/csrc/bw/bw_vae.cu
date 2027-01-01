@@ -116,6 +116,83 @@ extern "C" int anima_vae_accum_nhwc_f32_to_image_f32(void* accum_nhwc, const voi
     return static_cast<int>(cudaGetLastError());
 }
 
+__global__ void vae_tile_scatter_add_nchw_bf16_kernel(const __nv_bfloat16* __restrict__ tile_nchw,
+                                                      float* __restrict__ accum_nchw, float* __restrict__ weight_sum,
+                                                      int B, int C, int oh, int ow, int out_h, int out_w, int gy,
+                                                      int gx, int feather, int has_top, int has_bottom, int has_left,
+                                                      int has_right) {
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    size_t hw = static_cast<size_t>(oh) * ow;
+    size_t total = static_cast<size_t>(B) * C * hw;
+    if (idx >= total) return;
+
+    size_t bc = idx / hw;
+    size_t rem = idx - bc * hw;
+    int dy = static_cast<int>(rem / ow);
+    int dx = static_cast<int>(rem - static_cast<size_t>(dy) * ow);
+
+    float wy = 1.0f;
+    if (has_top && dy < feather) {
+        wy = (static_cast<float>(dy) + 0.5f) / static_cast<float>(feather);
+    } else if (has_bottom && dy >= oh - feather) {
+        wy = (static_cast<float>(oh - 1 - dy) + 0.5f) / static_cast<float>(feather);
+    }
+    float wx = 1.0f;
+    if (has_left && dx < feather) {
+        wx = (static_cast<float>(dx) + 0.5f) / static_cast<float>(feather);
+    } else if (has_right && dx >= ow - feather) {
+        wx = (static_cast<float>(ow - 1 - dx) + 0.5f) / static_cast<float>(feather);
+    }
+    float w = wy * wx;
+
+    size_t out_hw = static_cast<size_t>(out_h) * out_w;
+    size_t out_px = static_cast<size_t>(gy + dy) * out_w + (gx + dx);
+    accum_nchw[bc * out_hw + out_px] += __bfloat162float(tile_nchw[idx]) * w;
+    if (bc == 0) {
+        weight_sum[out_px] += w;
+    }
+}
+
+extern "C" int anima_vae_tile_scatter_add_nchw_bf16(const void* tile_nchw, void* accum_nchw, void* weight_sum, int B,
+                                                    int C, int oh, int ow, int out_h, int out_w, int gy, int gx,
+                                                    int feather, int has_top, int has_bottom, int has_left,
+                                                    int has_right, void* stream_ptr) {
+    if (B <= 0 || C <= 0 || oh <= 0 || ow <= 0 || out_h <= 0 || out_w <= 0) return -1;
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    size_t total = static_cast<size_t>(B) * C * oh * ow;
+    int threads = 256;
+    int blocks = static_cast<int>((total + threads - 1) / threads);
+    vae_tile_scatter_add_nchw_bf16_kernel<<<blocks, threads, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(tile_nchw), reinterpret_cast<float*>(accum_nchw),
+        reinterpret_cast<float*>(weight_sum), B, C, oh, ow, out_h, out_w, gy, gx, feather, has_top, has_bottom,
+        has_left, has_right);
+    return static_cast<int>(cudaGetLastError());
+}
+
+__global__ void vae_accum_nchw_f32_normalize_kernel(float* __restrict__ accum_nchw,
+                                                    const float* __restrict__ weight_sum, int BC, size_t hw) {
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    size_t total = static_cast<size_t>(BC) * hw;
+    if (idx >= total) return;
+    size_t px = idx % hw;
+    float inv_w = 1.0f / fmaxf(weight_sum[px], 1e-6f);
+    accum_nchw[idx] *= inv_w;
+}
+
+extern "C" int anima_vae_accum_nchw_f32_normalize(void* accum_nchw, const void* weight_sum, int B, int C, int H, int W,
+                                                  void* stream_ptr) {
+    if (B <= 0 || C <= 0 || H <= 0 || W <= 0) return -1;
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    size_t hw = static_cast<size_t>(H) * W;
+    int bc = B * C;
+    size_t total = static_cast<size_t>(bc) * hw;
+    int threads = 256;
+    int blocks = static_cast<int>((total + threads - 1) / threads);
+    vae_accum_nchw_f32_normalize_kernel<<<blocks, threads, 0, stream>>>(
+        reinterpret_cast<float*>(accum_nchw), reinterpret_cast<const float*>(weight_sum), bc, hw);
+    return static_cast<int>(cudaGetLastError());
+}
+
 // ============================================================================
 // Zero-Copy Strided cuBLASLt + Fused In-Place Vectorized Softmax for WanAttnBlock
 // (H=1, D=384, BF16->F32 accum->BF16).

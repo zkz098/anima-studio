@@ -378,6 +378,60 @@ pub(crate) fn decode_preview_texture(
     Some((preview_rgb, tex))
 }
 
+pub(crate) fn rgb_to_preview_texture(
+    ctx: &egui::Context,
+    node_id: &str,
+    width: usize,
+    height: usize,
+    rgb: std::sync::Arc<Vec<u8>>,
+) -> Option<(crate::quality_panel::PreviewRgb, egui::TextureHandle)> {
+    let expected = width.checked_mul(height)?.checked_mul(3)?;
+    if expected == 0 || rgb.len() != expected {
+        return None;
+    }
+    let color_image = egui::ColorImage::from_rgb([width, height], &rgb);
+    let preview_rgb = (format!("preview_{node_id}"), rgb, width, height);
+    let tex = ctx.load_texture(
+        format!("preview-{node_id}"),
+        color_image,
+        egui::TextureOptions::LINEAR,
+    );
+    Some((preview_rgb, tex))
+}
+
+pub(crate) fn apply_preview_event(
+    ctx: &egui::Context,
+    event: anima_core::ServerEvent,
+    latest_preview_rgb: &mut Option<crate::quality_panel::PreviewRgb>,
+    previews: &mut std::collections::HashMap<String, egui::TextureHandle>,
+) {
+    match event {
+        anima_core::ServerEvent::ImagePreview {
+            node_id, data_url, ..
+        } => {
+            if let Some((rgb, tex)) = decode_preview_texture(ctx, &node_id, &data_url) {
+                *latest_preview_rgb = Some(rgb);
+                previews.insert(node_id, tex);
+            }
+        }
+        anima_core::ServerEvent::ImagePreviewRaw {
+            node_id,
+            width,
+            height,
+            rgb,
+            ..
+        } => {
+            if let Some((preview_rgb, tex)) =
+                rgb_to_preview_texture(ctx, &node_id, width, height, rgb)
+            {
+                *latest_preview_rgb = Some(preview_rgb);
+                previews.insert(node_id, tex);
+            }
+        }
+        _ => {}
+    }
+}
+
 pub(crate) fn build_snarl_style(dark_mode: bool) -> SnarlStyle {
     theme::build_snarl_style(dark_mode)
 }

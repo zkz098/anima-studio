@@ -1,5 +1,6 @@
 mod api_fused;
 mod api_quantize;
+mod api_sampler;
 #[cfg(feature = "cuda")]
 mod cuda_impl;
 
@@ -7,6 +8,7 @@ use candle_core::{DType, Result, Tensor};
 
 pub use self::api_fused::*;
 pub use self::api_quantize::*;
+pub use self::api_sampler::*;
 
 #[cfg(feature = "cuda")]
 pub use cuda_impl::{

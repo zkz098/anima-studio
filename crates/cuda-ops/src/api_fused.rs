@@ -274,6 +274,51 @@ pub fn vae_accum_nhwc_f32_to_image_f32_inplace(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn vae_tile_scatter_add_nchw_bf16(
+    tile_nchw: &Tensor,
+    accum_nchw: &Tensor,
+    weight_sum: &Tensor,
+    gy: usize,
+    gx: usize,
+    feather: usize,
+    has_top: bool,
+    has_bottom: bool,
+    has_left: bool,
+    has_right: bool,
+) -> Result<()> {
+    #[cfg(feature = "cuda")]
+    {
+        cuda_impl::vae_tile_scatter_add_nchw_bf16(
+            tile_nchw, accum_nchw, weight_sum, gy, gx, feather, has_top, has_bottom, has_left,
+            has_right,
+        )
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (
+            tile_nchw, accum_nchw, weight_sum, gy, gx, feather, has_top, has_bottom, has_left,
+            has_right,
+        );
+        candle_core::bail!("anima-cuda-ops compiled without `cuda` feature")
+    }
+}
+
+pub fn vae_accum_nchw_f32_normalize_inplace(
+    accum_nchw: &Tensor,
+    weight_sum: &Tensor,
+) -> Result<()> {
+    #[cfg(feature = "cuda")]
+    {
+        cuda_impl::vae_accum_nchw_f32_normalize_inplace(accum_nchw, weight_sum)
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (accum_nchw, weight_sum);
+        candle_core::bail!("anima-cuda-ops compiled without `cuda` feature")
+    }
+}
+
 pub fn vae_attn_d384_qkv_bf16(qkv: &Tensor, scale: f32) -> Result<Tensor> {
     #[cfg(feature = "cuda")]
     {

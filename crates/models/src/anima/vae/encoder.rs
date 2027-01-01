@@ -144,6 +144,40 @@ impl Wan21VaeEncoder {
         let ys = tile_positions(h, tile, stride);
         let xs = tile_positions(w, tile, stride);
 
+        if device.is_cuda() && anima_cuda_ops::cuda_available() && dtype == DType::BF16 {
+            let accum = Tensor::zeros((b, 16, out_h, out_w), DType::F32, device)?;
+            let weight_sum = Tensor::zeros((out_h, out_w), DType::F32, device)?;
+            for &ty in &ys {
+                let th = tile.min(h - ty);
+                let gy = ty / 8;
+                for &tx in &xs {
+                    let tw = tile.min(w - tx);
+                    let gx = tx / 8;
+                    let tile_x = x_nchw
+                        .narrow(2, ty, th)?
+                        .narrow(3, tx, tw)?
+                        .to_device(device)?
+                        .to_dtype(dtype)?
+                        .contiguous()?;
+                    let tile_z = self.encode_raw_4d(&tile_x)?;
+                    anima_cuda_ops::vae_tile_scatter_add_nchw_bf16(
+                        &tile_z,
+                        &accum,
+                        &weight_sum,
+                        gy,
+                        gx,
+                        feather,
+                        ty > 0,
+                        ty + th < h,
+                        tx > 0,
+                        tx + tw < w,
+                    )?;
+                }
+            }
+            anima_cuda_ops::vae_accum_nchw_f32_normalize_inplace(&accum, &weight_sum)?;
+            return Ok(accum);
+        }
+
         let mut accum = vec![0.0f32; b * 16 * out_h * out_w];
         let mut weight_sum = vec![0.0f32; out_h * out_w];
 

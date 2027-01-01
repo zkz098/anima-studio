@@ -171,6 +171,7 @@ fn run_worker_loop(
     crate::logging::ensure_thread_stack_guarantee();
     anima_core::diag::stage("worker: loop started");
     let mut executor = DagExecutor::new(registry);
+    let event_tx = std::sync::Mutex::new(event_tx);
     while let Ok(cmd) = job_rx.recv() {
         let job = match cmd {
             WorkerCommand::Run(job) => job,
@@ -191,13 +192,17 @@ fn run_worker_loop(
             *slot = Some(job.cancel.clone());
         }
 
-        let _ = event_tx.send(ServerEvent::JobQueued {
-            job_id: job.job_id.clone(),
-        });
+        if let Ok(tx) = event_tx.lock() {
+            let _ = tx.send(ServerEvent::JobQueued {
+                job_id: job.job_id.clone(),
+            });
+        }
         egui_ctx.request_repaint();
 
         let emit = |event: ServerEvent| {
-            let _ = event_tx.send(event);
+            if let Ok(tx) = event_tx.lock() {
+                let _ = tx.send(event);
+            }
             egui_ctx.request_repaint();
         };
 
@@ -206,11 +211,13 @@ fn run_worker_loop(
         if let Err(err) = executor.execute(&job.job_id, &job.workflow, &job.cancel, &emit) {
             anima_core::diag::stage(format!("worker: job {short_id} error: {err}"));
             tracing::error!(job_id = %job.job_id, error = %err, "workflow failed");
-            let _ = event_tx.send(ServerEvent::Error {
-                job_id: Some(job.job_id.clone()),
-                node_id: None,
-                message: err.to_string(),
-            });
+            if let Ok(tx) = event_tx.lock() {
+                let _ = tx.send(ServerEvent::Error {
+                    job_id: Some(job.job_id.clone()),
+                    node_id: None,
+                    message: err.to_string(),
+                });
+            }
             egui_ctx.request_repaint();
         } else {
             anima_core::diag::stage(format!("worker: job {short_id} done"));

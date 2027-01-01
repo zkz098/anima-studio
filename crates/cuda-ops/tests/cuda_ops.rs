@@ -1405,6 +1405,202 @@ fn vae_tile_scatter_add_accuracy() -> Result<()> {
 }
 
 #[test]
+fn vae_tile_scatter_add_nchw_and_normalize_accuracy() -> Result<()> {
+    let dev = Device::new_cuda(0)?;
+    let (c, out_h, out_w, th, tw, feather) = (16usize, 24usize, 24usize, 16usize, 16usize, 4usize);
+    let accum = Tensor::zeros((1, c, out_h, out_w), DType::F32, &dev)?;
+    let wsum = Tensor::zeros((out_h, out_w), DType::F32, &dev)?;
+
+    let mut ref_acc = vec![0.0f32; c * out_h * out_w];
+    let mut ref_w = vec![0.0f32; out_h * out_w];
+
+    let coords = [(0usize, 0usize), (0, 8), (8, 0), (8, 8)];
+    for (idx, &(gy, gx)) in coords.iter().enumerate() {
+        let vals: Vec<f32> = (0..(c * th * tw))
+            .map(|i| (((i + idx * 31) % 97) as f32 / 48.0) - 1.0)
+            .collect();
+        let tile = Tensor::from_vec(vals, (1, c, th, tw), &dev)?.to_dtype(DType::BF16)?;
+        let tile_f = tile.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+        let (ht, hb, hl, hr) = (gy > 0, gy + th < out_h, gx > 0, gx + tw < out_w);
+        vae_tile_scatter_add_nchw_bf16(&tile, &accum, &wsum, gy, gx, feather, ht, hb, hl, hr)?;
+        for dy in 0..th {
+            let wy = if ht && dy < feather {
+                (dy as f32 + 0.5) / feather as f32
+            } else if hb && dy >= th - feather {
+                ((th - 1 - dy) as f32 + 0.5) / feather as f32
+            } else {
+                1.0
+            };
+            for dx in 0..tw {
+                let wx = if hl && dx < feather {
+                    (dx as f32 + 0.5) / feather as f32
+                } else if hr && dx >= tw - feather {
+                    ((tw - 1 - dx) as f32 + 0.5) / feather as f32
+                } else {
+                    1.0
+                };
+                let w = wy * wx;
+                let px = (gy + dy) * out_w + (gx + dx);
+                ref_w[px] += w;
+                for ch in 0..c {
+                    let src = (ch * th + dy) * tw + dx;
+                    let dst = ch * (out_h * out_w) + px;
+                    ref_acc[dst] += tile_f[src] * w;
+                }
+            }
+        }
+    }
+
+    vae_accum_nchw_f32_normalize_inplace(&accum, &wsum)?;
+    let got = accum.flatten_all()?.to_vec1::<f32>()?;
+    let mut max_err = 0.0f32;
+    for ch in 0..c {
+        for (px, &w) in ref_w.iter().enumerate() {
+            let idx = ch * (out_h * out_w) + px;
+            let exp = ref_acc[idx] / w.max(1e-6);
+            max_err = max_err.max((got[idx] - exp).abs());
+        }
+    }
+    println!("vae_tile_scatter_add_nchw_bf16 + normalize: max_err={max_err:.6}");
+    assert!(max_err < 1e-4, "max_err={max_err}");
+    Ok(())
+}
+
+#[test]
+fn fused_sampler_step_and_philox_accuracy() -> Result<()> {
+    let dev = Device::new_cuda(0)?;
+    let n = 65536usize;
+
+    // 1. Philox determinism & distribution sanity check
+    let z1 = philox_randn_f32(&[1, 16, 1, 64, 64], 42, 0, &dev)?;
+    let z2 = philox_randn_f32(&[1, 16, 1, 64, 64], 42, 0, &dev)?;
+    let z3 = philox_randn_f32(&[1, 16, 1, 64, 64], 42, 1, &dev)?;
+    let v1 = z1.flatten_all()?.to_vec1::<f32>()?;
+    let v2 = z2.flatten_all()?.to_vec1::<f32>()?;
+    let v3 = z3.flatten_all()?.to_vec1::<f32>()?;
+    assert_eq!(v1, v2, "philox must be deterministic for same seed+offset");
+    assert_ne!(v1, v3, "philox must differ for distinct offsets");
+    let mean = v1.iter().copied().sum::<f32>() / n as f32;
+    let var = v1.iter().map(|&x| (x - mean).powi(2)).sum::<f32>() / n as f32;
+    assert!(mean.abs() < 0.03, "mean={mean}");
+    assert!((var - 1.0).abs() < 0.05, "var={var}");
+
+    // 2. Euler step: x += dt * v
+    let x0 = Tensor::randn(0.0f32, 1.0, (1, 16, 1, 32, 32), &dev)?;
+    let v = Tensor::randn(0.0f32, 1.0, (1, 16, 1, 32, 32), &dev)?;
+    let x_euler = x0.copy()?;
+    let dt = -0.125f32;
+    euler_step_f32_v(&x_euler, &v, dt)?;
+    let ref_euler = (&x0 + (&v * (dt as f64))?)?;
+    let err_euler = (&x_euler - &ref_euler)?
+        .abs()?
+        .max_all()?
+        .to_scalar::<f32>()?;
+    assert!(err_euler < 1e-5, "err_euler={err_euler}");
+
+    // 3. DPM++ 2M step
+    let x_dpm = x0.copy()?;
+    let prev_x0 = Tensor::randn(0.0f32, 1.0, (1, 16, 1, 32, 32), &dev)?;
+    let prev_x0_mut = prev_x0.copy()?;
+    let (sigma, ratio, corr_coeff) = (0.6f32, 0.75f32, 0.25f32);
+    dpmpp2m_step_f32_v(&x_dpm, &v, &prev_x0_mut, true, sigma, ratio, corr_coeff)?;
+    let ref_x0 = (&x0 - (&v * (sigma as f64))?)?;
+    let ref_d_eff = (&ref_x0 + ((&ref_x0 - &prev_x0)? * (corr_coeff as f64))?)?;
+    let ref_x_dpm = ((&x0 * (ratio as f64))? + (&ref_d_eff * (1.0 - ratio as f64))?)?;
+    let err_dpm = (&x_dpm - &ref_x_dpm)?
+        .abs()?
+        .max_all()?
+        .to_scalar::<f32>()?;
+    let err_px0 = (&prev_x0_mut - &ref_x0)?
+        .abs()?
+        .max_all()?
+        .to_scalar::<f32>()?;
+    assert!(
+        err_dpm < 1e-5 && err_px0 < 1e-5,
+        "err_dpm={err_dpm} err_px0={err_px0}"
+    );
+
+    // 4. Euler Ancestral step (fused Philox noise)
+    let x_ea = x0.copy()?;
+    let (sigma_next, s_down, s_up, seed, offset) = (0.45f32, 0.35f32, 0.28f32, 12345u64, 7u64);
+    euler_ancestral_step_f32(&x_ea, &v, sigma, sigma_next, s_down, s_up, seed, offset)?;
+    let noise = philox_randn_f32(x0.dims(), seed, offset, &dev)?;
+    let eps_hat = (&ref_x0 + &v)?;
+    let ref_ea = (((&ref_x0 * (1.0 - sigma_next as f64))? + (&eps_hat * (s_down as f64))?)?
+        + (&noise * (s_up as f64))?)?;
+    let err_ea = (&x_ea - &ref_ea)?.abs()?.max_all()?.to_scalar::<f32>()?;
+    assert!(err_ea < 1e-5, "err_ea={err_ea}");
+
+    // 5. DPM++ 2M SDE step (fused Philox noise)
+    let x_sde = x0.copy()?;
+    let prev_x0_sde = prev_x0.copy()?;
+    dpmpp2m_sde_step_f32(
+        &x_sde,
+        &v,
+        &prev_x0_sde,
+        true,
+        sigma,
+        sigma_next,
+        corr_coeff,
+        s_down,
+        s_up,
+        seed,
+        offset,
+    )?;
+    let ref_sde = (((&ref_d_eff * (1.0 - sigma_next as f64))? + (&eps_hat * (s_down as f64))?)?
+        + (&noise * (s_up as f64))?)?;
+    let err_sde = (&x_sde - &ref_sde)?.abs()?.max_all()?.to_scalar::<f32>()?;
+    let err_sde_d = (&prev_x0_sde - &ref_x0)?
+        .abs()?
+        .max_all()?
+        .to_scalar::<f32>()?;
+    assert!(
+        err_sde < 1e-5 && err_sde_d < 1e-5,
+        "err_sde={err_sde} err_sde_d={err_sde_d}"
+    );
+
+    // 6. UniPC step
+    let x_u = x0.copy()?;
+    let prev_x = Tensor::randn(0.0f32, 1.0, (1, 16, 1, 32, 32), &dev)?;
+    let prev_x_u = prev_x.copy()?;
+    let prev_x0_u = prev_x0.copy()?;
+    let (prev_ratio, pred_corr_coeff) = (0.8f32, 0.2f32);
+    unipc_step_f32(
+        &x_u,
+        &v,
+        &prev_x_u,
+        &prev_x0_u,
+        true,
+        true,
+        sigma,
+        ratio,
+        prev_ratio,
+        pred_corr_coeff,
+    )?;
+    let d_corr = (&ref_x0 - &prev_x0)?;
+    let x_pred_corr = ((&prev_x * (prev_ratio as f64))? + (&prev_x0 * (1.0 - prev_ratio as f64))?)?;
+    let x_corr = (&x_pred_corr + (&d_corr * (0.5 * (1.0 - prev_ratio as f64)))?)?;
+    let d_pred = (&ref_x0 + (&d_corr * (pred_corr_coeff as f64))?)?;
+    let ref_u = ((&x_corr * (ratio as f64))? + (&d_pred * (1.0 - ratio as f64))?)?;
+    let err_u = (&x_u - &ref_u)?.abs()?.max_all()?.to_scalar::<f32>()?;
+    let err_ux = (&prev_x_u - &x_corr)?
+        .abs()?
+        .max_all()?
+        .to_scalar::<f32>()?;
+    let err_ud = (&prev_x0_u - &ref_x0)?
+        .abs()?
+        .max_all()?
+        .to_scalar::<f32>()?;
+    assert!(
+        err_u < 1e-5 && err_ux < 1e-5 && err_ud < 1e-5,
+        "err_u={err_u} err_ux={err_ux} err_ud={err_ud}"
+    );
+
+    println!("fused_sampler_step_and_philox_accuracy: all 6 kernels verified (max_err < 1e-5)");
+    Ok(())
+}
+
+#[test]
 fn bf16_pingpong_slot_sync_with_empty_u8_slab() -> Result<()> {
     let _nvfp4_guard = lock_nvfp4_test();
     let dev = Device::new_cuda(0)?;

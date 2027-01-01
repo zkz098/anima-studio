@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::io::Cursor;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::sync::Arc;
@@ -14,11 +13,10 @@ use anima_models::anima::{
 };
 use anima_weights::{LoraPatch, ModelPatcher};
 use anyhow::{Context, Result, bail};
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD as BASE64;
 use candle_core::{DType, Device, Tensor};
-use image::{ImageFormat, Rgb, RgbImage};
+use image::{Rgb, RgbImage};
 
+use super::image_nodes::{PendingImageSave, SaveImageFormat, enqueue_image_save};
 use super::pool::{ManagedTe, ManagedVae, ModelPool};
 use super::vram_budget::{
     estimate_sampler_peak_bytes, estimate_vae_decode_peak_bytes, plan_auto_sampler_options,
@@ -53,15 +51,6 @@ pub(super) fn tensor_to_rgb_image(img: &Tensor) -> Result<RgbImage> {
     Ok(rgb)
 }
 
-pub(super) fn encode_data_url(rgb: &RgbImage, format: ImageFormat, mime: &str) -> Result<String> {
-    let mut buf = Cursor::new(Vec::new());
-    rgb.write_to(&mut buf, format)?;
-    Ok(format!(
-        "data:{mime};base64,{}",
-        BASE64.encode(buf.into_inner())
-    ))
-}
-
 pub(super) struct LoadDiffusionModelNode {
     pub(super) schema: NodeSchema,
     pub(super) models_dir: PathBuf,
@@ -70,6 +59,10 @@ pub(super) struct LoadDiffusionModelNode {
 impl NodeExecutor for LoadDiffusionModelNode {
     fn schema(&self) -> NodeSchema {
         self.schema.clone()
+    }
+
+    fn is_parallel_safe(&self) -> bool {
+        true
     }
 
     fn execute(
@@ -314,6 +307,10 @@ impl NodeExecutor for EmptyLatentImageNode {
         self.schema.clone()
     }
 
+    fn is_parallel_safe(&self) -> bool {
+        true
+    }
+
     fn execute(
         &self,
         _ctx: &ExecutionContext<'_>,
@@ -477,16 +474,16 @@ impl NodeExecutor for KSamplerNode {
         let dit = &*dit_guard;
         let use_init = base_opts.denoise < 1.0 - 1e-6 || latent_in.noise_mask.is_some();
 
-        // Offload CPU RGB conversion + JPEG encoding to a bounded worker thread so
-        // preview encoding never stalls the GPU sampling loop (drops stale frames).
+        // Offload CPU RGB conversion to a bounded worker thread so preview
+        // generation never stalls the GPU sampling loop (drops stale frames) and
+        // pass raw RGB8 directly to UI without JPEG/Base64 encode/decode overhead.
         let (preview_tx, preview_rx) = std::sync::mpsc::sync_channel::<Tensor>(1);
-        let (result_tx, result_rx) = std::sync::mpsc::channel::<String>();
+        let (result_tx, result_rx) = std::sync::mpsc::channel::<(usize, usize, Arc<Vec<u8>>)>();
         let preview_worker = std::thread::spawn(move || {
             while let Ok(rgb_t) = preview_rx.recv() {
-                if let Ok(rgb) = tensor_to_rgb_image(&rgb_t)
-                    && let Ok(data_url) = encode_data_url(&rgb, ImageFormat::Jpeg, "image/jpeg")
-                {
-                    let _ = result_tx.send(data_url);
+                if let Ok(rgb) = tensor_to_rgb_image(&rgb_t) {
+                    let (w, h) = (rgb.width() as usize, rgb.height() as usize);
+                    let _ = result_tx.send((w, h, Arc::new(rgb.into_raw())));
                 }
             }
         });
@@ -646,12 +643,17 @@ fn build_item_sampler_opts(
     Ok(opts)
 }
 
-fn drain_preview_events(ctx: &ExecutionContext<'_>, result_rx: &std::sync::mpsc::Receiver<String>) {
-    while let Ok(data_url) = result_rx.try_recv() {
-        ctx.emit_event(ServerEvent::ImagePreview {
+fn drain_preview_events(
+    ctx: &ExecutionContext<'_>,
+    result_rx: &std::sync::mpsc::Receiver<(usize, usize, Arc<Vec<u8>>)>,
+) {
+    while let Ok((width, height, rgb)) = result_rx.try_recv() {
+        ctx.emit_event(ServerEvent::ImagePreviewRaw {
             job_id: ctx.job_id.to_string(),
             node_id: ctx.node_id.to_string(),
-            data_url,
+            width,
+            height,
+            rgb,
         });
     }
 }
@@ -746,6 +748,10 @@ impl NodeExecutor for PreviewImageNode {
         false
     }
 
+    fn is_parallel_safe(&self) -> bool {
+        true
+    }
+
     fn execute(
         &self,
         ctx: &ExecutionContext<'_>,
@@ -763,7 +769,7 @@ impl NodeExecutor for PreviewImageNode {
         } else {
             1
         };
-        let mut first_rgb: Option<RgbImage> = None;
+        let workflow_json = ctx.workflow_json.map(str::to_string);
         for b in 0..batch {
             let slice = if image.rank() == 4 {
                 image.narrow(0, b, 1)?
@@ -771,27 +777,29 @@ impl NodeExecutor for PreviewImageNode {
                 image.as_ref().clone()
             };
             let rgb = tensor_to_rgb_image(&slice)?;
+            let (width, height) = rgb.dimensions();
+            let raw = Arc::new(rgb.into_raw());
+            if b == 0 {
+                ctx.emit_event(ServerEvent::ImagePreviewRaw {
+                    job_id: ctx.job_id.to_string(),
+                    node_id: ctx.node_id.to_string(),
+                    width: width as usize,
+                    height: height as usize,
+                    rgb: Arc::clone(&raw),
+                });
+            }
             let out_path = if batch == 1 {
                 out_dir.join(format!("{}.png", ctx.job_id))
             } else {
                 out_dir.join(format!("{}_{b}.png", ctx.job_id))
             };
-            if let Ok(bytes) = super::image_nodes::encode_png_with_metadata(&rgb, ctx.workflow_json)
-            {
-                let _ = std::fs::write(&out_path, bytes);
-            } else {
-                let _ = rgb.save(&out_path);
-            }
-            if first_rgb.is_none() {
-                first_rgb = Some(rgb);
-            }
-        }
-        if let Some(rgb) = first_rgb {
-            let data_url = encode_data_url(&rgb, ImageFormat::Png, "image/png")?;
-            ctx.emit_event(ServerEvent::ImagePreview {
-                job_id: ctx.job_id.to_string(),
-                node_id: ctx.node_id.to_string(),
-                data_url,
+            enqueue_image_save(PendingImageSave {
+                path: out_path,
+                width,
+                height,
+                rgb: raw,
+                format: SaveImageFormat::Png,
+                workflow_json: workflow_json.clone(),
             });
         }
         Ok(HashMap::new())

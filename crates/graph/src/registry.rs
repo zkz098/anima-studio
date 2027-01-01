@@ -11,7 +11,7 @@ pub struct ExecutionContext<'a> {
     pub node_id: &'a str,
     pub workflow_json: Option<&'a str>,
     pub cancel: &'a CancellationToken,
-    pub emit: &'a dyn Fn(ServerEvent),
+    pub emit: &'a (dyn Fn(ServerEvent) + Send + Sync),
 }
 
 impl<'a> ExecutionContext<'a> {
@@ -32,6 +32,12 @@ pub trait NodeExecutor: Send + Sync {
     /// Side-effect nodes (e.g. `PreviewImage`) should override this to return `false`.
     fn is_cacheable(&self) -> bool {
         true
+    }
+
+    /// Whether this node performs pure CPU/IO work and can safely execute concurrently
+    /// with other parallel-safe nodes in the same topological wave without contending on GPU streams.
+    fn is_parallel_safe(&self) -> bool {
+        false
     }
 
     fn execute(

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -125,6 +126,15 @@ pub enum ServerEvent {
         job_id: String,
         node_id: String,
         data_url: String,
+    },
+    /// Zero-copy in-process RGB8 preview payload (skips JPEG/PNG + Base64 round-trip).
+    #[serde(skip)]
+    ImagePreviewRaw {
+        job_id: String,
+        node_id: String,
+        width: usize,
+        height: usize,
+        rgb: Arc<Vec<u8>>,
     },
     NodeFinished {
         job_id: String,

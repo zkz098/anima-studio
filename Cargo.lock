@@ -238,7 +238,6 @@ dependencies = [
  "anima-models",
  "anima-weights",
  "anyhow",
- "base64 0.22.1",
  "blake3",
  "candle-core",
  "image",

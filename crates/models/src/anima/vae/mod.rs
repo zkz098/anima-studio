@@ -533,7 +533,7 @@ impl Wan21VaeDecoder {
             4 => latent.clone(),
             r => bail!("expected latent rank 4 or 5 for VAE decode, got {r}"),
         };
-        if self.use_nhwc && anima_cuda_ops::cuda_available() && z4.device().is_cuda() {
+        if self.use_nhwc && anima_cuda_ops::cuda_available() && self.device.is_cuda() {
             if let Some(cfg) = tiling {
                 let (_b, _c, lh, lw) = z4.dims4()?;
                 let tile_lat = (cfg.tile_size / 8).max(16);
@@ -580,7 +580,7 @@ impl Wan21VaeDecoder {
             r => bail!("expected latent rank 4 or 5 for VAE decode, got {r}"),
         };
 
-        if self.use_nhwc && anima_cuda_ops::cuda_available() && z4.device().is_cuda() {
+        if self.use_nhwc && anima_cuda_ops::cuda_available() && self.device.is_cuda() {
             if let Some(cfg) = tiling {
                 let (_b, _c, lh, lw) = z4.dims4()?;
                 let tile_lat = (cfg.tile_size / 8).max(16);
