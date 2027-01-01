@@ -2,7 +2,16 @@
 
 Anima Studio uses **Inno Setup 6** to package the Windows CUDA desktop application and **sigilup** (hybrid `Ed25519 + ML-DSA-65`) to sign releases and verify self-updates hosted on **GitHub Releases**.
 
-On Windows, updates use **silent Inno Setup upgrades**: `anima-desktop` downloads and cryptographically verifies the signed installer (`AnimaStudio-<version>-windows-x86_64-setup.exe`), then launches it silently with `/SP- /VERYSILENT /SUPPRESSMSGBOXES /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS` and exits so Inno Setup updates the binaries, CUDA DLLs, shortcuts, and Add/Remove Programs version cleanly.
+On Windows, updates use **silent Inno Setup upgrades**: `anima-desktop` downloads and cryptographically verifies the signed installer, then launches it silently with `/SP- /VERYSILENT /SUPPRESSMSGBOXES /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS` and exits so Inno Setup updates the binaries, runtime files, shortcuts, and Add/Remove Programs version cleanly.
+
+Two Windows installer variants are published from a single compiled `anima-desktop.exe` binary and share the same `latest.hsig.json` manifest via `sigilup` channels:
+
+| Variant | Installer filename | `sigilup` asset key | Runtime requirement |
+| --- | --- | --- | --- |
+| Bundled CUDA (default) | `AnimaStudio-<version>-windows-x86_64-setup.exe` | `windows-x86_64` | Self-contained CUDA runtime DLLs |
+| No CUDA DLLs (`nocuda`) | `AnimaStudio-<version>-windows-x86_64-nocuda-setup.exe` | `windows-x86_64-nocuda` | Matching system CUDA Toolkit installed with its `bin` directory on `PATH` |
+
+The `nocuda` installer writes `{app}\install-channel.txt` containing `nocuda`. At update time, `anima-desktop` reads that file from the executable's directory and requests the `nocuda` channel from `sigilup` so users stay on the same installer variant. Missing `install-channel.txt` (including upgrades from older releases) defaults to the bundled CUDA variant (`windows-x86_64`). Switching between variants removes the opposite variant's artifacts (`[InstallDelete]`).
 
 User model weights in `%LOCALAPPDATA%\anima-studio\models` (or `ANIMA_MODELS_DIR`) are kept outside the install directory and are never touched during upgrades or uninstallation.
 
@@ -58,11 +67,11 @@ git push origin v0.2.0
 
 `.github/workflows/release.yml` will:
 1. Build `anima-desktop.exe` with CUDA on `windows-latest`.
-2. Stage `anima-desktop.exe` and the NVIDIA CUDA redistributable runtime DLLs via `packaging/scripts/stage-windows-cuda.ps1`.
-3. Compile `packaging/inno/anima-studio.iss` with Inno Setup (`ISCC.exe`).
-4. Sign the installer (`<installer>.hsig`) and generate `latest.hsig.json` with `sigilup`.
-5. Run `sigilup guard` against `packaging/sigilup-pins.json`.
-6. Publish the installer, `.hsig`, and `latest.hsig.json` to GitHub Releases.
+2. Stage both variants via `packaging/scripts/stage-windows-cuda.ps1` (bundled CUDA DLLs in `dist/stage`, and `-SkipCudaDlls` in `dist/stage-nocuda`).
+3. Compile `packaging/inno/anima-studio.iss` twice with Inno Setup (`ISCC.exe`) for both installers.
+4. Sign both installers (`<installer>.hsig`) and generate `latest.hsig.json` containing `windows-x86_64` and `windows-x86_64-nocuda` assets with `sigilup`.
+5. Run `sigilup guard` against `packaging/sigilup-pins.json` for the manifest and both installers.
+6. Publish both installers, their `.hsig` signatures, and `latest.hsig.json` to GitHub Releases.
 
 You can also trigger the workflow manually with `workflow_dispatch` and specify `tag`, `cuda_version`, `cuda_arch`, `renderer`, and `security_epoch`.
 
@@ -70,6 +79,7 @@ You can also trigger the workflow manually with `workflow_dispatch` and specify 
 
 ```powershell
 cargo build --release -p anima-desktop --features cuda
+# Bundled CUDA installer
 .\packaging\scripts\stage-windows-cuda.ps1 `
   -BinaryPath target\release\anima-desktop.exe `
   -CudaRoot "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5" `
@@ -78,5 +88,19 @@ cargo build --release -p anima-desktop --features cuda
   /DAppVersion=0.1.0 `
   /DSourceDir="$((Resolve-Path dist\stage).Path)" `
   /DOutputDir="$((Resolve-Path dist).Path)" `
+  /DInstallChannel= `
+  packaging\inno\anima-studio.iss
+
+# No-CUDA-DLL installer (requires matching system CUDA Toolkit on PATH)
+.\packaging\scripts\stage-windows-cuda.ps1 `
+  -BinaryPath target\release\anima-desktop.exe `
+  -StageDir dist\stage-nocuda `
+  -SkipCudaDlls
+& "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" `
+  /DAppVersion=0.1.0 `
+  /DSourceDir="$((Resolve-Path dist\stage-nocuda).Path)" `
+  /DOutputDir="$((Resolve-Path dist).Path)" `
+  /DOutputBaseFilename=AnimaStudio-0.1.0-windows-x86_64-nocuda-setup `
+  /DInstallChannel=nocuda `
   packaging\inno\anima-studio.iss
 ```

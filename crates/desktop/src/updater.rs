@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -17,6 +17,8 @@ const DEFAULT_MANIFEST_URL: &str =
 const ALLOWED_DOWNLOAD_PREFIX: &str = "https://github.com/zkz098/anima-studio/releases/download/";
 const MAX_INSTALLER_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const PROGRESS_INTERVAL: Duration = Duration::from_millis(120);
+const INSTALL_CHANNEL_FILE: &str = "install-channel.txt";
+const VALID_INSTALL_CHANNELS: &[&str] = &["nocuda"];
 
 #[cfg(any(target_os = "windows", test))]
 const INNO_SILENT_ARGS: &[&str] = &[
@@ -434,6 +436,25 @@ fn build_url_policy() -> UrlPolicy {
     UrlPolicy::with_prefixes([ALLOWED_DOWNLOAD_PREFIX])
 }
 
+fn detect_install_channel_in(dir: &Path) -> Option<String> {
+    let raw = std::fs::read_to_string(dir.join(INSTALL_CHANNEL_FILE)).ok()?;
+    let channel = raw
+        .trim_start_matches('\u{feff}')
+        .trim()
+        .to_ascii_lowercase();
+    if VALID_INSTALL_CHANNELS.contains(&channel.as_str()) {
+        Some(channel)
+    } else {
+        None
+    }
+}
+
+fn detect_install_channel() -> Option<String> {
+    let exe_path = std::env::current_exe().ok()?;
+    let exe_dir = exe_path.parent()?;
+    detect_install_channel_in(exe_dir)
+}
+
 fn current_unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -456,6 +477,9 @@ fn run_update_check() -> WorkerEvent {
 
     let mut evaluator = UpdateEvaluator::new(pins.to_trust_store(), current_version)
         .with_url_policy(build_url_policy());
+    if let Some(channel) = detect_install_channel() {
+        evaluator = evaluator.with_channel(channel);
+    }
     #[cfg(target_os = "windows")]
     {
         evaluator = evaluator.with_expected_kind("installer");
@@ -534,11 +558,48 @@ mod tests {
         let valid = "https://github.com/zkz098/anima-studio/releases/download/v0.2.0/AnimaStudio-0.2.0-windows-x86_64-setup.exe";
         assert!(policy.validate(valid).is_ok());
 
+        let valid_nocuda = "https://github.com/zkz098/anima-studio/releases/download/v0.2.0/AnimaStudio-0.2.0-windows-x86_64-nocuda-setup.exe";
+        assert!(policy.validate(valid_nocuda).is_ok());
+
         let insecure = "http://github.com/zkz098/anima-studio/releases/download/v0.2.0/AnimaStudio-0.2.0-windows-x86_64-setup.exe";
         assert!(policy.validate(insecure).is_err());
 
         let foreign = "https://example.com/AnimaStudio-0.2.0-windows-x86_64-setup.exe";
         assert!(policy.validate(foreign).is_err());
+    }
+
+    #[test]
+    fn detect_install_channel_parses_known_values_only() {
+        let dir = std::env::temp_dir().join(format!("anima-channel-test-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let channel_path = dir.join(INSTALL_CHANNEL_FILE);
+
+        assert_eq!(detect_install_channel_in(&dir), None);
+
+        std::fs::write(&channel_path, "").expect("write empty channel");
+        assert_eq!(detect_install_channel_in(&dir), None);
+
+        std::fs::write(&channel_path, "unknown\n").expect("write unknown channel");
+        assert_eq!(detect_install_channel_in(&dir), None);
+
+        for raw in ["nocuda", "nocuda\n", " NOCUDA \r\n", "\u{feff}nocuda\n"] {
+            std::fs::write(&channel_path, raw).expect("write nocuda channel");
+            assert_eq!(
+                detect_install_channel_in(&dir),
+                Some("nocuda".to_string()),
+                "failed for input {raw:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nocuda_channel_maps_to_expected_sigilup_asset_key() {
+        assert_eq!(
+            sigilup::manifest::asset_key("windows-x86_64", Some("nocuda")),
+            "windows-x86_64-nocuda"
+        );
     }
 
     #[test]

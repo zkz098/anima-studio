@@ -14,6 +14,10 @@
   #define OutputBaseFilename "AnimaStudio-" + AppVersion + "-windows-x86_64-setup"
 #endif
 
+#ifndef InstallChannel
+  #define InstallChannel ""
+#endif
+
 [Setup]
 AppId={{8E9B3F1A-6C4D-4F7A-9E2B-1C3D5E7F9A0B}}
 AppName=Anima Studio
@@ -47,7 +51,25 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 Source: "{#SourceDir}\anima-desktop.exe"; DestDir: "{app}"; Flags: ignoreversion
+#if InstallChannel == "nocuda"
+Source: "{#SourceDir}\install-channel.txt"; DestDir: "{app}"; Flags: ignoreversion
+#else
 Source: "{#SourceDir}\*.dll"; DestDir: "{app}"; Flags: ignoreversion
+#endif
+
+[InstallDelete]
+#if InstallChannel == "nocuda"
+Type: files; Name: "{app}\cudart64_*.dll"
+Type: files; Name: "{app}\cublasLt64_*.dll"
+Type: files; Name: "{app}\cublas64_*.dll"
+Type: files; Name: "{app}\curand64_*.dll"
+Type: files; Name: "{app}\nvrtc64_*.dll"
+Type: files; Name: "{app}\nvrtc-builtins64_*.dll"
+Type: files; Name: "{app}\nvJitLink_*.dll"
+Type: files; Name: "{app}\nvfatbin_*.dll"
+#else
+Type: files; Name: "{app}\install-channel.txt"
+#endif
 
 [Icons]
 Name: "{autoprograms}\Anima Studio"; Filename: "{app}\anima-desktop.exe"

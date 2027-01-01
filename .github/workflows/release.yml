@@ -52,6 +52,7 @@ jobs:
       tag: ${{ steps.meta.outputs.tag }}
       version: ${{ steps.meta.outputs.version }}
       installer_name: ${{ steps.meta.outputs.installer_name }}
+      nocuda_installer_name: ${{ steps.meta.outputs.nocuda_installer_name }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -73,11 +74,15 @@ jobs:
           $version = $tag -replace '^v', ''
           $baseName = "AnimaStudio-$version-windows-x86_64-setup"
           $installerName = "$baseName.exe"
+          $nocudaBaseName = "AnimaStudio-$version-windows-x86_64-nocuda-setup"
+          $nocudaInstallerName = "$nocudaBaseName.exe"
           "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           "installer_name=$installerName" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "nocuda_installer_name=$nocudaInstallerName" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
           "APP_VERSION=$version" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "INSTALLER_BASENAME=$baseName" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "NOCUDA_INSTALLER_BASENAME=$nocudaBaseName" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
 
       - name: Setup MSVC x64 developer environment
         uses: ilammy/msvc-dev-cmd@v1
@@ -193,6 +198,10 @@ jobs:
             -BinaryPath "target/release/anima-desktop.exe" `
             -CudaRoot "C:\cuda" `
             -StageDir "dist/stage"
+          & "packaging/scripts/stage-windows-cuda.ps1" `
+            -BinaryPath "target/release/anima-desktop.exe" `
+            -StageDir "dist/stage-nocuda" `
+            -SkipCudaDlls
 
       - name: Build Inno Setup installer
         shell: pwsh
@@ -211,23 +220,39 @@ jobs:
             }
           }
           New-Item -ItemType Directory -Force -Path "dist" | Out-Null
-          $sourceDir = (Resolve-Path "dist/stage").Path
           $outputDir = (Resolve-Path "dist").Path
+
+          $sourceDir = (Resolve-Path "dist/stage").Path
           & $iscc `
             "/DAppVersion=$env:APP_VERSION" `
             "/DSourceDir=$sourceDir" `
             "/DOutputDir=$outputDir" `
             "/DOutputBaseFilename=$env:INSTALLER_BASENAME" `
+            "/DInstallChannel=" `
             "packaging/inno/anima-studio.iss"
           if ($LASTEXITCODE -ne 0) {
-            throw "ISCC.exe failed with exit code $LASTEXITCODE"
+            throw "ISCC.exe failed building bundled-CUDA installer with exit code $LASTEXITCODE"
+          }
+
+          $nocudaSourceDir = (Resolve-Path "dist/stage-nocuda").Path
+          & $iscc `
+            "/DAppVersion=$env:APP_VERSION" `
+            "/DSourceDir=$nocudaSourceDir" `
+            "/DOutputDir=$outputDir" `
+            "/DOutputBaseFilename=$env:NOCUDA_INSTALLER_BASENAME" `
+            "/DInstallChannel=nocuda" `
+            "packaging/inno/anima-studio.iss"
+          if ($LASTEXITCODE -ne 0) {
+            throw "ISCC.exe failed building nocuda installer with exit code $LASTEXITCODE"
           }
 
       - name: Upload installer artifact
         uses: actions/upload-artifact@v4
         with:
           name: windows-installer
-          path: dist/${{ env.INSTALLER_BASENAME }}.exe
+          path: |
+            dist/${{ env.INSTALLER_BASENAME }}.exe
+            dist/${{ env.NOCUDA_INSTALLER_BASENAME }}.exe
           if-no-files-found: error
 
   sign-and-release:
@@ -264,6 +289,7 @@ jobs:
           TAG: ${{ needs.build-windows-installer.outputs.tag }}
           VERSION: ${{ needs.build-windows-installer.outputs.version }}
           INSTALLER_NAME: ${{ needs.build-windows-installer.outputs.installer_name }}
+          NOCUDA_INSTALLER_NAME: ${{ needs.build-windows-installer.outputs.nocuda_installer_name }}
           SECURITY_EPOCH: ${{ inputs.security_epoch || github.run_number }}
           SIGILUP_SIGNING_KEY: ${{ secrets.SIGILUP_SIGNING_KEY }}
           SIGILUP_SIGNING_KEY_PASSWORD: ${{ secrets.SIGILUP_SIGNING_KEY_PASSWORD }}
@@ -276,6 +302,8 @@ jobs:
 
           INSTALLER_PATH="dist/${INSTALLER_NAME}"
           DOWNLOAD_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${INSTALLER_NAME}"
+          NOCUDA_INSTALLER_PATH="dist/${NOCUDA_INSTALLER_NAME}"
+          NOCUDA_DOWNLOAD_URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${NOCUDA_INSTALLER_NAME}"
 
           PW_ARGS=()
           if [[ -n "${SIGILUP_SIGNING_KEY_PASSWORD}" ]]; then
@@ -283,12 +311,14 @@ jobs:
           fi
 
           sigilup sign --key "${SIGILUP_SIGNING_KEY}" "${PW_ARGS[@]}" "${INSTALLER_PATH}"
+          sigilup sign --key "${SIGILUP_SIGNING_KEY}" "${PW_ARGS[@]}" "${NOCUDA_INSTALLER_PATH}"
 
           sigilup manifest \
             --version "${VERSION}" \
             --epoch "${SECURITY_EPOCH}" \
             --expires-in-days 90 \
             --asset "windows-x86_64=installer:${INSTALLER_PATH}:${DOWNLOAD_URL}" \
+            --asset "windows-x86_64-nocuda=installer:${NOCUDA_INSTALLER_PATH}:${NOCUDA_DOWNLOAD_URL}" \
             --out-file dist/latest.hsig.json \
             --key "${SIGILUP_SIGNING_KEY}" \
             "${PW_ARGS[@]}"
@@ -298,7 +328,8 @@ jobs:
             --manifest dist/latest.hsig.json \
             --key "${SIGILUP_SIGNING_KEY}" \
             "${PW_ARGS[@]}" \
-            "${INSTALLER_PATH}"
+            "${INSTALLER_PATH}" \
+            "${NOCUDA_INSTALLER_PATH}"
 
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
@@ -308,4 +339,6 @@ jobs:
           files: |
             dist/${{ needs.build-windows-installer.outputs.installer_name }}
             dist/${{ needs.build-windows-installer.outputs.installer_name }}.hsig
+            dist/${{ needs.build-windows-installer.outputs.nocuda_installer_name }}
+            dist/${{ needs.build-windows-installer.outputs.nocuda_installer_name }}.hsig
             dist/latest.hsig.json
