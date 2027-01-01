@@ -20,7 +20,6 @@ use crate::worker::DesktopBackend;
 pub struct AnimaDesktopApp {
     backend: DesktopBackend,
     snarl: Snarl<UiNode>,
-    snarl_style: SnarlStyle,
     schema_map: HashMap<String, NodeSchema>,
     run_states: HashMap<String, NodeRunState>,
     progress: HashMap<String, NodeProgress>,
@@ -39,7 +38,6 @@ impl AnimaDesktopApp {
         renderer_name: &'static str,
     ) -> Result<Self> {
         fonts::install_fonts(&cc.egui_ctx);
-        cc.egui_ctx.set_visuals(egui::Visuals::dark());
         let lang = Language::from_env();
         let backend = DesktopBackend::new(models_dir, cc.egui_ctx.clone())?;
         let schema_map: HashMap<String, NodeSchema> = backend
@@ -58,7 +56,6 @@ impl AnimaDesktopApp {
         Ok(Self {
             backend,
             snarl,
-            snarl_style: build_snarl_style(),
             schema_map,
             run_states: HashMap::new(),
             progress: HashMap::new(),
@@ -270,9 +267,10 @@ impl eframe::App for AnimaDesktopApp {
                 next_node_seq: &mut self.next_node_seq,
                 lang: self.lang,
             };
+            let snarl_style = build_snarl_style(ui.visuals().dark_mode);
             SnarlWidget::new()
                 .id(egui::Id::unique("anima-snarl"))
-                .style(self.snarl_style)
+                .style(snarl_style)
                 .show(&mut self.snarl, &mut viewer, ui);
         });
     }
@@ -327,7 +325,23 @@ fn render_model_card(ui: &mut egui::Ui, model: &ModelInfo) {
     });
 }
 
-fn build_snarl_style() -> SnarlStyle {
+fn build_snarl_style(dark_mode: bool) -> SnarlStyle {
+    let (node_fill, node_stroke, bg_fill, bg_pattern_stroke) = if dark_mode {
+        (
+            Color32::from_rgb(0x1f, 0x24, 0x30),
+            Color32::from_rgb(0x33, 0x41, 0x55),
+            Color32::from_rgb(0x0f, 0x17, 0x2a),
+            Color32::from_rgb(0x1e, 0x29, 0x3b),
+        )
+    } else {
+        (
+            Color32::from_rgb(0xff, 0xff, 0xff),
+            Color32::from_rgb(0xcb, 0xd5, 0xe1),
+            Color32::from_rgb(0xf1, 0xf5, 0xf9),
+            Color32::from_rgb(0xe2, 0xe8, 0xf0),
+        )
+    };
+
     SnarlStyle {
         node_layout: Some(NodeLayout::coil()),
         pin_placement: Some(PinPlacement::Edge),
@@ -336,18 +350,54 @@ fn build_snarl_style() -> SnarlStyle {
             inner_margin: Margin::symmetric(12, 8),
             outer_margin: Margin::ZERO,
             corner_radius: CornerRadius::same(8),
-            fill: Color32::from_rgb(0x1f, 0x24, 0x30),
-            stroke: Stroke::new(1.0, Color32::from_rgb(0x33, 0x41, 0x55)),
+            fill: node_fill,
+            stroke: Stroke::new(1.0, node_stroke),
             shadow: egui::Shadow::NONE,
         }),
         bg_frame: Some(Frame {
             inner_margin: Margin::ZERO,
             outer_margin: Margin::ZERO,
             corner_radius: CornerRadius::ZERO,
-            fill: Color32::from_rgb(0x0f, 0x17, 0x2a),
+            fill: bg_fill,
             stroke: Stroke::NONE,
             shadow: egui::Shadow::NONE,
         }),
+        bg_pattern_stroke: Some(Stroke::new(1.0, bg_pattern_stroke)),
         ..SnarlStyle::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn luma(color: Color32) -> f32 {
+        0.2126 * f32::from(color.r())
+            + 0.7152 * f32::from(color.g())
+            + 0.0722 * f32::from(color.b())
+    }
+
+    #[test]
+    fn build_snarl_style_light_mode_uses_light_palette() {
+        let style = build_snarl_style(false);
+        let node_frame = style.node_frame.expect("node_frame set");
+        let bg_frame = style.bg_frame.expect("bg_frame set");
+        let pattern_stroke = style.bg_pattern_stroke.expect("bg_pattern_stroke set");
+
+        assert!(luma(node_frame.fill) > 220.0);
+        assert!(luma(bg_frame.fill) > 220.0);
+        assert!(luma(pattern_stroke.color) > 180.0);
+    }
+
+    #[test]
+    fn build_snarl_style_dark_mode_uses_dark_palette() {
+        let style = build_snarl_style(true);
+        let node_frame = style.node_frame.expect("node_frame set");
+        let bg_frame = style.bg_frame.expect("bg_frame set");
+        let pattern_stroke = style.bg_pattern_stroke.expect("bg_pattern_stroke set");
+
+        assert!(luma(node_frame.fill) < 80.0);
+        assert!(luma(bg_frame.fill) < 60.0);
+        assert!(luma(pattern_stroke.color) < 80.0);
     }
 }

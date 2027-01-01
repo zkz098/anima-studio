@@ -102,7 +102,7 @@ impl SnarlViewer<UiNode> for AnimaSnarlViewer<'_> {
             return PinInfo::circle();
         };
 
-        let color = port_color(port.port_type);
+        let color = port_color(port.port_type, ui.visuals().dark_mode);
         if pin.remotes.is_empty() && port.widget.is_some() {
             widgets::render_widget(ui, node, port, self.lang);
         } else {
@@ -136,7 +136,7 @@ impl SnarlViewer<UiNode> for AnimaSnarlViewer<'_> {
         };
 
         ui.label(&port.name);
-        PinInfo::circle().with_fill(port_color(port.port_type))
+        PinInfo::circle().with_fill(port_color(port.port_type, ui.visuals().dark_mode))
     }
 
     fn has_footer(&mut self, node: &UiNode) -> bool {

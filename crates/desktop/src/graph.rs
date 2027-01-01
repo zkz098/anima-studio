@@ -30,19 +30,35 @@ pub struct NodeProgress {
     pub it_per_sec: f32,
 }
 
-pub const fn port_color(port_type: PortType) -> Color32 {
-    match port_type {
-        PortType::Model => Color32::from_rgb(0x60, 0xa5, 0xfa),
-        PortType::TextEncoder => Color32::from_rgb(0xf5, 0x9e, 0x0b),
-        PortType::Vae => Color32::from_rgb(0xec, 0x48, 0x99),
-        PortType::Conditioning => Color32::from_rgb(0xfb, 0xbf, 0x24),
-        PortType::Latent => Color32::from_rgb(0xa7, 0x8b, 0xfa),
-        PortType::Image => Color32::from_rgb(0x34, 0xd3, 0x99),
-        PortType::Mask => Color32::from_rgb(0xe5, 0xe7, 0xeb),
-        PortType::Int => Color32::from_rgb(0x38, 0xbd, 0xf8),
-        PortType::Float => Color32::from_rgb(0x2d, 0xd4, 0xbf),
-        PortType::String => Color32::from_rgb(0xfb, 0x92, 0x3c),
-        PortType::Bool => Color32::from_rgb(0xf4, 0x72, 0xb6),
+pub const fn port_color(port_type: PortType, dark_mode: bool) -> Color32 {
+    if dark_mode {
+        match port_type {
+            PortType::Model => Color32::from_rgb(0x60, 0xa5, 0xfa),
+            PortType::TextEncoder => Color32::from_rgb(0xf5, 0x9e, 0x0b),
+            PortType::Vae => Color32::from_rgb(0xec, 0x48, 0x99),
+            PortType::Conditioning => Color32::from_rgb(0xfb, 0xbf, 0x24),
+            PortType::Latent => Color32::from_rgb(0xa7, 0x8b, 0xfa),
+            PortType::Image => Color32::from_rgb(0x34, 0xd3, 0x99),
+            PortType::Mask => Color32::from_rgb(0xe5, 0xe7, 0xeb),
+            PortType::Int => Color32::from_rgb(0x38, 0xbd, 0xf8),
+            PortType::Float => Color32::from_rgb(0x2d, 0xd4, 0xbf),
+            PortType::String => Color32::from_rgb(0xfb, 0x92, 0x3c),
+            PortType::Bool => Color32::from_rgb(0xf4, 0x72, 0xb6),
+        }
+    } else {
+        match port_type {
+            PortType::Model => Color32::from_rgb(0x25, 0x63, 0xeb),
+            PortType::TextEncoder => Color32::from_rgb(0xd9, 0x77, 0x06),
+            PortType::Vae => Color32::from_rgb(0xdb, 0x27, 0x77),
+            PortType::Conditioning => Color32::from_rgb(0xca, 0x8a, 0x04),
+            PortType::Latent => Color32::from_rgb(0x7c, 0x3a, 0xed),
+            PortType::Image => Color32::from_rgb(0x05, 0x96, 0x69),
+            PortType::Mask => Color32::from_rgb(0x64, 0x74, 0x8b),
+            PortType::Int => Color32::from_rgb(0x02, 0x84, 0xc7),
+            PortType::Float => Color32::from_rgb(0x0d, 0x94, 0x88),
+            PortType::String => Color32::from_rgb(0xea, 0x58, 0x0c),
+            PortType::Bool => Color32::from_rgb(0xe1, 0x1d, 0x48),
+        }
     }
 }
 
@@ -538,5 +554,17 @@ mod tests {
             })
             .collect();
         assert_eq!(rt_edges, orig_edges);
+    }
+
+    #[test]
+    fn port_color_adapts_for_light_mode_contrast() {
+        let light_mask = port_color(PortType::Mask, false);
+        let light_luma = 0.2126 * f32::from(light_mask.r())
+            + 0.7152 * f32::from(light_mask.g())
+            + 0.0722 * f32::from(light_mask.b());
+        assert!(light_luma < 140.0);
+
+        let dark_mask = port_color(PortType::Mask, true);
+        assert_eq!(dark_mask, Color32::from_rgb(0xe5, 0xe7, 0xeb));
     }
 }
