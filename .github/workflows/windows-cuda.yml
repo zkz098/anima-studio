@@ -143,6 +143,8 @@ jobs:
         shell: pwsh
         env:
           ANIMA_CUDA_ARCH: ${{ inputs.cuda_arch || 'sm_120' }}
+          # cudarc 0.19.10 supports up to 13.4; 13040 is ABI-compatible with CUDA 13.5.1.
+          CUDARC_CUDA_VERSION: "13040"
         run: |
           if ("${{ inputs.renderer }}" -eq "wgpu") {
             cargo build --release -p anima-desktop --no-default-features --features wgpu,cuda

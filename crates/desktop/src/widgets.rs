@@ -111,13 +111,18 @@ fn render_multiline(
 
     ui.vertical(|ui| {
         ui.label(name);
-        let mut edit = egui::TextEdit::multiline(&mut text)
-            .desired_rows(3)
-            .desired_width(WIDGET_WIDTH);
-        if let Some(hint) = placeholder {
-            edit = edit.hint_text(hint);
-        }
-        if ui.add(edit).changed() {
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            ui.add_space(4.0);
+            let mut edit = egui::TextEdit::multiline(&mut text)
+                .desired_rows(3)
+                .desired_width(WIDGET_WIDTH);
+            if let Some(hint) = placeholder {
+                edit = edit.hint_text(hint);
+            }
+            changed = ui.add(edit).changed();
+        });
+        if changed {
             node.params.insert(name.to_string(), json!(text));
         }
     });
@@ -139,11 +144,16 @@ fn render_text(
 
     ui.vertical(|ui| {
         ui.label(name);
-        let mut edit = egui::TextEdit::singleline(&mut text).desired_width(WIDGET_WIDTH);
-        if let Some(hint) = placeholder {
-            edit = edit.hint_text(hint);
-        }
-        if ui.add(edit).changed() {
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            ui.add_space(4.0);
+            let mut edit = egui::TextEdit::singleline(&mut text).desired_width(WIDGET_WIDTH);
+            if let Some(hint) = placeholder {
+                edit = edit.hint_text(hint);
+            }
+            changed = ui.add(edit).changed();
+        });
+        if changed {
             node.params.insert(name.to_string(), json!(text));
         }
     });

@@ -333,7 +333,7 @@ fn build_snarl_style() -> SnarlStyle {
         pin_placement: Some(PinPlacement::Edge),
         pin_size: Some(7.0),
         node_frame: Some(Frame {
-            inner_margin: Margin::same(8),
+            inner_margin: Margin::symmetric(12, 8),
             outer_margin: Margin::ZERO,
             corner_radius: CornerRadius::same(8),
             fill: Color32::from_rgb(0x1f, 0x24, 0x30),
