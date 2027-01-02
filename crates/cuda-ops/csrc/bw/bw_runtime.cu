@@ -159,6 +159,7 @@ extern "C" int anima_cuda_mempool_trim(size_t min_bytes_to_keep) {
     e = cudaDeviceGetDefaultMemPool(&pool, 0);
     if (e != cudaSuccess) return static_cast<int>(e);
     e = cudaMemPoolTrimTo(pool, min_bytes_to_keep);
+    (void)cudaDeviceGraphMemTrim(0);
     return static_cast<int>(e);
 }
 
@@ -171,6 +172,7 @@ extern "C" void anima_cuda_release_scratch() {
     }
     anima_sage_release_scratch();
     anima_cudnn_release_workspace();
+    (void)cudaDeviceGraphMemTrim(0);
 }
 
 extern "C" int anima_madvise_willneed(const void* ptr, size_t len) {

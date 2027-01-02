@@ -694,6 +694,7 @@ impl NodeExecutor for VaeDecodeNode {
             all_bytes.extend_from_slice(&rgb_bytes);
         }
         let image = Tensor::from_vec(all_bytes, (batch, out_h, out_w, 3), &Device::Cpu)?;
+        let _ = anima_models::cuda_mempool_trim(0);
         Ok(HashMap::from([(
             "image".into(),
             Value::Image(Arc::new(image)),

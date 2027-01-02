@@ -307,6 +307,7 @@ impl CudaGraphSlots {
                 hits += fb.collect_cond_hits(device);
             }
             drop(b2);
+            let _ = anima_cuda_ops::cuda_mempool_trim(0);
         }
         hits
     }

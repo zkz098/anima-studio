@@ -699,6 +699,10 @@ where
             total_steps
         );
     }
+    drop(state);
+    if device.is_cuda() {
+        let _ = anima_cuda_ops::cuda_mempool_trim(0);
+    }
     Ok(result)
 }
 

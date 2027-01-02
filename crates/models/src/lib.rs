@@ -4,7 +4,7 @@ pub mod moss;
 
 pub use anima_cuda_ops::{
     clear_nvfp4_delayed_amax_cache, cuda_mem_info, cuda_mempool_set_threshold, cuda_mempool_trim,
-    release_cuda_scratch,
+    cudnn_available, release_cuda_scratch,
 };
 
 /// Release global transient GPU scratchpads (cuBLASLt, SageAttention, cuDNN workspace)

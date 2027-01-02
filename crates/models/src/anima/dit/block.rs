@@ -499,8 +499,14 @@ impl DiTBlock {
             cached_cross_kv,
             dims,
         )?;
+        drop(x);
+        drop(sa_out);
+        drop(mod_sa);
         let (x_after_ca, mlp_out) =
             self.run_pipelined_mlp(&x_after_sa, &ca_out, &mod_ca, &mod_mlp, dims)?;
+        drop(x_after_sa);
+        drop(ca_out);
+        drop(mod_ca);
         Ok((x_after_ca, mlp_out, mod_mlp))
     }
 

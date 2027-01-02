@@ -51,6 +51,7 @@ impl FbCacheCondGraph {
         if rc != 0 {
             bail!("anima_cuda_stream_sync failed before cond graph capture: {rc}");
         }
+        let _ = cuda_mempool_trim(0);
 
         let mut raw_ctx: *mut c_void = std::ptr::null_mut();
         let mut head_g: *mut c_void = std::ptr::null_mut();
@@ -313,6 +314,7 @@ pub fn capture_cuda_graph<F: FnOnce() -> Result<()>>(
     if rc != 0 {
         bail!("anima_cuda_stream_sync failed before capture: {rc}");
     }
+    let _ = cuda_mempool_trim(0);
     // SAFETY: `raw_stream` is a valid synchronized CUDA stream owned by the caller.
     let rc = unsafe { anima_cuda_graph_begin_capture(raw_stream) };
     if rc != 0 {

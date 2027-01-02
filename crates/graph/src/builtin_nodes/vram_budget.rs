@@ -72,7 +72,12 @@ pub(crate) fn estimate_sampler_peak_bytes(
 
 pub(crate) fn estimate_vae_decode_peak_bytes(width: usize, height: usize) -> usize {
     let scale = (width.saturating_mul(height) as f64 / (1024.0 * 1024.0)).max(0.25);
-    256 * MIB + ((1280 * MIB) as f64 * scale) as usize
+    if anima_models::cudnn_available() {
+        256 * MIB + ((1280 * MIB) as f64 * scale) as usize
+    } else {
+        // Candle NCHW Conv2d fallback (im2col) uses substantially more peak VRAM than cuDNN NHWC.
+        512 * MIB + ((4096 * MIB) as f64 * scale) as usize
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
