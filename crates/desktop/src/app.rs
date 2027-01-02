@@ -27,6 +27,7 @@ use crate::graph::{
 };
 use crate::history::{HistoryStack, NodeClipboard};
 use crate::i18n::{Language, tr, tr_fmt};
+use crate::models_panel::{ModelsPanelAction, ModelsPanelState};
 use crate::motion::{self, ToastKind, ToastManager};
 use crate::quality_panel::{PreviewRgb, QualityPanelState};
 use crate::quant_panel::QuantizePanelState;
@@ -47,6 +48,7 @@ enum WorkspaceTab {
     Quantize,
     TeaCache,
     Quality,
+    Models,
     Settings,
 }
 
@@ -96,6 +98,8 @@ pub struct AnimaDesktopApp {
     quality_panel: QualityPanelState,
     settings: AppSettings,
     settings_panel: SettingsPanelState,
+    models_panel: ModelsPanelState,
+    dismissed_missing_banner: bool,
     updater: UpdaterPanelState,
     latest_preview_rgb: Option<PreviewRgb>,
     toasts: ToastManager,
@@ -166,6 +170,8 @@ impl AnimaDesktopApp {
             quality_panel,
             settings,
             settings_panel,
+            models_panel: ModelsPanelState::new(),
+            dismissed_missing_banner: false,
             updater: UpdaterPanelState::new(),
             latest_preview_rgb: None,
             toasts: ToastManager::default(),
@@ -208,6 +214,7 @@ impl AnimaDesktopApp {
         }
         self.teacache_panel.poll(ctx);
         self.quality_panel.poll(ctx);
+        self.poll_models_panel();
         self.updater.poll();
         if self.last_vram_poll.elapsed() >= Duration::from_secs(1) {
             self.cached_vram_mb = self.backend.vram_info_mb();
@@ -401,7 +408,19 @@ impl AnimaDesktopApp {
                 .color(p.text_primary),
         )
         .on_hover_text(self.renderer_name);
-        let dot = self.updater.has_available_update().then_some(p.success);
+        let update_dot = self.updater.has_available_update().then_some(p.success);
+        let tok_dir = self.resolved_tokenizer_dir();
+        let models_dot = if self.models_panel.is_downloading() {
+            Some(p.accent)
+        } else if self.models_panel.has_missing_required(
+            self.backend.models_dir(),
+            &tok_dir,
+            self.backend.models(),
+        ) {
+            Some(p.warning)
+        } else {
+            None
+        };
         let labels = topbar_tab_labels(self.lang);
         let tabs = [
             TabItem {
@@ -430,9 +449,14 @@ impl AnimaDesktopApp {
                 dot_color: None,
             },
             TabItem {
-                value: WorkspaceTab::Settings,
+                value: WorkspaceTab::Models,
                 label: &labels[5],
-                dot_color: dot,
+                dot_color: models_dot,
+            },
+            TabItem {
+                value: WorkspaceTab::Settings,
+                label: &labels[6],
+                dot_color: update_dot,
             },
         ];
         ui_kit::segmented_tabs(ui, "topbar-workspace-tabs", &mut self.active_tab, &tabs);
@@ -658,6 +682,9 @@ impl AnimaDesktopApp {
         if res.do_refresh {
             self.refresh_models();
         }
+        if res.open_models_tab {
+            self.active_tab = WorkspaceTab::Models;
+        }
     }
 }
 
@@ -687,6 +714,7 @@ impl eframe::App for AnimaDesktopApp {
         let mut refresh_from_quant = false;
         let mut start_teacache_calib = false;
         let mut gallery_action: Option<GalleryAction> = None;
+        let mut models_action: Option<ModelsPanelAction> = None;
         let mut settings_action: Option<SettingsAction> = None;
         egui::CentralPanel::default().show(ui, |ui| {
             self.render_workflow_io_bar(ui);
@@ -698,7 +726,11 @@ impl eframe::App for AnimaDesktopApp {
             );
             ui.multiply_opacity(tab_alpha);
             match self.active_tab {
-                WorkspaceTab::Workflow => self.render_workflow_canvas(ui),
+                WorkspaceTab::Workflow => {
+                    let ctx = ui.ctx().clone();
+                    self.render_missing_assets_banner(ui, &ctx);
+                    self.render_workflow_canvas(ui);
+                }
                 WorkspaceTab::Gallery => {
                     gallery_action = self.gallery_panel.ui(ui, self.lang);
                 }
@@ -712,6 +744,20 @@ impl eframe::App for AnimaDesktopApp {
                 WorkspaceTab::Quality => {
                     self.quality_panel
                         .ui(ui, self.latest_preview_rgb.as_ref(), self.lang);
+                }
+                WorkspaceTab::Models => {
+                    let models_dir = self.backend.models_dir().to_path_buf();
+                    let tok_dir = self.resolved_tokenizer_dir();
+                    let hf_token = self.settings.downloads.hf_token.clone();
+                    models_action = Some(self.models_panel.ui(
+                        ui,
+                        &models_dir,
+                        &tok_dir,
+                        self.backend.models(),
+                        &mut self.settings.downloads.mirror,
+                        &hf_token,
+                        self.lang,
+                    ));
                 }
                 WorkspaceTab::Settings => {
                     let effective_dir = self.backend.models_dir().to_path_buf();
@@ -727,6 +773,14 @@ impl eframe::App for AnimaDesktopApp {
                 }
             }
         });
+        if let Some(action) = models_action {
+            if action.mirror_changed {
+                let _ = self.settings.save();
+            }
+            if action.refresh_models {
+                self.refresh_models();
+            }
+        }
         if let Some(action) = settings_action {
             self.apply_settings_action(ui.ctx(), action);
         }

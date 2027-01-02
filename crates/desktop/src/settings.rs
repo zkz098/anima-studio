@@ -161,12 +161,30 @@ impl Default for PerformanceSettings {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelMirrorSetting {
+    #[default]
+    HuggingFace,
+    HfMirror,
+    ModelScope,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DownloadSettings {
+    pub mirror: ModelMirrorSetting,
+    /// Optional HuggingFace access token (only sent to huggingface.co / hf-mirror.com).
+    pub hf_token: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
     pub general: GeneralSettings,
     pub paths: PathSettings,
     pub performance: PerformanceSettings,
+    pub downloads: DownloadSettings,
 }
 
 pub fn settings_file_path() -> PathBuf {
@@ -319,10 +337,25 @@ mod tests {
                 sage_qkv_rope: true,
                 fbcache_cond_graph: true,
             },
+            downloads: DownloadSettings {
+                mirror: ModelMirrorSetting::ModelScope,
+                hf_token: "hf_example_token".to_string(),
+            },
         };
         let encoded = toml::to_string_pretty(&settings).expect("serialize settings");
         let decoded: AppSettings = toml::from_str(&encoded).expect("deserialize settings");
         assert_eq!(decoded, settings);
+    }
+
+    #[test]
+    fn downloads_section_defaults_when_absent() {
+        let raw = r#"
+[paths]
+models_dir = "/tmp/models"
+"#;
+        let decoded: AppSettings = toml::from_str(raw).expect("parse without downloads");
+        assert_eq!(decoded.downloads.mirror, ModelMirrorSetting::HuggingFace);
+        assert_eq!(decoded.downloads.hf_token, "");
     }
 
     #[test]

@@ -1,6 +1,8 @@
 use std::collections::HashMap;
+use std::path::PathBuf;
 
 use egui::{Context, Pos2};
+use egui_remixicon::icons;
 use egui_snarl::ui::SnarlWidget;
 
 use super::{AnimaDesktopApp, WorkspaceTab, sync_backend_perf};
@@ -9,11 +11,12 @@ use crate::app_helpers::build_snarl_style;
 use crate::canvas_shader;
 use crate::command_palette::PaletteCommand;
 use crate::graph::{new_node_from_schema, snarl_to_workflow};
-use crate::i18n::tr;
+use crate::i18n::{tr, tr_fmt};
+use crate::model_hub::{missing_starter_pack_ids, missing_summary, missing_tokenizer_ids};
 use crate::motion::ToastKind;
 use crate::settings::AppSettings;
 use crate::settings_panel::SettingsAction;
-use crate::theme;
+use crate::theme::{self, Palette};
 use crate::viewer::AnimaSnarlViewer;
 
 impl AnimaDesktopApp {
@@ -106,6 +109,7 @@ impl AnimaDesktopApp {
                     2 => WorkspaceTab::Quantize,
                     3 => WorkspaceTab::TeaCache,
                     4 => WorkspaceTab::Quality,
+                    5 => WorkspaceTab::Models,
                     _ => WorkspaceTab::Settings,
                 };
             }
@@ -182,5 +186,97 @@ impl AnimaDesktopApp {
         if action.save {
             self.save_settings_with_notice(tr("Settings saved.", self.lang).to_string());
         }
+    }
+
+    pub(super) fn resolved_tokenizer_dir(&self) -> PathBuf {
+        anima_models::anima::AnimaTokenizer::resolve_dir(Some(self.backend.models_dir()))
+    }
+
+    pub(super) fn poll_models_panel(&mut self) {
+        let dl_poll = self.models_panel.poll();
+        for name in dl_poll.completed_items {
+            self.toasts.push(
+                ToastKind::Success,
+                tr_fmt("Downloaded {}", self.lang, &[&name]),
+            );
+        }
+        if let Some(err) = dl_poll.failed_error {
+            self.toasts.push(
+                ToastKind::Error,
+                tr_fmt("Download failed: {}", self.lang, &[&err]),
+            );
+        } else if dl_poll.cancelled {
+            self.toasts
+                .push(ToastKind::Warning, tr("Cancelled", self.lang));
+        }
+        if dl_poll.needs_model_refresh {
+            self.refresh_models();
+        }
+    }
+
+    pub(super) fn render_missing_assets_banner(&mut self, ui: &mut egui::Ui, ctx: &Context) {
+        if self.dismissed_missing_banner || self.models_panel.is_downloading() {
+            return;
+        }
+        let models_dir = self.backend.models_dir().to_path_buf();
+        let tok_dir = self.resolved_tokenizer_dir();
+        let summary = missing_summary(&models_dir, &tok_dir, self.backend.models());
+        if !summary.any_missing() {
+            return;
+        }
+        let msg = if summary.missing_tokenizers {
+            tr(
+                "Required tokenizers are missing. Download them to run workflows.",
+                self.lang,
+            )
+        } else {
+            tr(
+                "Required model files are missing. Open Model Hub to download the starter pack.",
+                self.lang,
+            )
+        };
+        let p = Palette::from_ui(ui);
+        let frame = egui::Frame::new()
+            .fill(p.surface_recessed)
+            .stroke(egui::Stroke::new(1.0, p.warning))
+            .corner_radius(egui::CornerRadius::same(6))
+            .inner_margin(egui::Margin::symmetric(10, 6));
+        frame.show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(p.warning, icons::DOWNLOAD_CLOUD_2_LINE);
+                ui.label(msg);
+                if summary.missing_tokenizers
+                    && ui.button(tr("Download Tokenizers", self.lang)).clicked()
+                {
+                    let ids = missing_tokenizer_ids(&models_dir, &tok_dir);
+                    self.models_panel.start_download_ids(
+                        ids,
+                        models_dir.clone(),
+                        tok_dir.clone(),
+                        self.settings.downloads.mirror,
+                        self.settings.downloads.hf_token.clone(),
+                        ctx.clone(),
+                    );
+                }
+                if ui.button(tr("Download Starter Pack", self.lang)).clicked() {
+                    let ids =
+                        missing_starter_pack_ids(&models_dir, &tok_dir, self.backend.models());
+                    self.models_panel.start_download_ids(
+                        ids,
+                        models_dir.clone(),
+                        tok_dir.clone(),
+                        self.settings.downloads.mirror,
+                        self.settings.downloads.hf_token.clone(),
+                        ctx.clone(),
+                    );
+                }
+                if ui.button(tr("Open Model Hub", self.lang)).clicked() {
+                    self.active_tab = WorkspaceTab::Models;
+                }
+                if ui.small_button("×").clicked() {
+                    self.dismissed_missing_banner = true;
+                }
+            });
+        });
     }
 }

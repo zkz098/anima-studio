@@ -4,8 +4,8 @@ use egui::Ui;
 
 use crate::i18n::{Language, tr, tr_fmt};
 use crate::settings::{
-    AppSettings, AttnBackendSetting, LanguageSetting, ThemeSetting, VramStrategySetting,
-    settings_file_path,
+    AppSettings, AttnBackendSetting, LanguageSetting, ModelMirrorSetting, ThemeSetting,
+    VramStrategySetting, settings_file_path,
 };
 use crate::updater::UpdaterPanelState;
 use anima_core::{MAX_VRAM_BUDGET_PERCENT, MIN_VRAM_BUDGET_PERCENT};
@@ -31,6 +31,7 @@ impl SettingsAction {
 pub struct SettingsPanelState {
     models_dir_input: String,
     tokenizer_dir_input: String,
+    hf_token_input: String,
     notice: Option<String>,
     error: Option<String>,
 }
@@ -40,6 +41,7 @@ impl SettingsPanelState {
         Self {
             models_dir_input: settings.paths.models_dir.clone(),
             tokenizer_dir_input: settings.paths.tokenizer_dir.clone(),
+            hf_token_input: settings.downloads.hf_token.clone(),
             notice: None,
             error: None,
         }
@@ -48,6 +50,7 @@ impl SettingsPanelState {
     pub fn sync_inputs(&mut self, settings: &AppSettings) {
         self.models_dir_input = settings.paths.models_dir.clone();
         self.tokenizer_dir_input = settings.paths.tokenizer_dir.clone();
+        self.hf_token_input = settings.downloads.hf_token.clone();
     }
 
     pub fn set_notice(&mut self, msg: String) {
@@ -91,6 +94,8 @@ impl SettingsPanelState {
             );
             ui.add_space(8.0);
             self.render_performance_section(ui, settings, lang, &mut action);
+            ui.add_space(8.0);
+            self.render_downloads_section(ui, settings, lang, &mut action);
             ui.add_space(8.0);
             ui.group(|ui| {
                 ui.set_width(ui.available_width());
@@ -310,6 +315,59 @@ impl SettingsPanelState {
             });
 
             render_kernel_toggles(ui, settings, lang, action);
+        });
+    }
+
+    fn render_downloads_section(
+        &mut self,
+        ui: &mut Ui,
+        settings: &mut AppSettings,
+        lang: Language,
+        action: &mut SettingsAction,
+    ) {
+        ui.group(|ui| {
+            ui.set_width(ui.available_width());
+            ui.strong(tr("Model Downloads", lang));
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(tr("Download Mirror:", lang));
+                let prev = settings.downloads.mirror;
+                crate::ui_kit::segmented_control(
+                    ui,
+                    "settings-download-mirror",
+                    &mut settings.downloads.mirror,
+                    &[
+                        (ModelMirrorSetting::HuggingFace, "HuggingFace"),
+                        (ModelMirrorSetting::HfMirror, "HF-Mirror"),
+                        (ModelMirrorSetting::ModelScope, "ModelScope"),
+                    ],
+                );
+                if settings.downloads.mirror != prev {
+                    action.save = true;
+                }
+            });
+            ui.add_space(4.0);
+            ui.label(tr("HuggingFace Token (optional):", lang));
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.hf_token_input)
+                        .password(true)
+                        .desired_width(360.0),
+                );
+                if ui.button(tr("Apply", lang)).clicked() {
+                    settings.downloads.hf_token = self.hf_token_input.trim().to_string();
+                    action.save = true;
+                }
+                if ui.button(tr("Clear", lang)).clicked() {
+                    self.hf_token_input.clear();
+                    settings.downloads.hf_token.clear();
+                    action.save = true;
+                }
+            });
+            ui.small(tr(
+                "Only sent to huggingface.co and hf-mirror.com; never sent to ModelScope.",
+                lang,
+            ));
         });
     }
 }

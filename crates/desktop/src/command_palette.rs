@@ -184,6 +184,7 @@ impl CommandPaletteState {
             (icons::EQUALIZER_LINE, tr("Quantize", lang)),
             (icons::SPEED_UP_LINE, tr("TeaCache", lang)),
             (icons::SPARKLING_2_LINE, tr("Quality", lang)),
+            (icons::DOWNLOAD_CLOUD_2_LINE, tr("Models", lang)),
             (icons::SETTINGS_3_LINE, tr("Settings", lang)),
         ]
         .into_iter()

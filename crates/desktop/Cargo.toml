@@ -32,6 +32,8 @@ base64.workspace = true
 wuff.workspace = true
 sigilup.workspace = true
 rfd.workspace = true
+ureq.workspace = true
+sha2.workspace = true
 
 [lints]
 workspace = true

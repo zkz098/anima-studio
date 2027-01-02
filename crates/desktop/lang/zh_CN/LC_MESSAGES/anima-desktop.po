@@ -630,3 +630,111 @@ msgstr "已撤销"
 
 msgid "Upscale Models"
 msgstr "超分模型"
+
+msgid "Core Components (Required)"
+msgstr "核心组件（必需）"
+
+msgid "Diffusion Models (Anima Official)"
+msgstr "扩散模型（Anima 官方）"
+
+msgid "Download"
+msgstr "下载"
+
+msgid "Download Mirror:"
+msgstr "下载镜像源："
+
+msgid "Download Missing Tokenizers"
+msgstr "下载缺失分词器"
+
+msgid "Download Starter Pack"
+msgstr "下载基础套件"
+
+msgid "Download Tokenizers"
+msgstr "下载分词器"
+
+msgid "Download failed: {}"
+msgstr "下载失败：{}"
+
+msgid "Downloaded {}"
+msgstr "已下载 {}"
+
+msgid "Downloading"
+msgstr "下载中"
+
+msgid "HuggingFace Token (optional):"
+msgstr "HuggingFace Token（可选）："
+
+msgid "Installed"
+msgstr "已安装"
+
+msgid "Missing"
+msgstr "缺失"
+
+msgid "Model Downloads"
+msgstr "模型下载"
+
+msgid "Model Hub"
+msgstr "模型中心"
+
+msgid "Models"
+msgstr "模型"
+
+msgid "Models directory: {}"
+msgstr "模型目录：{}"
+
+msgid "Only sent to huggingface.co and hf-mirror.com; never sent to ModelScope."
+msgstr "仅发送至 huggingface.co 和 hf-mirror.com，绝不发送至 ModelScope。"
+
+msgid "Open Model Hub"
+msgstr "打开模型中心"
+
+msgid "Partial"
+msgstr "部分已下载"
+
+msgid "Queued"
+msgstr "排队中"
+
+msgid "Recommended"
+msgstr "推荐"
+
+msgid "Required model files are missing. Open Model Hub to download the starter pack."
+msgstr "缺少必需的模型文件，请打开模型中心下载基础套件。"
+
+msgid "Required tokenizers are missing. Download them to run workflows."
+msgstr "缺少必需的分词器文件，下载后即可运行工作流。"
+
+msgid "Rescan"
+msgstr "重新扫描"
+
+msgid "Resume"
+msgstr "继续下载"
+
+msgid "Tokenizer directory: {}"
+msgstr "分词器目录：{}"
+
+msgid "Tokenizers (Required)"
+msgstr "分词器（必需）"
+
+msgid "Verifying SHA-256..."
+msgstr "正在校验 SHA-256..."
+
+msgid "Auto from URL"
+msgstr "从 URL 自动解析"
+
+msgid "Category:"
+msgstr "分类："
+
+msgid "Custom Download (URL / Repo)"
+msgstr "自定义下载（URL / 仓库）"
+
+msgid "Filename:"
+msgstr "文件名："
+
+msgid "Optional"
+msgstr "可选"
+
+msgid "Save to: {}"
+msgstr "保存至：{}"
+
+msgid "https://... or owner/repo:path/to/file.safetensors"
+msgstr "https://... 或 owner/repo:path/to/file.safetensors"

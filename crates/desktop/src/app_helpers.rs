@@ -245,6 +245,7 @@ pub(crate) fn render_model_card(ui: &mut egui::Ui, model: &ModelInfo) {
 pub(crate) struct SidebarResult {
     pub do_refresh: bool,
     pub do_unload: bool,
+    pub open_models_tab: bool,
 }
 
 pub(crate) fn render_sidebar_panel(
@@ -256,6 +257,7 @@ pub(crate) fn render_sidebar_panel(
     let mut res = SidebarResult {
         do_refresh: false,
         do_unload: false,
+        open_models_tab: false,
     };
     let models = backend.models();
     let categories = ordered_model_categories(models);
@@ -269,6 +271,9 @@ pub(crate) fn render_sidebar_panel(
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.small_button(tr("Refresh", lang)).clicked() {
                             res.do_refresh = true;
+                        }
+                        if ui.small_button(tr("Download", lang)).clicked() {
+                            res.open_models_tab = true;
                         }
                     });
                 });
@@ -300,12 +305,13 @@ pub(crate) fn render_sidebar_panel(
     res
 }
 
-pub(crate) fn topbar_tab_labels(lang: Language) -> [String; 6] {
+pub(crate) fn topbar_tab_labels(lang: Language) -> [String; 7] {
     let wf = tr("Workflow", lang);
     let gal = tr("Gallery", lang);
     let qnt = tr("Quantize", lang);
     let tc = tr("TeaCache", lang);
     let qual = tr("Quality", lang);
+    let models = tr("Models", lang);
     let set = tr("Settings", lang);
     [
         format!("{} {wf}", icons::FLOW_CHART),
@@ -313,6 +319,7 @@ pub(crate) fn topbar_tab_labels(lang: Language) -> [String; 6] {
         format!("{} {qnt}", icons::EQUALIZER_LINE),
         format!("{} {tc}", icons::SPEED_UP_LINE),
         format!("{} {qual}", icons::SPARKLING_2_LINE),
+        format!("{} {models}", icons::DOWNLOAD_CLOUD_2_LINE),
         format!("{} {set}", icons::SETTINGS_3_LINE),
     ]
 }

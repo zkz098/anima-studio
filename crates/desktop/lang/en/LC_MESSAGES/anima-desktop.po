@@ -630,3 +630,111 @@ msgstr "Undone"
 
 msgid "Upscale Models"
 msgstr "Upscale Models"
+
+msgid "Core Components (Required)"
+msgstr "Core Components (Required)"
+
+msgid "Diffusion Models (Anima Official)"
+msgstr "Diffusion Models (Anima Official)"
+
+msgid "Download"
+msgstr "Download"
+
+msgid "Download Mirror:"
+msgstr "Download Mirror:"
+
+msgid "Download Missing Tokenizers"
+msgstr "Download Missing Tokenizers"
+
+msgid "Download Starter Pack"
+msgstr "Download Starter Pack"
+
+msgid "Download Tokenizers"
+msgstr "Download Tokenizers"
+
+msgid "Download failed: {}"
+msgstr "Download failed: {}"
+
+msgid "Downloaded {}"
+msgstr "Downloaded {}"
+
+msgid "Downloading"
+msgstr "Downloading"
+
+msgid "HuggingFace Token (optional):"
+msgstr "HuggingFace Token (optional):"
+
+msgid "Installed"
+msgstr "Installed"
+
+msgid "Missing"
+msgstr "Missing"
+
+msgid "Model Downloads"
+msgstr "Model Downloads"
+
+msgid "Model Hub"
+msgstr "Model Hub"
+
+msgid "Models"
+msgstr "Models"
+
+msgid "Models directory: {}"
+msgstr "Models directory: {}"
+
+msgid "Only sent to huggingface.co and hf-mirror.com; never sent to ModelScope."
+msgstr "Only sent to huggingface.co and hf-mirror.com; never sent to ModelScope."
+
+msgid "Open Model Hub"
+msgstr "Open Model Hub"
+
+msgid "Partial"
+msgstr "Partial"
+
+msgid "Queued"
+msgstr "Queued"
+
+msgid "Recommended"
+msgstr "Recommended"
+
+msgid "Required model files are missing. Open Model Hub to download the starter pack."
+msgstr "Required model files are missing. Open Model Hub to download the starter pack."
+
+msgid "Required tokenizers are missing. Download them to run workflows."
+msgstr "Required tokenizers are missing. Download them to run workflows."
+
+msgid "Rescan"
+msgstr "Rescan"
+
+msgid "Resume"
+msgstr "Resume"
+
+msgid "Tokenizer directory: {}"
+msgstr "Tokenizer directory: {}"
+
+msgid "Tokenizers (Required)"
+msgstr "Tokenizers (Required)"
+
+msgid "Verifying SHA-256..."
+msgstr "Verifying SHA-256..."
+
+msgid "Auto from URL"
+msgstr "Auto from URL"
+
+msgid "Category:"
+msgstr "Category:"
+
+msgid "Custom Download (URL / Repo)"
+msgstr "Custom Download (URL / Repo)"
+
+msgid "Filename:"
+msgstr "Filename:"
+
+msgid "Optional"
+msgstr "Optional"
+
+msgid "Save to: {}"
+msgstr "Save to: {}"
+
+msgid "https://... or owner/repo:path/to/file.safetensors"
+msgstr "https://... or owner/repo:path/to/file.safetensors"
