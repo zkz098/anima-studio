@@ -1,4 +1,4 @@
-#![cfg(feature = "candle-cuda")]
+#![cfg(feature = "cuda")]
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -160,25 +160,27 @@ fn ops_elementwise_softmax_and_reduce() {
 #[test]
 fn ops_matmul_nn_layers_and_weight_store() {
     let dev = Device::new_cuda(0).expect("cuda 0");
-    let c_dev = candle_core::Device::new_cuda(0).expect("candle cuda 0");
 
-    // 2D & 3D batched matmul parity vs candle
+    // 2D & 3D batched matmul parity vs CPU reference
     let (batch, m, k, n) = (2, 4, 8, 6);
     let a_vals = det(batch * m * k, 1.0, 0.0);
     let b_vals = det(batch * k * n, 1.0, 0.0);
     let aa = Tensor::from_slice(&a_vals, (batch, m, k), &dev).expect("aa");
     let ab = Tensor::from_slice(&b_vals, (batch, k, n), &dev).expect("ab");
-    let ca = candle_core::Tensor::from_vec(a_vals.clone(), (batch, m, k), &c_dev).expect("ca");
-    let cb = candle_core::Tensor::from_vec(b_vals.clone(), (batch, k, n), &c_dev).expect("cb");
     let a_out = aa.matmul(&ab).expect("a mm").to_vec1::<f32>().expect("av");
-    let c_out = ca
-        .matmul(&cb)
-        .expect("c mm")
-        .flatten_all()
-        .expect("cf")
-        .to_vec1::<f32>()
-        .expect("cv");
-    assert!(max_diff_f32(&a_out, &c_out) < 1e-4);
+    let mut ref_out = vec![0.0f32; batch * m * n];
+    for bi in 0..batch {
+        for i in 0..m {
+            for j in 0..n {
+                let mut acc = 0.0f32;
+                for l in 0..k {
+                    acc += a_vals[(bi * m + i) * k + l] * b_vals[(bi * k + l) * n + j];
+                }
+                ref_out[(bi * m + i) * n + j] = acc;
+            }
+        }
+    }
+    assert!(max_diff_f32(&a_out, &ref_out) < 1e-4);
 
     // nn::Linear (BF16 with bias)
     let x_vals = det(m * k, 1.0, 0.0);

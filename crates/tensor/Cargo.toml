@@ -7,15 +7,12 @@ license.workspace = true
 [features]
 default = []
 cuda = []
-candle-interop = ["dep:candle-core"]
-candle-cuda = ["cuda", "candle-interop", "candle-core/cuda"]
 
 [dependencies]
 half.workspace = true
 safetensors.workspace = true
 memmap2.workspace = true
 foldhash.workspace = true
-candle-core = { workspace = true, optional = true }
 
 [lints]
 workspace = true

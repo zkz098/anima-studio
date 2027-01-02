@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use anima_core::{ConditioningEntry, LatentTensor, Value};
-use candle_core::{Device, Tensor};
+use anima_tensor::{Device, Tensor};
 use foldhash::{HashMap as FastMap, HashMapExt as _};
 
 /// Deterministic content-addressed cache key computed via BLAKE3.
@@ -55,7 +55,7 @@ fn default_max_bytes() -> usize {
 }
 
 fn tensor_bytes(t: &Tensor) -> usize {
-    t.elem_count().saturating_mul(t.dtype().size_in_bytes())
+    t.nbytes()
 }
 
 fn offload_tensor_to_cpu(t: &Tensor) -> Tensor {
@@ -424,9 +424,9 @@ mod tests {
     #[test]
     fn execution_cache_evicts_by_byte_budget() -> anyhow::Result<()> {
         let t1 =
-            candle_core::Tensor::zeros((1, 16, 1, 8, 8), candle_core::DType::F32, &Device::Cpu)?;
+            anima_tensor::Tensor::zeros((1, 16, 1, 8, 8), anima_tensor::DType::F32, &Device::Cpu)?;
         let t2 =
-            candle_core::Tensor::zeros((1, 16, 1, 8, 8), candle_core::DType::F32, &Device::Cpu)?;
+            anima_tensor::Tensor::zeros((1, 16, 1, 8, 8), anima_tensor::DType::F32, &Device::Cpu)?;
         // Each tensor is 16 * 8 * 8 * 4 = 4096 bytes. Cap at 6000 bytes so only 1 fits.
         let mut cache = ExecutionCache::with_limits(8, 6000);
         let k1 = CacheKey([10u8; 32]);

@@ -1,10 +1,5 @@
-use std::sync::Arc;
-
-use anima_tensor::{CudaContext, Device, Tensor, VarPrefix};
-use anyhow::{Result, bail};
-
-use super::import_candle_tensor;
-use crate::common::{VaeConv2d, VaeGroupNorm};
+use anima_tensor::{Device, Tensor, VarPrefix};
+use anyhow::Result;
 
 /// Zero-Candle NHWC BF16 2D convolution (`kh=1, pad=0` or `kh=3, pad=1`).
 #[derive(Clone)]
@@ -41,27 +36,6 @@ impl NativeVaeConv2d {
         let weight_nhwc = w.permute(&[0, 2, 3, 1])?.contiguous()?;
         let bias = vb.get_opt((out_c,), "bias")?;
         Self::new(weight_nhwc, bias, k, padding)
-    }
-
-    pub fn from_candle(conv: &VaeConv2d, ctx: &Arc<CudaContext>) -> Result<Self> {
-        match conv {
-            VaeConv2d::Nhwc {
-                weight_nhwc,
-                bias,
-                kh,
-                padding,
-            } => {
-                let w = import_candle_tensor(weight_nhwc, ctx)?;
-                let b = bias
-                    .as_ref()
-                    .map(|t| import_candle_tensor(t, ctx))
-                    .transpose()?;
-                Self::new(w, b, *kh, *padding)
-            }
-            VaeConv2d::Nchw(_) => {
-                bail!("NativeVaeConv2d::from_candle only supports VaeConv2d::Nhwc")
-            }
-        }
     }
 
     pub fn forward(&self, x: &Tensor, skip: Option<&Tensor>) -> Result<Tensor> {
@@ -111,25 +85,6 @@ impl NativeVaeGroupNorm {
         let weight = vb.get((channels,), "weight")?;
         let bias = vb.get((channels,), "bias")?;
         Self::new(weight, bias, groups, eps)
-    }
-
-    pub fn from_candle(gn: &VaeGroupNorm, ctx: &Arc<CudaContext>) -> Result<Self> {
-        match gn {
-            VaeGroupNorm::Nhwc {
-                weight,
-                bias,
-                groups,
-                eps,
-            } => Self::new(
-                import_candle_tensor(weight, ctx)?,
-                import_candle_tensor(bias, ctx)?,
-                *groups,
-                *eps,
-            ),
-            VaeGroupNorm::Nchw { .. } => {
-                bail!("NativeVaeGroupNorm::from_candle only supports VaeGroupNorm::Nhwc")
-            }
-        }
     }
 
     pub fn forward(&self, x: &Tensor, apply_silu: bool) -> Result<Tensor> {

@@ -1,5 +1,3 @@
-#[cfg(feature = "candle-interop")]
-pub mod candle_interop;
 #[cfg(feature = "cuda")]
 pub mod cuda_rt;
 pub mod device;
@@ -15,8 +13,6 @@ pub mod storage;
 pub mod tensor;
 pub mod weights;
 
-#[cfg(feature = "candle-interop")]
-pub use crate::candle_interop::{from_candle_dtype, to_candle_dtype};
 #[cfg(feature = "cuda")]
 pub use crate::cuda_rt::{CudaBuffer, CudaContext, CudaEvent, PinnedHostBuffer};
 pub use crate::device::Device;

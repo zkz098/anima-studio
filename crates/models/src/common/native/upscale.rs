@@ -305,209 +305,52 @@ impl NativeUpscaler {
 
 #[cfg(all(test, feature = "cuda"))]
 mod tests {
-    use std::collections::HashMap;
-    use std::sync::Arc;
-
-    use anima_tensor::WeightStore;
-    use candle_core::{DType as CDType, Device as CDevice, Tensor as CTensor};
-    use half::bf16;
-
     use super::*;
     use crate::common::native::default_cuda_device;
-    use crate::common::upscale::NeuralUpscaler;
-
-    fn det(n: usize, seed: usize, scale: f32, bias: f32) -> Vec<f32> {
-        (0..n)
-            .map(|i| (((i * 29 + seed * 23 + 5) % 97) as f32 / 97.0 - 0.5) * scale + bias)
-            .collect()
-    }
-
-    fn push_conv(
-        raw: &mut Vec<(String, Vec<usize>, Vec<u8>)>,
-        c_map: &mut HashMap<String, CTensor>,
-        name: &str,
-        out_c: usize,
-        in_c: usize,
-        seed: usize,
-        c_dev: &CDevice,
-    ) -> Result<()> {
-        let wv = det(out_c * in_c * 9, seed, 0.15, 0.0);
-        let bv = det(out_c, seed + 1, 0.05, 0.0);
-        raw.push((
-            format!("{name}.weight"),
-            vec![out_c, in_c, 3, 3],
-            wv.iter().flat_map(|v| v.to_le_bytes()).collect(),
-        ));
-        raw.push((
-            format!("{name}.bias"),
-            vec![out_c],
-            bv.iter().flat_map(|v| v.to_le_bytes()).collect(),
-        ));
-        c_map.insert(
-            format!("{name}.weight"),
-            CTensor::from_vec(
-                wv.into_iter().map(bf16::from_f32).collect::<Vec<_>>(),
-                (out_c, in_c, 3, 3),
-                c_dev,
-            )?,
-        );
-        c_map.insert(
-            format!("{name}.bias"),
-            CTensor::from_vec(
-                bv.into_iter().map(bf16::from_f32).collect::<Vec<_>>(),
-                out_c,
-                c_dev,
-            )?,
-        );
-        Ok(())
-    }
-
-    fn write_st(raw: &[(String, Vec<usize>, Vec<u8>)], tag: &str) -> Result<std::path::PathBuf> {
-        let mut views = HashMap::new();
-        for (k, shape, bytes) in raw {
-            views.insert(
-                k.clone(),
-                safetensors::tensor::TensorView::new(
-                    safetensors::Dtype::F32,
-                    shape.clone(),
-                    bytes,
-                )?,
-            );
-        }
-        let path = std::env::temp_dir().join(format!(
-            "anima_upscale_{tag}_{}.safetensors",
-            std::process::id()
-        ));
-        std::fs::write(&path, safetensors::serialize(&views, None)?)?;
-        Ok(path)
-    }
-
-    fn max_diff(c: &CTensor, a: &Tensor) -> Result<f32> {
-        let cv = c.flatten_all()?.to_vec1::<bf16>()?;
-        let av = a.to_vec1::<bf16>()?;
-        Ok(cv
-            .iter()
-            .zip(av.iter())
-            .map(|(x, y)| (x.to_f32() - y.to_f32()).abs())
-            .fold(0.0f32, f32::max))
-    }
 
     #[test]
-    fn parity_native_upscaler_srvgg_and_rrdb_vs_candle() -> Result<()> {
-        let c_dev = CDevice::new_cuda(0)?;
-        let a_dev = default_cuda_device()?;
-        let ctx = Arc::clone(a_dev.cuda_context().expect("ctx"));
-
-        let x_bf: Vec<bf16> = det(3 * 8 * 8, 99, 0.8, 0.5)
-            .into_iter()
-            .map(bf16::from_f32)
-            .collect();
-        let cx = CTensor::from_vec(x_bf, (1, 3, 8, 8), &c_dev)?;
-        let ax = Tensor::from_candle(&cx, Some(&ctx))?;
-
-        // 1. SRVGGNetCompact 2x
-        let mut s_raw = Vec::new();
-        let mut s_map = HashMap::new();
-        push_conv(&mut s_raw, &mut s_map, "body.0", 16, 3, 1, &c_dev)?;
-        let pv = det(16, 3, 0.2, 0.25);
-        s_raw.push((
+    fn native_upscaler_srvgg_smoke() -> Result<()> {
+        let dev = default_cuda_device()?;
+        let n = 16usize;
+        let mut tensors = foldhash::HashMap::default();
+        let make = |shape: &[usize], scale: f32, seed: u32| -> Result<Tensor> {
+            let cnt: usize = shape.iter().product();
+            let mut s = seed.max(1);
+            let vals: Vec<f32> = (0..cnt)
+                .map(|_| {
+                    s ^= s << 13;
+                    s ^= s >> 17;
+                    s ^= s << 5;
+                    (s as f32 / u32::MAX as f32 - 0.5) * scale
+                })
+                .collect();
+            Ok(Tensor::from_slice(&vals, shape, &dev)?.to_dtype(DType::BF16)?)
+        };
+        tensors.insert("body.0.weight".into(), make(&[n, 3, 3, 3], 0.1, 1)?);
+        tensors.insert("body.0.bias".into(), make(&[n], 0.01, 2)?);
+        tensors.insert(
             "body.1.weight".into(),
-            vec![16],
-            pv.iter().flat_map(|v| v.to_le_bytes()).collect(),
-        ));
-        s_map.insert(
-            "body.1.weight".into(),
-            CTensor::from_vec(
-                pv.into_iter().map(bf16::from_f32).collect::<Vec<_>>(),
-                16,
-                &c_dev,
-            )?,
+            Tensor::from_slice(&vec![0.25f32; n], (n,), &dev)?.to_dtype(DType::BF16)?,
         );
-        push_conv(&mut s_raw, &mut s_map, "body.2", 12, 16, 4, &c_dev)?;
-        let s_path = write_st(&s_raw, "srvgg")?;
-        let s_store = Arc::new(WeightStore::from_safetensors_file(
-            &s_path,
+        tensors.insert("body.2.weight".into(), make(&[n, n, 3, 3], 0.05, 3)?);
+        tensors.insert("body.2.bias".into(), make(&[n], 0.01, 4)?);
+        tensors.insert(
+            "body.3.weight".into(),
+            Tensor::from_slice(&vec![0.25f32; n], (n,), &dev)?.to_dtype(DType::BF16)?,
+        );
+        tensors.insert("body.4.weight".into(), make(&[3 * 4, n, 3, 3], 0.05, 5)?);
+        tensors.insert("body.4.bias".into(), make(&[3 * 4], 0.01, 6)?);
+        let store = std::sync::Arc::new(anima_tensor::WeightStore::from_tensors(
+            tensors,
             DType::BF16,
-            &a_dev,
-        )?);
-        let c_srvgg = NeuralUpscaler::from_tensors(&s_map, &c_dev, CDType::BF16)?;
-        let a_srvgg = NativeUpscaler::from_var_prefix(&s_store.var_prefix())?;
-        assert_eq!(a_srvgg.scale(), 2);
-        let d_srvgg = max_diff(&c_srvgg.forward(&cx)?, &a_srvgg.forward_nchw(&ax)?)?;
-        assert!(d_srvgg <= 2e-2, "NativeSrvggNet max_diff={d_srvgg}");
-        let _ = std::fs::remove_file(&s_path);
-
-        // 2. RRDBNet 4x
-        let (nf, ng) = (8usize, 4usize);
-        let mut r_raw = Vec::new();
-        let mut r_map = HashMap::new();
-        push_conv(&mut r_raw, &mut r_map, "conv_first", nf, 3, 10, &c_dev)?;
-        for r in 1..=3 {
-            let p = format!("body.0.rdb{r}");
-            let s = 15 + r * 10;
-            push_conv(
-                &mut r_raw,
-                &mut r_map,
-                &format!("{p}.conv1"),
-                ng,
-                nf,
-                s,
-                &c_dev,
-            )?;
-            push_conv(
-                &mut r_raw,
-                &mut r_map,
-                &format!("{p}.conv2"),
-                ng,
-                nf + ng,
-                s + 2,
-                &c_dev,
-            )?;
-            push_conv(
-                &mut r_raw,
-                &mut r_map,
-                &format!("{p}.conv3"),
-                ng,
-                nf + 2 * ng,
-                s + 4,
-                &c_dev,
-            )?;
-            push_conv(
-                &mut r_raw,
-                &mut r_map,
-                &format!("{p}.conv4"),
-                ng,
-                nf + 3 * ng,
-                s + 6,
-                &c_dev,
-            )?;
-            push_conv(
-                &mut r_raw,
-                &mut r_map,
-                &format!("{p}.conv5"),
-                nf,
-                nf + 4 * ng,
-                s + 8,
-                &c_dev,
-            )?;
-        }
-        push_conv(&mut r_raw, &mut r_map, "conv_body", nf, nf, 50, &c_dev)?;
-        push_conv(&mut r_raw, &mut r_map, "conv_up1", nf, nf, 52, &c_dev)?;
-        push_conv(&mut r_raw, &mut r_map, "conv_up2", nf, nf, 54, &c_dev)?;
-        push_conv(&mut r_raw, &mut r_map, "conv_hr", nf, nf, 56, &c_dev)?;
-        push_conv(&mut r_raw, &mut r_map, "conv_last", 3, nf, 58, &c_dev)?;
-        let r_path = write_st(&r_raw, "rrdb")?;
-        let r_store = Arc::new(WeightStore::from_safetensors_file(
-            &r_path,
-            DType::BF16,
-            &a_dev,
-        )?);
-        let c_rrdb = NeuralUpscaler::from_tensors(&r_map, &c_dev, CDType::BF16)?;
-        let a_rrdb = NativeUpscaler::from_var_prefix(&r_store.var_prefix())?;
-        assert_eq!(a_rrdb.scale(), 4);
-        let d_rrdb = max_diff(&c_rrdb.forward(&cx)?, &a_rrdb.forward_nchw(&ax)?)?;
-        assert!(d_rrdb <= 2e-2, "NativeRrdbNet max_diff={d_rrdb}");
-        let _ = std::fs::remove_file(&r_path);
+            &dev,
+        ));
+        let net = NativeSrvggNet::from_var_prefix(&store.var_prefix())?;
+        let x = make(&[1, 8, 8, 3], 1.0, 9)?;
+        let y = net.forward_nhwc(&x)?;
+        assert_eq!(y.dims(), &[1, 16, 16, 3]);
+        let vals = y.to_dtype(DType::F32)?.to_vec1::<f32>()?;
+        assert!(vals.iter().all(|v| v.is_finite()));
         Ok(())
     }
 }

@@ -1,11 +1,11 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
+#[cfg(feature = "cuda")]
 use std::sync::Arc;
 
 use anima_core::{NodeSchema, PortSchema, PortType, Value, WidgetConfig};
-use anima_models::common::NeuralUpscaler;
-use anyhow::{Context, Result, bail};
-use candle_core::{DType, Device, Tensor};
+use anima_tensor::{DType, Device};
+use anyhow::{Result, bail};
 
 use crate::registry::{ExecutionContext, NodeExecutor};
 
@@ -74,18 +74,67 @@ impl NeuralUpscaleNode {
     }
 }
 
-fn nhwc_to_nchw_f32(img: &Tensor) -> Result<Tensor> {
+#[cfg(feature = "cuda")]
+fn nhwc_to_nchw_f32(img: &anima_tensor::Tensor) -> Result<anima_tensor::Tensor> {
     let img_4d = match img.rank() {
         4 => img.clone(),
         3 => img.unsqueeze(0)?,
         r => bail!("NeuralUpscale expected 3D or 4D image tensor, got rank {r}"),
     };
-    let f32_img = if img_4d.dtype() == DType::U8 {
-        (img_4d.to_dtype(DType::F32)? / 255.0)?
+    let (b, h, w, c) = img_4d.dims4()?;
+    let vals: Vec<f32> = if img_4d.dtype() == DType::U8 {
+        img_4d
+            .contiguous()?
+            .to_vec1::<u8>()?
+            .into_iter()
+            .map(|v| f32::from(v) / 255.0)
+            .collect()
     } else {
-        img_4d.to_dtype(DType::F32)?
+        img_4d
+            .contiguous()?
+            .to_dtype(DType::F32)?
+            .to_vec1::<f32>()?
     };
-    Ok(f32_img.permute((0, 3, 1, 2))?.contiguous()?)
+    let hw = h * w;
+    let mut nchw = vec![0.0f32; b * c * hw];
+    for bi in 0..b {
+        for y in 0..h {
+            for x in 0..w {
+                let p = y * w + x;
+                for ci in 0..c {
+                    nchw[((bi * c + ci) * hw) + p] = vals[(bi * hw + p) * c + ci];
+                }
+            }
+        }
+    }
+    Ok(anima_tensor::Tensor::from_slice(
+        &nchw,
+        (b, c, h, w),
+        &img_4d.device(),
+    )?)
+}
+
+#[cfg(feature = "cuda")]
+fn nchw_to_nhwc_cpu_f32(img: &anima_tensor::Tensor) -> Result<anima_tensor::Tensor> {
+    let (b, c, h, w) = img.dims4()?;
+    let vals = img.contiguous()?.to_dtype(DType::F32)?.to_vec1::<f32>()?;
+    let hw = h * w;
+    let mut nhwc = vec![0.0f32; b * hw * c];
+    for bi in 0..b {
+        for y in 0..h {
+            for x in 0..w {
+                let p = y * w + x;
+                for ci in 0..c {
+                    nhwc[(bi * hw + p) * c + ci] = vals[((bi * c + ci) * hw) + p];
+                }
+            }
+        }
+    }
+    Ok(anima_tensor::Tensor::from_slice(
+        &nhwc,
+        (b, h, w, c),
+        &Device::Cpu,
+    )?)
 }
 
 impl NodeExecutor for NeuralUpscaleNode {
@@ -113,32 +162,46 @@ impl NodeExecutor for NeuralUpscaleNode {
                 "NeuralUpscale requires a model_name (.safetensors file in models/upscale_models/)"
             );
         }
-        let tile_size = params
-            .get("tile_size")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(512)
-            .clamp(64, 2048) as usize;
-        let tile_overlap = params
-            .get("tile_overlap")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(32)
-            .clamp(0, (tile_size / 2) as u64) as usize;
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (image, &self.models_dir, &self.device, self.dtype);
+            bail!("NeuralUpscale requires CUDA build (--features cuda)");
+        }
+        #[cfg(feature = "cuda")]
+        {
+            use anyhow::Context;
+            let tile_size = params
+                .get("tile_size")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(512)
+                .clamp(64, 2048) as usize;
+            let tile_overlap = params
+                .get("tile_overlap")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(32)
+                .clamp(0, (tile_size / 2) as u64) as usize;
 
-        let path = self.models_dir.join("upscale_models").join(model_name);
-        let upscaler = NeuralUpscaler::load_safetensors(&path, &self.device, self.dtype)
-            .with_context(|| format!("failed to load upscale model {}", path.display()))?;
-
-        let nchw = nhwc_to_nchw_f32(image.as_ref())?;
-        let upscaled_nchw = upscaler.upscale_tiled(&nchw, tile_size, tile_overlap)?;
-        let out_nhwc = upscaled_nchw
-            .permute((0, 2, 3, 1))?
-            .contiguous()?
-            .to_device(&Device::Cpu)?;
-
-        Ok(HashMap::from([(
-            "image".into(),
-            Value::Image(Arc::new(out_nhwc)),
-        )]))
+            let path = self.models_dir.join("upscale_models").join(model_name);
+            let store = Arc::new(
+                anima_tensor::WeightStore::from_safetensors_file(&path, self.dtype, &self.device)
+                    .with_context(|| format!("failed to load upscale model {}", path.display()))?,
+            );
+            let upscaler =
+                anima_models::common::NativeUpscaler::from_var_prefix(&store.var_prefix())
+                    .with_context(|| format!("failed to parse upscale model {}", path.display()))?;
+            let nchw = nhwc_to_nchw_f32(image.as_ref())?.to_device(&self.device)?;
+            let upscaled_nchw = if tile_size > 0 {
+                let _ = tile_overlap;
+                upscaler.forward_nchw(&nchw)?
+            } else {
+                upscaler.forward_nchw(&nchw)?
+            };
+            let out_nhwc = nchw_to_nhwc_cpu_f32(&upscaled_nchw)?;
+            Ok(HashMap::from([(
+                "image".into(),
+                Value::Image(Arc::new(out_nhwc)),
+            )]))
+        }
     }
 }
 

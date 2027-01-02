@@ -4,20 +4,33 @@ use std::fs::File;
 use std::path::Path;
 use std::time::Instant;
 
+use anima_tensor::Device;
 use anyhow::{Context, Result, bail};
-use candle_core::Device;
 use memmap2::MmapOptions;
 use safetensors::tensor::TensorView;
 use safetensors::{Dtype as StDtype, SafeTensors, View};
 
 use super::calibrate::{CalibrationDataset, LayerCalibration};
 use super::gptq::{quantize_mxfp8_f32_calibrated, quantize_nvfp4_f32_calibrated};
-use super::loader::tensor_block_index;
 use super::quantize_ops::{
     Mxfp8QuantizedWeight, Nvfp4QuantizedWeight, ScaleCalibration, eval_mxfp8_metrics,
     eval_nvfp4_metrics,
 };
 use super::svdquant::{SvdBranch, decompose_svd_alternating_nvfp4};
+
+pub fn tensor_block_index(name: &str) -> Option<usize> {
+    for needle in ["blocks.", "layers."] {
+        if let Some(pos) = name.find(needle) {
+            let rest = &name[pos + needle.len()..];
+            if let Some(dot) = rest.find('.')
+                && let Ok(idx) = rest[..dot].parse::<usize>()
+            {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
 
 const DEFAULT_KEEP_PATTERNS: &[&str] = &["x_embedder", "t_embedder", "final_layer", "llm_adapter"];
 
@@ -577,7 +590,7 @@ fn quantize_with_fallback(
 fn select_quant_device() -> Device {
     #[cfg(feature = "cuda")]
     if anima_cuda_ops::cuda_available()
-        && let Ok(dev) = Device::new_cuda(0)
+        && let Ok(dev) = crate::common::native::default_cuda_device()
     {
         return dev;
     }
@@ -713,10 +726,9 @@ where
 
         let layer_calib = calibration.and_then(|ds| ds.lookup(&base));
         #[cfg(feature = "cuda")]
-        let (choice, metrics) = if quant_device.is_cuda()
-            && let Ok(ndev) = crate::common::native::default_cuda_device()
-        {
-            let w_gpu = crate::common::native::quantize_gpu::view_to_native_gpu_f32(&view, &ndev)?;
+        let (choice, metrics) = if quant_device.is_cuda() {
+            let w_gpu =
+                crate::common::native::quantize_gpu::view_to_native_gpu_f32(&view, &quant_device)?;
             crate::common::native::quantize_gpu::native_quantize_with_fallback_gpu(
                 &w_gpu,
                 rows,

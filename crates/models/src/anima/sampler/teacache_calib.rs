@@ -1,15 +1,9 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::sync::atomic::AtomicBool;
 
-use anima_core::{ConditioningEntry, NoiseSchedule};
 use anyhow::{Context, Result, bail};
-use candle_core::{DType, Device, Tensor};
 use serde::{Deserialize, Serialize};
-
-use crate::anima::{AnimaDiT, AnimaTokenizer, Qwen3TextEncoder, seeded_gaussian_latent};
-use crate::common::FlowMatchingSchedule;
 
 pub const DEFAULT_CALIB_NEG: &str = "lowres, bad anatomy, blurry, text, watermark";
 const PROFILES_FILENAME: &str = "teacache_profiles.json";
@@ -80,32 +74,6 @@ impl TeaCacheCalibProfile {
     }
 }
 
-fn rel_l1_diff(a: &Tensor, b: &Tensor) -> Result<f64> {
-    let v = if a.device().is_cuda() && a.dtype() == DType::BF16 && b.dtype() == DType::BF16 {
-        anima_cuda_ops::rel_l1_diff_bf16(a, b)? as f64
-    } else {
-        let diff = (a - b)?
-            .abs()?
-            .to_dtype(DType::F32)?
-            .sum_all()?
-            .to_scalar::<f32>()? as f64;
-        let denom = b
-            .abs()?
-            .to_dtype(DType::F32)?
-            .sum_all()?
-            .to_scalar::<f32>()? as f64;
-        if denom > 1e-6 {
-            diff / denom
-        } else if diff > 0.0 {
-            1e30
-        } else {
-            0.0
-        }
-    };
-    Ok(v)
-}
-
-/// Solve `A * x = b` for a small `N x N` linear system via partial-pivoting Gaussian elimination.
 fn solve_linear<const N: usize>(mut a: [[f64; N]; N], mut b: [f64; N]) -> Result<[f64; N]> {
     for col in 0..N {
         let mut pivot_row = col;
@@ -170,17 +138,7 @@ pub fn eval_poly_f64(c: &[f64; 5], x: f64) -> f64 {
     (((c[0] * x + c[1]) * x + c[2]) * x + c[3]) * x + c[4]
 }
 
-fn select_calib_device_and_dtype() -> Result<(Device, DType)> {
-    #[cfg(feature = "cuda")]
-    {
-        Ok((Device::new_cuda(0)?, DType::BF16))
-    }
-    #[cfg(not(feature = "cuda"))]
-    {
-        Ok((Device::Cpu, DType::F32))
-    }
-}
-
+#[cfg(feature = "cuda")]
 fn build_profile_from_samples(
     model_filename: String,
     num_blocks: usize,
@@ -219,17 +177,16 @@ fn build_profile_from_samples(
         1.0
     };
     let rmse = (ss_res / ys.len() as f64).sqrt();
-    let coefficients = [
-        coeffs_f64[0] as f32,
-        coeffs_f64[1] as f32,
-        coeffs_f64[2] as f32,
-        coeffs_f64[3] as f32,
-        coeffs_f64[4] as f32,
-    ];
     Ok(TeaCacheCalibProfile {
         model_filename,
         num_blocks,
-        coefficients,
+        coefficients: [
+            coeffs_f64[0] as f32,
+            coeffs_f64[1] as f32,
+            coeffs_f64[2] as f32,
+            coeffs_f64[3] as f32,
+            coeffs_f64[4] as f32,
+        ],
         r2,
         rmse,
         width: cfg.width,
@@ -241,54 +198,11 @@ fn build_profile_from_samples(
     })
 }
 
-fn check_cancelled(cancel: &AtomicBool) -> Result<()> {
-    if cancel.load(Ordering::Relaxed) {
-        bail!("TeaCache calibration cancelled");
-    }
-    Ok(())
-}
-
-fn trace_stage(enabled: bool, msg: &str) {
-    if enabled {
-        anima_core::diag::stage(msg);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn encode_calib_prompts(
-    cfg: &TeaCacheCalibConfig,
-    device: &Device,
-    dtype: DType,
-    cancel: &AtomicBool,
-) -> Result<(ConditioningEntry, Vec<(ConditioningEntry, u64)>)> {
-    let tok_dir = AnimaTokenizer::resolve_dir(Some(&cfg.models_dir));
-    anima_core::diag::stage(format!(
-        "teacache_calib: Qwen3TextEncoder::from_safetensors ({})",
-        cfg.te_path.display()
-    ));
-    let te = Qwen3TextEncoder::from_safetensors(&cfg.te_path, &tok_dir, device, dtype)?;
-    anima_core::diag::stage("teacache_calib: encode negative prompt");
-    let neg_cond = te.encode_prompt(&cfg.negative_prompt)?;
-    let mut encoded = Vec::with_capacity(cfg.prompts.len());
-    for (idx, prompt) in cfg.prompts.iter().enumerate() {
-        check_cancelled(cancel)?;
-        anima_core::diag::stage(format!("teacache_calib: encode prompt {idx}"));
-        encoded.push((te.encode_prompt(prompt)?, cfg.seed.wrapping_add(idx as u64)));
-    }
-    drop(te);
-    #[cfg(feature = "cuda")]
-    {
-        anima_core::diag::stage("teacache_calib: cuda_mempool_trim");
-        let _ = anima_cuda_ops::cuda_mempool_trim(0);
-    }
-    Ok((neg_cond, encoded))
-}
-
-/// Run TeaCache polynomial calibration on `cfg.dit_path` across `cfg.prompts` with progress updates.
+/// Run TeaCache polynomial calibration using zero-Candle `NativeAnimaDiT` and `NativeQwen3TextEncoder`.
 pub fn calibrate_teacache_with_progress<F>(
     cfg: &TeaCacheCalibConfig,
     cancel: &AtomicBool,
-    mut on_progress: F,
+    on_progress: F,
 ) -> Result<TeaCacheCalibProfile>
 where
     F: FnMut(TeaCacheCalibProgress),
@@ -299,17 +213,163 @@ where
     if cfg.steps < 2 {
         bail!("TeaCache calibration requires at least 2 sampling steps");
     }
-    anima_core::diag::stage("teacache_calib: select_calib_device_and_dtype");
-    let (device, dtype) = select_calib_device_and_dtype()?;
-    let t_all = Instant::now();
-    let total_prompts = cfg.prompts.len();
-
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (cancel, on_progress);
+        bail!("TeaCache calibration requires CUDA build (--features cuda)");
+    }
     #[cfg(feature = "cuda")]
     {
-        anima_core::diag::stage("teacache_calib: cuda_mempool_set_threshold");
-        let _ = anima_cuda_ops::cuda_mempool_set_threshold(u64::MAX);
+        calibrate_cuda(cfg, cancel, on_progress)
     }
+}
 
+#[cfg(feature = "cuda")]
+fn encode_calib_prompts_cuda(
+    cfg: &TeaCacheCalibConfig,
+    device: &anima_tensor::Device,
+    cancel: &AtomicBool,
+) -> Result<(anima_tensor::Tensor, Vec<(anima_tensor::Tensor, u64)>)> {
+    use std::sync::atomic::Ordering;
+
+    use anima_tensor::DType;
+
+    use crate::anima::AnimaTokenizer;
+    use crate::common::native::NativeQwen3TextEncoder;
+    use crate::common::{Qwen3OutputMode, Qwen3PromptProfile};
+
+    let tok_dir = AnimaTokenizer::resolve_dir(Some(&cfg.models_dir));
+    let te = NativeQwen3TextEncoder::load(
+        &cfg.te_path,
+        &tok_dir,
+        Qwen3OutputMode::LastHiddenNormed,
+        Qwen3PromptProfile::Qwen3VLInstruct,
+        device,
+        DType::BF16,
+    )?;
+    let neg_ctx = te.encode_text(&cfg.negative_prompt, device)?;
+    let mut encoded = Vec::with_capacity(cfg.prompts.len());
+    for (idx, prompt) in cfg.prompts.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            bail!("TeaCache calibration cancelled");
+        }
+        encoded.push((
+            te.encode_text(prompt, device)?,
+            cfg.seed.wrapping_add(idx as u64),
+        ));
+    }
+    drop(te);
+    let _ = anima_cuda_ops::cuda_mempool_trim(0);
+    Ok((neg_ctx, encoded))
+}
+
+#[cfg(feature = "cuda")]
+#[allow(clippy::too_many_arguments)]
+fn collect_prompt_samples_cuda<F>(
+    dit: &crate::anima::dit::native_dit::NativeAnimaDiT,
+    pos_ctx: &anima_tensor::Tensor,
+    neg_ctx: &anima_tensor::Tensor,
+    p_seed: u64,
+    sigmas: &[f32],
+    cfg_scale: f32,
+    lh: usize,
+    lw: usize,
+    device: &anima_tensor::Device,
+    cancel: &AtomicBool,
+    raw_samples: &mut Vec<(usize, f32, f64, f64)>,
+    p_idx: usize,
+    total_prompts: usize,
+    on_progress: &mut F,
+) -> Result<()>
+where
+    F: FnMut(TeaCacheCalibProgress),
+{
+    use std::sync::atomic::Ordering;
+
+    use anima_tensor::{DType, Tensor};
+
+    use crate::common::native::native_seeded_latent;
+
+    let total_steps = sigmas.len().saturating_sub(1);
+    let mut x = native_seeded_latent(16, lh, lw, p_seed, device, DType::F32)?.unsqueeze(2)?;
+    let mut prev_out: Option<Vec<f32>> = None;
+    let mut prev_sigma: Option<f32> = None;
+
+    for i in 0..total_steps {
+        if cancel.load(Ordering::Relaxed) {
+            bail!("TeaCache calibration cancelled");
+        }
+        let sigma = sigmas[i];
+        let sigma_next = sigmas[i + 1];
+        let x_bf = x.to_dtype(DType::BF16)?;
+        let v_pos = dit
+            .forward_video(&x_bf, &[sigma], pos_ctx, None)?
+            .to_dtype(DType::F32)?
+            .to_vec1::<f32>()?;
+        let v_neg = dit
+            .forward_video(&x_bf, &[sigma], neg_ctx, None)?
+            .to_dtype(DType::F32)?
+            .to_vec1::<f32>()?;
+        let n = 16 * lh * lw;
+        let mut v_cfg = vec![0.0f32; n];
+        for j in 0..n {
+            v_cfg[j] = v_neg[j] + (v_pos[j] - v_neg[j]) * cfg_scale;
+        }
+        if let (Some(po), Some(ps)) = (&prev_out, prev_sigma) {
+            let dx = (ps - sigma).abs() as f64;
+            let (mut diff, mut denom) = (0.0f64, 0.0f64);
+            for (a, b) in v_cfg.iter().zip(po.iter()) {
+                diff += (a - b).abs() as f64;
+                denom += b.abs() as f64;
+            }
+            let dy = if denom > 1e-6 { diff / denom } else { 0.0 };
+            raw_samples.push((i, sigma, dx, dy));
+        }
+        prev_out = Some(v_cfg.clone());
+        prev_sigma = Some(sigma);
+
+        let dt = sigma_next - sigma;
+        let mut x_vec = x.to_vec1::<f32>()?;
+        for (xv, &vv) in x_vec.iter_mut().zip(&v_cfg) {
+            *xv += vv * dt;
+        }
+        x = Tensor::from_slice(&x_vec, (1, 16, 1, lh, lw), device)?;
+        on_progress(TeaCacheCalibProgress {
+            stage: "Calibrating".to_string(),
+            prompt_idx: p_idx + 1,
+            total_prompts,
+            step: i + 1,
+            total_steps,
+            samples_collected: raw_samples.len(),
+        });
+    }
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+fn calibrate_cuda<F>(
+    cfg: &TeaCacheCalibConfig,
+    cancel: &AtomicBool,
+    mut on_progress: F,
+) -> Result<TeaCacheCalibProfile>
+where
+    F: FnMut(TeaCacheCalibProgress),
+{
+    use std::sync::atomic::Ordering;
+    use std::time::Instant;
+
+    use anima_core::NoiseSchedule;
+    use anima_tensor::DType;
+
+    use crate::anima::dit::native_dit::NativeAnimaDiT;
+    use crate::common::FlowMatchingSchedule;
+    use crate::common::native::default_cuda_device;
+
+    let t_all = Instant::now();
+    let device = default_cuda_device()?;
+    let total_prompts = cfg.prompts.len();
+
+    let _ = anima_cuda_ops::cuda_mempool_set_threshold(u64::MAX);
     on_progress(TeaCacheCalibProgress {
         stage: "Loading text encoder".to_string(),
         prompt_idx: 0,
@@ -318,9 +378,11 @@ where
         total_steps: cfg.steps,
         samples_collected: 0,
     });
-    check_cancelled(cancel)?;
+    if cancel.load(Ordering::Relaxed) {
+        bail!("TeaCache calibration cancelled");
+    }
 
-    let (neg_cond, encoded) = encode_calib_prompts(cfg, &device, dtype, cancel)?;
+    let (neg_ctx, encoded) = encode_calib_prompts_cuda(cfg, &device, cancel)?;
 
     on_progress(TeaCacheCalibProgress {
         stage: "Loading diffusion model".to_string(),
@@ -330,88 +392,33 @@ where
         total_steps: cfg.steps,
         samples_collected: 0,
     });
-    check_cancelled(cancel)?;
+    if cancel.load(Ordering::Relaxed) {
+        bail!("TeaCache calibration cancelled");
+    }
 
-    anima_core::diag::stage(format!(
-        "teacache_calib: AnimaDiT::from_safetensors ({})",
-        cfg.dit_path.display()
-    ));
-    let dit = AnimaDiT::from_safetensors(&cfg.dit_path, &device, dtype)?;
-    let num_blocks = dit.total_block_count();
+    let dit = NativeAnimaDiT::load(&cfg.dit_path, &device, DType::BF16, None)?;
+    let num_blocks = dit.cfg.num_blocks;
     let sigmas = FlowMatchingSchedule::new(1.0, cfg.shift).timesteps(cfg.steps);
-    let total_steps = sigmas.len().saturating_sub(1);
     let mut raw_samples: Vec<(usize, f32, f64, f64)> = Vec::new();
+    let (lh, lw) = (cfg.height / 8, cfg.width / 8);
 
-    for (p_idx, (pos_cond, p_seed)) in encoded.iter().enumerate() {
-        trace_stage(p_idx == 0, "teacache_calib: preprocess_conditioning");
-        let pos_ctx = dit.preprocess_conditioning(pos_cond, &device, dtype)?;
-        let neg_ctx = dit.preprocess_conditioning(&neg_cond, &device, dtype)?;
-        let ctx_b2 = Tensor::cat(&[&pos_ctx, &neg_ctx], 0)?.contiguous()?;
-        let mut x = seeded_gaussian_latent(cfg.width, cfg.height, *p_seed, &device, dtype)?;
-        let (_b, _c, orig_t, orig_h, orig_w) = x.dims5()?;
-        trace_stage(p_idx == 0, "teacache_calib: prepare_run_cache");
-        let rc = dit.prepare_run_cache(
-            2,
-            orig_t,
-            orig_h,
-            orig_w,
-            None,
-            Some(&ctx_b2),
+    for (p_idx, (pos_ctx, p_seed)) in encoded.iter().enumerate() {
+        collect_prompt_samples_cuda(
+            &dit,
+            pos_ctx,
+            &neg_ctx,
+            *p_seed,
+            &sigmas,
+            cfg.cfg,
+            lh,
+            lw,
             &device,
-            dtype,
+            cancel,
+            &mut raw_samples,
+            p_idx,
+            total_prompts,
+            &mut on_progress,
         )?;
-        let mut prev_mod: Option<Tensor> = None;
-        let mut prev_res: Option<Tensor> = None;
-        let mut prev_x0: Option<Tensor> = None;
-        let mut prev_dt: f64 = 0.0;
-
-        for i in 0..total_steps {
-            check_cancelled(cancel)?;
-            let sigma = sigmas[i];
-            let sigma_next = sigmas[i + 1];
-            let dt = (sigma_next - sigma) as f64;
-            let x_b = Tensor::cat(&[&x, &x], 0)?.contiguous()?;
-            let t_b = Tensor::from_vec(vec![sigma, sigma], (2,), &device)?.to_dtype(dtype)?;
-            let trace_step = p_idx == 0 && i == 0;
-            trace_stage(trace_step, "teacache_calib: step 0 head");
-            let (h_in, mod_inp_b1, temb, lora) =
-                dit.forward_video_teacache_head_cached(&x_b, &t_b, &rc)?;
-            trace_stage(trace_step, "teacache_calib: step 0 blocks");
-            let h_last = dit.forward_video_all_blocks_cached(&h_in, &temb, &lora, &ctx_b2, &rc)?;
-            trace_stage(trace_step, "teacache_calib: step 0 tail");
-            let v_b = dit
-                .forward_video_tail_cached(&h_last, &temb, &lora, dtype, orig_t, orig_h, orig_w)?;
-
-            let mod_c = mod_inp_b1.contiguous()?;
-            let res_c = (&h_last - &h_in)?.narrow(0, 0, 1)?.contiguous()?;
-            if let (Some(pm), Some(pr)) = (&prev_mod, &prev_res) {
-                trace_stage(p_idx == 0 && i == 1, "teacache_calib: rel_l1_diff");
-                raw_samples.push((i, sigma, rel_l1_diff(&mod_c, pm)?, rel_l1_diff(&res_c, pr)?));
-            }
-            prev_mod = Some(mod_c);
-            prev_res = Some(res_c);
-
-            trace_stage(trace_step, "teacache_calib: step 0 dpmpp2m_step");
-            x = dpmpp2m_step(
-                &x,
-                &v_b,
-                sigma,
-                sigma_next,
-                dt,
-                cfg.cfg,
-                &mut prev_x0,
-                &mut prev_dt,
-            )?;
-            trace_stage(trace_step, "teacache_calib: step 0 done");
-            on_progress(TeaCacheCalibProgress {
-                stage: "Calibrating".to_string(),
-                prompt_idx: p_idx + 1,
-                total_prompts,
-                step: i + 1,
-                total_steps,
-                samples_collected: raw_samples.len(),
-            });
-        }
     }
 
     let model_filename = cfg
@@ -427,40 +434,6 @@ where
         raw_samples,
         t_all.elapsed().as_secs_f32(),
     )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn dpmpp2m_step(
-    x: &Tensor,
-    v_b: &Tensor,
-    sigma: f32,
-    sigma_next: f32,
-    dt: f64,
-    cfg: f32,
-    prev_x0: &mut Option<Tensor>,
-    prev_dt: &mut f64,
-) -> Result<Tensor> {
-    let v_cond = v_b.narrow(0, 0, 1)?;
-    let v_uncond = v_b.narrow(0, 1, 1)?;
-    let v = (&v_uncond + ((v_cond - &v_uncond)? * cfg as f64)?)?;
-    let x0 = (x - (&v * sigma as f64)?)?;
-    let d_eff = if let Some(ref last_x0) = *prev_x0
-        && prev_dt.abs() > 1e-9
-        && sigma_next > 1e-6
-    {
-        let r = dt / *prev_dt;
-        (&x0 + ((&x0 - last_x0)? * (0.5 * r))?)?
-    } else {
-        x0.clone()
-    };
-    let ratio = if sigma > 1e-6 {
-        (sigma_next / sigma) as f64
-    } else {
-        0.0
-    };
-    *prev_x0 = Some(x0);
-    *prev_dt = dt;
-    Ok(((x * ratio)? + (&d_eff * (1.0 - ratio))?)?)
 }
 
 pub fn teacache_profiles_path(models_dir: &Path) -> PathBuf {

@@ -4,7 +4,6 @@ use std::fs::File;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
-use candle_core::{DType, Tensor};
 use memmap2::MmapOptions;
 use safetensors::{Dtype as StDtype, SafeTensors, View};
 
@@ -67,7 +66,7 @@ impl LayerCalibration {
         self.accumulate_f32_slice(&data, n, k)
     }
 
-    /// Accumulate `[n, k]` row-major F32 activations without requiring Candle.
+    /// Accumulate `[n, k]` row-major F32 activations.
     pub fn accumulate_f32_slice(&mut self, data: &[f32], n: usize, k: usize) -> Result<()> {
         if k != self.in_features {
             bail!(
@@ -106,55 +105,6 @@ impl LayerCalibration {
                         }
                     }
                 }
-            }
-        }
-        self.n_samples += n as u64;
-        Ok(())
-    }
-
-    pub fn from_tensor(x: &Tensor) -> Result<Self> {
-        let dims = x.dims();
-        let k = *dims.last().context("calibration tensor has rank 0")?;
-        let n: usize = dims[..dims.len() - 1].iter().product();
-        if n == 0 || k == 0 {
-            bail!("calibration tensor must be non-empty, got shape {dims:?}");
-        }
-        let mut cal = Self::new(k);
-        cal.accumulate_tensor(x)?;
-        Ok(cal)
-    }
-
-    pub fn accumulate_tensor(&mut self, x: &Tensor) -> Result<()> {
-        let dims = x.dims();
-        let k = *dims.last().context("calibration tensor has rank 0")?;
-        if k != self.in_features {
-            bail!(
-                "calibration feature mismatch: expected {}, got {k}",
-                self.in_features
-            );
-        }
-        let n: usize = dims[..dims.len() - 1].iter().product();
-        if n == 0 {
-            return Ok(());
-        }
-        let x2 = x.reshape((n, k))?.to_dtype(DType::F32)?;
-        let diag = x2.sqr()?.sum(0)?.to_vec1::<f32>()?;
-        for (dst, v) in self.diag_sum_sq.iter_mut().zip(diag.iter()) {
-            *dst += *v as f64;
-        }
-        if let Some(n_tiles) = k.checked_div(self.tile_size) {
-            let xt = x2
-                .reshape((n, n_tiles, self.tile_size))?
-                .transpose(0, 1)?
-                .contiguous()?;
-            let h_tiles = xt
-                .transpose(1, 2)?
-                .contiguous()?
-                .matmul(&xt)?
-                .flatten_all()?
-                .to_vec1::<f32>()?;
-            for (dst, v) in self.tile_h.iter_mut().zip(h_tiles.iter()) {
-                *dst += *v as f64;
             }
         }
         self.n_samples += n as u64;
@@ -246,21 +196,21 @@ impl CalibrationDataset {
         Self::default()
     }
 
-    pub fn record(&mut self, layer_base: &str, x: &Tensor) -> Result<()> {
+    pub fn record(&mut self, layer_base: &str, x: &anima_tensor::Tensor) -> Result<()> {
         let k = *x.dims().last().context("calibration tensor has rank 0")?;
         let entry = self
             .layers
             .entry(layer_base.to_string())
             .or_insert_with(|| LayerCalibration::new(k));
-        entry.accumulate_tensor(x)
+        entry.accumulate_native_tensor(x)
     }
 
-    /// Compute GPU second-order stats once for `x` and merge into every key in `layer_bases`.
-    pub fn record_shared(&mut self, layer_bases: &[&str], x: &Tensor) -> Result<()> {
+    /// Compute second-order stats once for `x` and merge into every key in `layer_bases`.
+    pub fn record_shared(&mut self, layer_bases: &[&str], x: &anima_tensor::Tensor) -> Result<()> {
         if layer_bases.is_empty() {
             return Ok(());
         }
-        let stats = LayerCalibration::from_tensor(x)?;
+        let stats = LayerCalibration::from_native_tensor(x)?;
         for &key in layer_bases {
             match self.layers.get_mut(key) {
                 Some(existing) => existing.merge_from(&stats)?,

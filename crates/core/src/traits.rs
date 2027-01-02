@@ -1,8 +1,8 @@
 use std::any::Any;
 use std::collections::HashMap;
 
-use anyhow::Result;
-use candle_core::{Device, Tensor};
+use anima_tensor::{DType, Device, Tensor};
+use anyhow::{Result, ensure};
 
 /// A single conditioning entry in a ComfyUI-compatible conditioning list.
 #[derive(Debug, Clone)]
@@ -88,7 +88,7 @@ pub trait Offloadable: Send + Sync {
     fn move_to_device(&mut self, device: &Device) -> Result<()>;
 }
 
-/// Architecture-agnostic text encoder (Qwen3, T5, CLIP, Gemma, ...).
+/// Architecture-agnostic text encoder (Qwen3, Qwen3.5, T5, CLIP, Gemma, ...).
 pub trait TextEncoder: Send + Sync {
     fn name(&self) -> &str;
     fn encode(&self, prompt: &ParsedPrompt, device: &Device) -> Result<Vec<ConditioningEntry>>;
@@ -97,13 +97,13 @@ pub trait TextEncoder: Send + Sync {
     }
 }
 
-/// Architecture-agnostic denoising backbone (Anima DiT, Cosmos, Flux, SDXL, ...).
+/// Architecture-agnostic denoising backbone (Anima DiT, Cosmos, Flux3, MOSS, Z-Image, ...).
 pub trait DenoiserModel: Send + Sync {
     fn name(&self) -> &str;
     fn forward(
         &self,
         latent: &Tensor,
-        timestep: &Tensor,
+        timestep: &[f32],
         cond: &[ConditioningEntry],
         hooks: &mut ForwardHooks,
     ) -> Result<Tensor>;
@@ -113,7 +113,7 @@ pub trait DenoiserModel: Send + Sync {
     }
 }
 
-/// Architecture-agnostic VAE (Wan2.1/Qwen 16ch, Flux 16ch, SDXL 4ch, ...).
+/// Architecture-agnostic VAE (Wan2.1/Qwen 16ch, Flux1 16ch, Flux2 128ch, ...).
 pub trait AutoEncoder: Send + Sync {
     fn latent_channels(&self) -> usize;
     fn downscale_factor(&self) -> usize;
@@ -134,11 +134,8 @@ pub trait AutoEncoder: Send + Sync {
             img
         };
         let (h, w, c) = img.dims3()?;
-        anyhow::ensure!(c == 3, "expected 3 RGB channels, got {c}");
-        let vals = img
-            .to_dtype(candle_core::DType::F32)?
-            .flatten_all()?
-            .to_vec1::<f32>()?;
+        ensure!(c == 3, "expected 3 RGB channels, got {c}");
+        let vals = img.contiguous()?.to_dtype(DType::F32)?.to_vec1::<f32>()?;
         let bytes = vals
             .into_iter()
             .map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)

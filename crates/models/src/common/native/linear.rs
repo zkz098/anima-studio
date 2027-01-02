@@ -1,12 +1,8 @@
-use std::sync::Arc;
-
 use anima_tensor::nn::Linear;
-use anima_tensor::{CudaContext, Device, Tensor, VarPrefix};
-use anyhow::{Result, bail};
+use anima_tensor::{Device, Tensor, VarPrefix};
+use anyhow::Result;
 
-use super::import_candle_tensor;
 use super::lora::NativeLoraBypass;
-use crate::common::LinearLayer;
 
 /// Zero-Candle linear layer supporting dense BF16/F32 (cuBLASLt), Blackwell
 /// quantized MXFP8, NVFP4, INT8 (+ ConvRot) weights, and runtime LoRA bypass.
@@ -58,41 +54,6 @@ impl NativeLinearLayer {
             return Ok(layer.clone());
         }
         Self::load_dense(vb, in_dim, out_dim, with_bias)
-    }
-
-    pub fn from_candle(layer: &LinearLayer, ctx: &Arc<CudaContext>) -> Result<Self> {
-        match layer {
-            LinearLayer::Dense(l) => {
-                let weight = import_candle_tensor(l.weight(), ctx)?;
-                let bias = l.bias().map(|b| import_candle_tensor(b, ctx)).transpose()?;
-                Ok(Self::Dense(Linear::new(weight, bias)))
-            }
-            LinearLayer::Mxfp8 { weight, scale } => Ok(Self::Mxfp8 {
-                weight: import_candle_tensor(weight, ctx)?,
-                scale: import_candle_tensor(scale, ctx)?,
-            }),
-            LinearLayer::Nvfp4 {
-                weight,
-                scale,
-                scale_2,
-            } => Ok(Self::Nvfp4 {
-                weight: import_candle_tensor(weight, ctx)?,
-                scale: import_candle_tensor(scale, ctx)?,
-                scale_2: *scale_2,
-            }),
-            LinearLayer::Int8Rowwise {
-                weight,
-                scale,
-                convrot_groupsize,
-            } => Ok(Self::Int8Rowwise {
-                weight: import_candle_tensor(weight, ctx)?,
-                scale: import_candle_tensor(scale, ctx)?,
-                convrot_groupsize: *convrot_groupsize,
-            }),
-            LinearLayer::Bypass { .. } => {
-                bail!("NativeLinearLayer does not yet support LoRA Bypass layers")
-            }
-        }
     }
 
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {

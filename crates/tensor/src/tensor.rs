@@ -18,6 +18,18 @@ pub struct Tensor {
     pub(crate) dtype: DType,
 }
 
+impl std::fmt::Debug for Tensor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Tensor(dims={:?}, dtype={}, device={:?})",
+            self.dims(),
+            self.dtype.name(),
+            self.device()
+        )
+    }
+}
+
 impl Tensor {
     pub fn from_parts(storage: Storage, layout: Layout, dtype: DType) -> Self {
         Self {

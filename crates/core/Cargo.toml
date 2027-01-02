@@ -6,11 +6,10 @@ license.workspace = true
 
 [features]
 default = []
-cuda = ["candle-core/cuda", "anima-tensor/cuda"]
+cuda = ["anima-tensor/cuda"]
 
 [dependencies]
 anima-tensor.workspace = true
-candle-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true

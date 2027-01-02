@@ -327,25 +327,6 @@ impl CudaContext {
         check_cuda("anima_rt_memcpy_dtod_async", rc)
     }
 
-    /// # Safety
-    /// `dst_dev` and `src_dev` must each span at least `bytes` valid device bytes,
-    /// and `stream` must be a valid CUDA stream handle.
-    // SAFETY: Enforced by caller preconditions documented in `# Safety`.
-    #[cfg(feature = "candle-cuda")]
-    pub(crate) unsafe fn memcpy_dtod_on_stream(
-        dst_dev: *mut c_void,
-        src_dev: *const c_void,
-        bytes: usize,
-        stream: *mut c_void,
-    ) -> Result<()> {
-        if bytes == 0 {
-            return Ok(());
-        }
-        // SAFETY: Caller guarantees both device ranges are valid for `bytes` and `stream` is valid.
-        let rc = unsafe { anima_rt_memcpy_dtod_async(dst_dev, src_dev, bytes, stream) };
-        check_cuda("anima_rt_memcpy_dtod_async", rc)
-    }
-
     pub fn mem_info(&self) -> Result<(usize, usize)> {
         let mut free_bytes: usize = 0;
         let mut total_bytes: usize = 0;

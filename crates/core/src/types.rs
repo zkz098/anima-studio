@@ -1,7 +1,7 @@
 use std::any::Any;
 use std::sync::Arc;
 
-use candle_core::Tensor;
+use anima_tensor::Tensor;
 use serde::{Deserialize, Serialize};
 
 pub use crate::traits::ConditioningEntry;
@@ -76,13 +76,13 @@ impl std::fmt::Debug for Value {
             Value::Conditioning(c) => write!(f, "Value::Conditioning(len={})", c.len()),
             Value::Latent(l) => write!(
                 f,
-                "Value::Latent(shape={:?}, ch={}, ds={})",
-                l.tensor.shape(),
+                "Value::Latent(dims={:?}, ch={}, ds={})",
+                l.tensor.dims(),
                 l.channels,
                 l.downscale_factor
             ),
-            Value::Image(i) => write!(f, "Value::Image(shape={:?})", i.shape()),
-            Value::Mask(m) => write!(f, "Value::Mask(shape={:?})", m.shape()),
+            Value::Image(i) => write!(f, "Value::Image(dims={:?})", i.dims()),
+            Value::Mask(m) => write!(f, "Value::Mask(dims={:?})", m.dims()),
             Value::Scalar(s) => write!(f, "Value::Scalar({s:?})"),
         }
     }

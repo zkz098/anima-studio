@@ -32,7 +32,7 @@ pub mod vae_nhwc;
 use std::sync::{Arc, OnceLock};
 
 #[cfg(feature = "cuda")]
-use anima_tensor::{CudaContext, Device, Tensor};
+use anima_tensor::{CudaContext, Device};
 #[cfg(feature = "cuda")]
 use anyhow::{Result, anyhow};
 
@@ -102,16 +102,4 @@ pub fn default_cuda_ctx() -> Result<Arc<CudaContext>> {
 #[cfg(feature = "cuda")]
 pub fn default_cuda_device() -> Result<Device> {
     Ok(Device::from_cuda_context(default_cuda_ctx()?))
-}
-
-/// Import a Candle tensor (CPU or CUDA) into `anima_tensor::Tensor`.
-/// On CUDA this is zero-copy with GPU-side event ordering.
-#[cfg(feature = "cuda")]
-pub fn import_candle_tensor(t: &candle_core::Tensor, ctx: &Arc<CudaContext>) -> Result<Tensor> {
-    let opt_ctx = if t.device().is_cuda() {
-        Some(ctx)
-    } else {
-        None
-    };
-    Tensor::from_candle(t, opt_ctx).map_err(|e| anyhow!("Tensor::from_candle failed: {e}"))
 }

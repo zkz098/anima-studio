@@ -1,23 +1,18 @@
-mod flux3_node;
 mod image_nodes;
 mod image_schemas;
-mod moss_node;
 #[cfg(feature = "cuda")]
 pub mod native_nodes;
 mod nodes;
 mod pool;
-mod pool_budget;
-mod pool_handles;
 mod upscale_node;
 mod vram_budget;
-mod zimage_node;
 
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use anima_core::{NodeSchema, PortSchema, PortType, WidgetConfig};
+use anima_tensor::{DType, Device};
 use anima_weights::ModelInfo;
-use candle_core::{DType, Device};
 
 pub use self::image_nodes::flush_pending_image_saves;
 use self::nodes::{
@@ -45,7 +40,7 @@ fn default_combo(options: &[String], fallback: &str) -> String {
 fn select_device_and_dtype() -> (Device, DType) {
     #[cfg(feature = "cuda")]
     {
-        if let Ok(dev) = Device::new_cuda(0) {
+        if let Ok(dev) = anima_models::common::native::default_cuda_device() {
             return (dev, DType::BF16);
         }
     }
@@ -338,7 +333,6 @@ pub fn build_default_registry_with_pool(
     });
 
     reg.register(KSamplerNode {
-        models_dir: models_dir.clone(),
         device: device.clone(),
         dtype,
         pool: Arc::clone(&pool),

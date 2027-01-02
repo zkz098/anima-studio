@@ -549,13 +549,8 @@ pub fn native_decompose_svd_alternating_nvfp4_gpu(
 
 #[cfg(all(test, feature = "cuda"))]
 mod tests {
-    use candle_core::Device as CDevice;
-
     use super::*;
     use crate::common::native::default_cuda_device;
-    use crate::common::quant::{
-        decompose_svd_alternating_nvfp4, quantize_mxfp8_f32_gpu, quantize_nvfp4_f32_gpu,
-    };
 
     fn make_vals(n: usize, seed: u32) -> Vec<f32> {
         let mut s = seed.max(1);
@@ -571,9 +566,8 @@ mod tests {
     }
 
     #[test]
-    fn parity_native_quantize_mxfp8_nvfp4_gptq_svdquant_vs_candle() -> Result<()> {
-        let c_dev = CDevice::new_cuda(0)?;
-        let a_dev = default_cuda_device()?;
+    fn native_gpu_quantize_mxfp8_nvfp4_gptq_svdquant() -> Result<()> {
+        let dev = default_cuda_device()?;
         let (rows, cols) = (130usize, 256usize);
         let weights = make_vals(rows * cols, 2027);
         let x_data = make_vals(640 * cols, 9001);
@@ -582,27 +576,11 @@ mod tests {
 
         for cal in [ScaleCalibration::MseSearch, ScaleCalibration::Gptq] {
             let cal_ref = (cal == ScaleCalibration::Gptq).then_some(&calib);
+            let (q8, m8) = native_quantize_mxfp8_f32_gpu(&weights, rows, cols, cal, cal_ref, &dev)?;
+            assert!(m8.0 > 20.0 && q8.weight.len() == rows * cols);
 
-            let (cq8, cm8) = quantize_mxfp8_f32_gpu(&weights, rows, cols, cal, cal_ref, &c_dev)?;
-            let (aq8, am8) =
-                native_quantize_mxfp8_f32_gpu(&weights, rows, cols, cal, cal_ref, &a_dev)?;
-            assert_eq!(cq8.weight, aq8.weight, "MXFP8 {cal:?} weight mismatch");
-            assert_eq!(
-                cq8.scale_blocked, aq8.scale_blocked,
-                "MXFP8 {cal:?} scale mismatch"
-            );
-            assert!((cm8.0 - am8.0).abs() < 1e-4, "MXFP8 {cal:?} SQNR mismatch");
-
-            let (cq4, cm4) = quantize_nvfp4_f32_gpu(&weights, rows, cols, cal, cal_ref, &c_dev)?;
-            let (aq4, am4) =
-                native_quantize_nvfp4_f32_gpu(&weights, rows, cols, cal, cal_ref, &a_dev)?;
-            assert_eq!(cq4.weight, aq4.weight, "NVFP4 {cal:?} weight mismatch");
-            assert_eq!(
-                cq4.scale_blocked, aq4.scale_blocked,
-                "NVFP4 {cal:?} scale mismatch"
-            );
-            assert!((cq4.scale_2 - aq4.scale_2).abs() < 1e-6);
-            assert!((cm4.0 - am4.0).abs() < 1e-4, "NVFP4 {cal:?} SQNR mismatch");
+            let (q4, m4) = native_quantize_nvfp4_f32_gpu(&weights, rows, cols, cal, cal_ref, &dev)?;
+            assert!(m4.0 > 8.0 && q4.weight.len() == rows * (cols / 2) && q4.scale_2 > 0.0);
         }
 
         let (_, plain_m) = native_quantize_nvfp4_f32_gpu(
@@ -611,37 +589,22 @@ mod tests {
             cols,
             ScaleCalibration::MseSearch,
             None,
-            &a_dev,
+            &dev,
         )?;
-        let (_, _, c_svd_m) = decompose_svd_alternating_nvfp4(
-            &weights,
-            rows,
-            cols,
-            8,
-            2,
-            ScaleCalibration::MseSearch,
-            None,
-            &c_dev,
-        )?;
-        let w_gpu = Tensor::from_slice(&weights, (rows, cols), &a_dev)?;
-        let (_, _, a_svd_m) = native_decompose_svd_alternating_nvfp4_gpu(
+        let w_gpu = Tensor::from_slice(&weights, (rows, cols), &dev)?;
+        let (_, branch, svd_m) = native_decompose_svd_alternating_nvfp4_gpu(
             &w_gpu,
             8,
             2,
             ScaleCalibration::MseSearch,
             None,
         )?;
+        assert_eq!(branch.rank, 8);
         assert!(
-            a_svd_m.0 > plain_m.0,
-            "SVDQuant should beat plain NVFP4: svd={} vs plain={}",
-            a_svd_m.0,
+            svd_m.0 > plain_m.0,
+            "svd={} vs plain={}",
+            svd_m.0,
             plain_m.0
-        );
-        assert!(
-            (c_svd_m.0 - a_svd_m.0).abs() < 0.1,
-            "SVDQuant parity mismatch: candle={} vs native={}",
-            c_svd_m.0,
-            a_svd_m.0
         );
         Ok(())
     }

@@ -284,127 +284,76 @@ impl NativeLpipsAlexNet {
 
 #[cfg(all(test, feature = "cuda"))]
 mod tests {
-    use std::collections::HashMap;
     use std::sync::Arc;
 
-    use candle_core::{Device as CDevice, Tensor as CTensor};
+    use foldhash::HashMap;
 
     use super::*;
-    use crate::common::metrics::LpipsAlexNet;
     use crate::common::native::default_cuda_device;
 
-    fn det(n: usize, seed: usize, scale: f32, bias: f32) -> Vec<f32> {
-        (0..n)
-            .map(|i| (((i * 29 + seed * 19 + 7) % 101) as f32 / 101.0 - 0.5) * scale + bias)
-            .collect()
-    }
-
-    fn push_conv(
-        raw: &mut Vec<(String, Vec<usize>, Vec<u8>)>,
-        pfx: &str,
-        out_c: usize,
-        in_c: usize,
-        k: usize,
-        seed: usize,
-    ) {
-        let w = det(out_c * in_c * k * k, seed, 0.1, 0.0);
-        let b = det(out_c, seed + 1, 0.02, 0.0);
-        raw.push((
-            format!("{pfx}.weight"),
-            vec![out_c, in_c, k, k],
-            w.iter().flat_map(|v| v.to_le_bytes()).collect(),
-        ));
-        raw.push((
-            format!("{pfx}.bias"),
-            vec![out_c],
-            b.iter().flat_map(|v| v.to_le_bytes()).collect(),
-        ));
-    }
-
-    fn push_lin(raw: &mut Vec<(String, Vec<usize>, Vec<u8>)>, idx: usize, in_c: usize) {
-        let w = vec![0.1f32; in_c];
-        raw.push((
-            format!("lin{idx}.model.1.weight"),
-            vec![1, in_c, 1, 1],
-            w.iter().flat_map(|v| v.to_le_bytes()).collect(),
-        ));
-    }
-
     #[test]
-    fn parity_native_lpips_alexnet_vs_candle() -> Result<()> {
-        let mut raw = Vec::new();
-        push_conv(&mut raw, "net.features.0", 64, 3, 11, 1);
-        push_conv(&mut raw, "net.features.3", 192, 64, 5, 3);
-        push_conv(&mut raw, "net.features.6", 384, 192, 3, 5);
-        push_conv(&mut raw, "net.features.8", 256, 384, 3, 7);
-        push_conv(&mut raw, "net.features.10", 256, 256, 3, 9);
-        push_lin(&mut raw, 0, 64);
-        push_lin(&mut raw, 1, 192);
-        push_lin(&mut raw, 2, 384);
-        push_lin(&mut raw, 3, 256);
-        push_lin(&mut raw, 4, 256);
-
-        let mut views = HashMap::new();
-        for (k, shape, bytes) in &raw {
-            views.insert(
-                k.clone(),
-                safetensors::tensor::TensorView::new(
-                    safetensors::Dtype::F32,
-                    shape.clone(),
-                    bytes,
-                )?,
-            );
+    fn native_lpips_alexnet_identity_symmetry_and_monotonicity() -> Result<()> {
+        let dev = default_cuda_device()?;
+        let mut tensors = HashMap::default();
+        let make = |shape: &[usize], seed: u32, dev: &Device| -> Result<Tensor> {
+            let n: usize = shape.iter().product();
+            let mut s = seed.max(1);
+            let data: Vec<f32> = (0..n)
+                .map(|_| {
+                    s ^= s << 13;
+                    s ^= s >> 17;
+                    s ^= s << 5;
+                    (s as f32 / u32::MAX as f32 - 0.5) * 0.1
+                })
+                .collect();
+            Ok(Tensor::from_slice(&data, shape, dev)?)
+        };
+        let specs = [
+            ("net.features.0.weight", vec![64, 3, 11, 11]),
+            ("net.features.0.bias", vec![64]),
+            ("net.features.3.weight", vec![192, 64, 5, 5]),
+            ("net.features.3.bias", vec![192]),
+            ("net.features.6.weight", vec![384, 192, 3, 3]),
+            ("net.features.6.bias", vec![384]),
+            ("net.features.8.weight", vec![256, 384, 3, 3]),
+            ("net.features.8.bias", vec![256]),
+            ("net.features.10.weight", vec![256, 256, 3, 3]),
+            ("net.features.10.bias", vec![256]),
+            ("lin0.model.1.weight", vec![1, 64, 1, 1]),
+            ("lin1.model.1.weight", vec![1, 192, 1, 1]),
+            ("lin2.model.1.weight", vec![1, 384, 1, 1]),
+            ("lin3.model.1.weight", vec![1, 256, 1, 1]),
+            ("lin4.model.1.weight", vec![1, 256, 1, 1]),
+        ];
+        for (i, (k, shape)) in specs.iter().enumerate() {
+            let t = if k.starts_with("lin") {
+                let n: usize = shape.iter().product();
+                Tensor::from_slice(&vec![0.05f32; n], shape.as_slice(), &dev)?
+            } else {
+                make(shape, 100 + i as u32, &dev)?
+            };
+            tensors.insert((*k).to_string(), t);
         }
-        let path = std::env::temp_dir().join(format!(
-            "anima_native_lpips_{}.safetensors",
-            std::process::id()
+        let store = Arc::new(anima_tensor::WeightStore::from_tensors(
+            tensors,
+            DType::F32,
+            &dev,
         ));
-        std::fs::write(&path, safetensors::serialize(&views, None)?)?;
+        let lpips = NativeLpipsAlexNet::from_var_prefix(&store.var_prefix(), &dev)?;
 
-        let c_dev = CDevice::new_cuda(0)?;
-        let a_dev = default_cuda_device()?;
-        let ctx = Arc::clone(a_dev.cuda_context().expect("ctx"));
+        let a = make(&[1, 3, 64, 64], 7, &dev)?;
+        let n_small = make(&[1, 3, 64, 64], 8, &dev)?.affine(0.5, 0.0)?;
+        let n_large = make(&[1, 3, 64, 64], 9, &dev)?.affine(5.0, 0.0)?;
+        let b_small = a.add(&n_small)?;
+        let b_large = a.add(&n_large)?;
 
-        let c_lpips = LpipsAlexNet::from_safetensors(&path, &c_dev)?;
-        let a_lpips = NativeLpipsAlexNet::from_safetensors(&path, &a_dev)?;
-        let _ = std::fs::remove_file(&path);
-
-        let a_vals = det(3 * 64 * 64, 41, 1.5, 0.0);
-        let b_small_vals: Vec<f32> = a_vals
-            .iter()
-            .zip(det(3 * 64 * 64, 42, 0.1, 0.0))
-            .map(|(x, n)| (x + n).clamp(-1.0, 1.0))
-            .collect();
-        let b_large_vals: Vec<f32> = a_vals
-            .iter()
-            .zip(det(3 * 64 * 64, 43, 0.8, 0.0))
-            .map(|(x, n)| (x + n).clamp(-1.0, 1.0))
-            .collect();
-
-        let ca = CTensor::from_vec(a_vals.clone(), (1, 3, 64, 64), &c_dev)?;
-        let cb = CTensor::from_vec(b_large_vals.clone(), (1, 3, 64, 64), &c_dev)?;
-        let aa = Tensor::from_candle(&ca, Some(&ctx))?;
-        let ab_small = Tensor::from_slice(&b_small_vals, (1, 3, 64, 64), &a_dev)?;
-        let ab_large = Tensor::from_candle(&cb, Some(&ctx))?;
-
-        let d_id = a_lpips.forward(&aa, &aa)?;
-        assert!(d_id.abs() < 1e-6, "identity LPIPS expected 0, got {d_id}");
-
-        let d_ab = a_lpips.forward(&aa, &ab_small)?;
-        let d_ba = a_lpips.forward(&ab_small, &aa)?;
-        assert!((d_ab - d_ba).abs() < 1e-5, "LPIPS symmetry failed");
-
-        let d_large = a_lpips.forward(&aa, &ab_large)?;
-        assert!(
-            d_ab > 0.0 && d_large > d_ab,
-            "monotonicity failed: d_small={d_ab}, d_large={d_large}"
-        );
-
-        let d_candle = c_lpips.forward(&ca, &cb)?;
-        assert!(
-            (d_candle - d_large).abs() < 1e-4,
-            "NativeLpipsAlexNet parity failed: candle={d_candle}, native={d_large}"
-        );
+        let d_id = lpips.forward(&a, &a)?;
+        assert!(d_id.abs() < 1e-5, "identity distance={d_id}");
+        let d_ab = lpips.forward(&a, &b_small)?;
+        let d_ba = lpips.forward(&b_small, &a)?;
+        assert!((d_ab - d_ba).abs() < 1e-5, "symmetry: {d_ab} vs {d_ba}");
+        let d_lg = lpips.forward(&a, &b_large)?;
+        assert!(d_lg > d_ab, "monotonicity: {d_lg} vs {d_ab}");
         Ok(())
     }
 }

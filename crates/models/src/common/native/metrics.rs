@@ -197,15 +197,12 @@ pub fn native_evaluate_rgb_u8(
     })
 }
 
-#[cfg(all(test, feature = "cuda"))]
+#[cfg(test)]
 mod tests {
-    use candle_core::{Device as CDevice, Tensor as CTensor};
-
     use super::*;
-    use crate::common::metrics::{compute_mae, compute_mse, compute_psnr, compute_ssim};
 
     #[test]
-    fn parity_native_metrics_vs_candle() -> Result<()> {
+    fn native_metrics_identity_symmetry_and_exact_values() -> Result<()> {
         let (h, w) = (32usize, 32usize);
         let r_u8: Vec<u8> = (0..(h * w * 3))
             .map(|i| ((i * 19 + 7) % 256) as u8)
@@ -216,30 +213,23 @@ mod tests {
             .map(|(i, &v)| v.saturating_add(((i * 3) % 11) as u8).saturating_sub(5))
             .collect();
 
-        let n_report = native_evaluate_rgb_u8(&r_u8, &c_u8, h, w)?;
-        let nr = native_rgb_u8_to_nchw_f32(&r_u8, h, w, &Device::Cpu)?;
-        let nc = native_rgb_u8_to_nchw_f32(&c_u8, h, w, &Device::Cpu)?;
+        let id = native_evaluate_rgb_u8(&r_u8, &r_u8, h, w)?;
+        assert!(id.psnr_db.is_infinite());
+        assert!((id.ssim - 1.0).abs() < 1e-5);
+        assert_eq!(id.mae_255, 0.0);
 
-        let cr = CTensor::from_vec(
-            r_u8.iter().map(|&v| v as f32 / 255.0).collect(),
-            (1, h, w, 3),
-            &CDevice::Cpu,
-        )?
-        .permute([0, 3, 1, 2])?
-        .contiguous()?;
-        let cc = CTensor::from_vec(
-            c_u8.iter().map(|&v| v as f32 / 255.0).collect(),
-            (1, h, w, 3),
-            &CDevice::Cpu,
-        )?
-        .permute([0, 3, 1, 2])?
-        .contiguous()?;
+        let ab = native_evaluate_rgb_u8(&r_u8, &c_u8, h, w)?;
+        let ba = native_evaluate_rgb_u8(&c_u8, &r_u8, h, w)?;
+        assert!((ab.ssim - ba.ssim).abs() < 1e-6);
+        assert!((ab.psnr_db - ba.psnr_db).abs() < 1e-5);
+        assert!(ab.psnr_db.is_finite() && ab.ssim > 0.5);
 
-        assert!((native_compute_mse(&nr, &nc)? - compute_mse(&cr, &cc)?).abs() < 1e-5);
-        assert!((native_compute_mae(&nr, &nc)? - compute_mae(&cr, &cc)?).abs() < 1e-5);
-        assert!((native_compute_psnr(&nr, &nc)? - compute_psnr(&cr, &cc)?).abs() < 1e-3);
-        assert!((native_compute_ssim(&nr, &nc)? - compute_ssim(&cr, &cc)?).abs() < 1e-4);
-        assert!(n_report.psnr_db.is_finite() && n_report.ssim > 0.5);
+        let flat_a = vec![100u8; h * w * 3];
+        let flat_b = vec![125u8; h * w * 3];
+        let exact = native_evaluate_rgb_u8(&flat_a, &flat_b, h, w)?;
+        assert!((exact.mae_255 - 25.0).abs() < 1e-4);
+        let expected_psnr = 20.0 * (255.0f32 / 25.0).log10();
+        assert!((exact.psnr_db - expected_psnr).abs() < 1e-3);
         Ok(())
     }
 }

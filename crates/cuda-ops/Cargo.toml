@@ -6,27 +6,14 @@ license.workspace = true
 
 [features]
 default = []
-cuda = ["anima-tensor/cuda", "candle-core/cuda"]
-candle-interop = ["cuda", "anima-tensor/candle-cuda"]
+cuda = ["anima-tensor/cuda"]
 flash-attn = ["cuda"]
-cutile = ["cuda", "dep:cutile"]
 
 [dependencies]
 anima-tensor.workspace = true
-candle-core.workspace = true
-half.workspace = true
-cutile = { version = "0.5.1", optional = true }
-
-[dev-dependencies]
-safetensors.workspace = true
-memmap2.workspace = true
 
 [build-dependencies]
 bindgen.workspace = true
 
 [lints]
 workspace = true
-
-[[example]]
-name = "gen_cutile_fa_cubins"
-required-features = ["cutile"]

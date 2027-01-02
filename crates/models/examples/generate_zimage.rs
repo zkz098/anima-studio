@@ -1,12 +1,20 @@
-use std::path::PathBuf;
-
-use anima_core::{AutoEncoder, ParsedPrompt, TextEncoder};
-use anima_models::common::{CommonQwen3TextEncoder, Flux1Vae, Qwen3OutputMode, Qwen3PromptProfile};
-use anima_models::zimage::{ZImageDiT, ZImageSamplerOptions, sample_zimage_flow_matching};
 use anyhow::Result;
-use candle_core::{DType, Device};
 
-fn main() -> Result<()> {
+#[cfg(feature = "cuda")]
+fn run() -> Result<()> {
+    use std::path::PathBuf;
+    use std::time::Instant;
+
+    use anima_core::native::NativeAutoEncoder;
+    use anima_models::common::native::{
+        NativeFlux1VaeDecoder, NativeQwen3TextEncoder, NativeSamplerKind, NativeSamplerOptions,
+        default_cuda_device, native_integrate_flow_matching, prepare_native_flow_init,
+    };
+    use anima_models::common::{Qwen3OutputMode, Qwen3PromptProfile, SchedulerKind};
+    use anima_models::zimage::native_dit::NativeZImageDiT;
+    use anima_tensor::DType;
+    use image::RgbImage;
+
     let args: Vec<String> = std::env::args().collect();
     let dit_path = PathBuf::from(
         args.get(1)
@@ -30,55 +38,80 @@ fn main() -> Result<()> {
             .unwrap_or("output_zimage.png"),
     );
 
-    let device = Device::cuda_if_available(0)?;
-    let dtype = if device.is_cuda() {
-        DType::BF16
-    } else {
-        DType::F32
-    };
-
-    let te = CommonQwen3TextEncoder::load_with_options(
+    let device = default_cuda_device()?;
+    let t0 = Instant::now();
+    let te = NativeQwen3TextEncoder::load(
         &te_path,
-        Some(&tok_dir),
+        &tok_dir,
         Qwen3OutputMode::HiddenLayer(-2),
         Qwen3PromptProfile::ZImage { thinking: true },
         &device,
-        dtype,
-        None,
+        DType::BF16,
     )?;
-    let pos = te.encode(&ParsedPrompt::plain(prompt), &device)?.remove(0);
+    let pos_ctx = te.encode_text(prompt, &device)?;
     drop(te);
     anima_models::release_gpu_scratch();
     let _ = anima_models::cuda_mempool_trim(0);
 
-    let dit = ZImageDiT::load(&dit_path, &[], &device, dtype, None)?;
-    let opts = ZImageSamplerOptions::default();
-    let latent =
-        sample_zimage_flow_matching(&dit, &pos, None, &opts, &device, dtype, |s, t, ips, _| {
+    let dit = NativeZImageDiT::load(&dit_path, &device, DType::BF16, None)?;
+    let opts = NativeSamplerOptions {
+        width: 1024,
+        height: 1024,
+        steps: 8,
+        cfg: 1.0,
+        shift: 3.0,
+        seed: 42,
+        sampler: NativeSamplerKind::Euler,
+        scheduler: SchedulerKind::Simple,
+        ..Default::default()
+    };
+    let (sigmas, x_init, blend, _done) = prepare_native_flow_init(16, 128, 128, &opts, &device)?;
+    let pos_prep = dit.prepare_cap(&pos_ctx)?;
+    let latent = native_integrate_flow_matching(
+        x_init,
+        &sigmas,
+        opts.sampler,
+        blend.as_ref(),
+        |x_cur, sigma_val, _| {
+            let x_bf = x_cur.to_dtype(DType::BF16)?;
+            Ok(dit
+                .forward_zimage_prepared(&x_bf, &[sigma_val], &pos_prep)?
+                .to_dtype(DType::F32)?)
+        },
+        |s, t, ips, _| {
             println!("step {s}/{t} ({ips:.2} it/s)");
             true
-        })?;
+        },
+    )?;
     drop(dit);
     anima_models::release_gpu_scratch();
     let _ = anima_models::cuda_mempool_trim(0);
 
-    let vae = Flux1Vae::load(&vae_path, &device, dtype)?;
-    let rgb = vae
-        .decode(&latent.to_dtype(dtype)?, None)?
-        .to_dtype(DType::F32)?;
-    let (_b, h, w, _c) = rgb.dims4()?;
-    let data = rgb.flatten_all()?.to_vec1::<f32>()?;
-    let bytes: Vec<u8> = data
-        .into_iter()
-        .map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8)
-        .collect();
-    image::save_buffer(
-        &out_path,
-        &bytes,
-        w as u32,
-        h as u32,
-        image::ColorType::Rgb8,
-    )?;
-    println!("saved {}", out_path.display());
+    let vae = NativeFlux1VaeDecoder::load(&vae_path, &device, DType::BF16)?;
+    let (w, h, rgb) = vae.decode_rgb_u8(&latent, None)?;
+    let img = RgbImage::from_raw(w as u32, h as u32, rgb)
+        .ok_or_else(|| anyhow::anyhow!("invalid RGB buffer size"))?;
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)?;
+    }
+    img.save(&out_path)?;
+    println!(
+        "saved {} ({w}x{h}) in {:.2}s",
+        out_path.display(),
+        t0.elapsed().as_secs_f32()
+    );
     Ok(())
+}
+
+fn main() -> Result<()> {
+    #[cfg(feature = "cuda")]
+    {
+        run()
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        anyhow::bail!("generate_zimage requires --features cuda")
+    }
 }

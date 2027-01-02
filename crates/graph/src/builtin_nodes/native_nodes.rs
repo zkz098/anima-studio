@@ -5,8 +5,8 @@ use anima_core::TilingConfig;
 use anima_core::native::{NativeAutoEncoder, NativeConditioningEntry, NativeLatentTensor};
 use anima_models::anima::dit::native_dit::NativeAnimaDiT;
 use anima_models::common::native::{
-    NativeFlux1VaeDecoder, NativeQwen3TextEncoder, NativeSamplerKind, NativeSamplerOptions,
-    native_cfg_blend, native_integrate_flow_matching, prepare_native_flow_init,
+    NativeFlux1VaeDecoder, NativeQwen3TextEncoder, NativeSamplerOptions, native_cfg_blend,
+    native_integrate_flow_matching, prepare_native_flow_init,
 };
 use anima_models::common::{Qwen3OutputMode, Qwen3PromptProfile};
 use anima_models::flux3::native_dit::NativeFlux3DiT;
@@ -389,7 +389,9 @@ impl super::ModelPool {
 #[cfg(test)]
 mod tests {
     use anima_models::common::SchedulerKind;
-    use anima_models::common::native::{NativeFlux1VaeDecoder, default_cuda_device};
+    use anima_models::common::native::{
+        NativeFlux1VaeDecoder, NativeSamplerKind, default_cuda_device,
+    };
     use anima_models::zimage::ZImageConfig;
     use anima_tensor::{DType, WeightStore};
 

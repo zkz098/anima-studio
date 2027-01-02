@@ -382,6 +382,10 @@ fn emit_link_directives(cfg: &BuildConfig) {
         println!("cargo:rustc-link-lib=kernel32");
     } else {
         println!("cargo:rustc-link-search=native={}/lib64", cfg.cuda_home);
+        let stubs_dir = format!("{}/lib64/stubs", cfg.cuda_home);
+        if Path::new(&stubs_dir).join("libcuda.so").exists() {
+            println!("cargo:rustc-link-search=native={stubs_dir}");
+        }
         println!("cargo:rustc-link-lib=static=anima_blackwell_ops");
         println!("cargo:rustc-link-lib=cublasLt");
         println!("cargo:rustc-link-lib=cudart");

@@ -8,8 +8,8 @@ use anima_core::{
     LatentTensor, NodeSchema, ServerEvent, TilingConfig, Value, WORKFLOW_PNG_KEY,
     embed_png_text_chunk, embed_webp_text_chunk,
 };
+use anima_tensor::{DType, Device, Tensor};
 use anyhow::{Context, Result, bail};
-use candle_core::{DType, Device, Tensor};
 use image::imageops::{self, FilterType};
 use image::{ImageFormat, RgbImage};
 
@@ -216,9 +216,9 @@ fn resize_plane_2d(
 fn resize_tensor_5d(t: &Tensor, dst_h: usize, dst_w: usize, nearest: bool) -> Result<Tensor> {
     let (t5, b, c, src_h, src_w) = parse_latent_5d(t)?;
     let data = t5
+        .contiguous()?
         .to_device(&Device::Cpu)?
         .to_dtype(DType::F32)?
-        .flatten_all()?
         .to_vec1::<f32>()?;
     let src_plane = src_h * src_w;
     let dst_plane = dst_h * dst_w;
@@ -227,8 +227,8 @@ fn resize_tensor_5d(t: &Tensor, dst_h: usize, dst_w: usize, nearest: bool) -> Re
         let slice = &data[idx * src_plane..(idx + 1) * src_plane];
         out.extend(resize_plane_2d(slice, src_h, src_w, dst_h, dst_w, nearest));
     }
-    Ok(Tensor::from_vec(
-        out,
+    Ok(Tensor::from_slice(
+        &out,
         (b, c, 1, dst_h, dst_w),
         &Device::Cpu,
     )?)
@@ -316,8 +316,8 @@ impl NodeExecutor for LoadImageNode {
             mask.fill(1.0);
         }
 
-        let img_t = Tensor::from_vec(rgb, (1, h_us, w_us, 3), &Device::Cpu)?;
-        let mask_t = Tensor::from_vec(mask, (1, h_us, w_us), &Device::Cpu)?;
+        let img_t = Tensor::from_slice(&rgb, (1, h_us, w_us, 3), &Device::Cpu)?;
+        let mask_t = Tensor::from_slice(&mask, (1, h_us, w_us), &Device::Cpu)?;
         Ok(HashMap::from([
             ("image".into(), Value::Image(Arc::new(img_t))),
             ("mask".into(), Value::Mask(Arc::new(mask_t))),
@@ -421,9 +421,9 @@ impl NodeExecutor for SetLatentNoiseMaskNode {
             mask_t.as_ref().clone()
         };
         let raw = mask_2d
+            .contiguous()?
             .to_device(&Device::Cpu)?
             .to_dtype(DType::F32)?
-            .flatten_all()?
             .to_vec1::<f32>()?;
         let mut resized = resize_plane_2d(&raw, mh, mw, lh, lw, false);
         if invert {
@@ -439,7 +439,7 @@ impl NodeExecutor for SetLatentNoiseMaskNode {
         for v in &mut resized {
             *v = v.clamp(0.0, 1.0);
         }
-        let mask_5d = Tensor::from_vec(resized, (1, 1, 1, lh, lw), &Device::Cpu)?;
+        let mask_5d = Tensor::from_slice(&resized, (1, 1, 1, lh, lw), &Device::Cpu)?;
         let out = latent.as_ref().clone().with_noise_mask(mask_5d);
         Ok(HashMap::from([(
             "latent".into(),
@@ -552,8 +552,8 @@ impl NodeExecutor for ImageUpscaleNode {
             let resized = imageops::resize(&rgb, new_w, new_h, filter);
             bytes.extend_from_slice(resized.as_raw());
         }
-        let out = Tensor::from_vec(
-            bytes,
+        let out = Tensor::from_slice(
+            &bytes,
             (batch, new_h as usize, new_w as usize, 3),
             &Device::Cpu,
         )?;

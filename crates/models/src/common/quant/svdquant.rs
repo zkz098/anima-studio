@@ -1,10 +1,10 @@
+use anima_tensor::Device;
 use anyhow::{Result, bail};
-use candle_core::{DType, Device, Tensor};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
 use super::calibrate::LayerCalibration;
-use super::dequant::dequantize_nvfp4;
+use super::dequant::dequantize_nvfp4_f32;
 use super::gptq::{cholesky_lower, invert_lower, quantize_nvfp4_f32_calibrated};
 use super::quantize_ops::{Nvfp4QuantizedWeight, ScaleCalibration, compute_weight_quant_metrics};
 
@@ -120,103 +120,114 @@ pub(crate) fn jacobi_eigen_desc(src: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
     (eigvals, eigvecs)
 }
 
-fn cholesky_qr_cols(mat: &Tensor) -> Result<Option<Tensor>> {
-    let (_m, l) = mat.dims2()?;
-    let gram_cpu = mat
-        .transpose(0, 1)?
-        .contiguous()?
-        .matmul(mat)?
-        .flatten_all()?
-        .to_device(&Device::Cpu)?
-        .to_vec1::<f32>()?;
+fn matmul(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; m * n];
+    for i in 0..m {
+        let a_row = &a[i * k..(i + 1) * k];
+        let o_row = &mut out[i * n..(i + 1) * n];
+        for (p, &av) in a_row.iter().enumerate() {
+            let b_row = &b[p * n..(p + 1) * n];
+            for (dst, &bv) in o_row.iter_mut().zip(b_row.iter()) {
+                *dst += av * bv;
+            }
+        }
+    }
+    out
+}
+
+fn transpose(a: &[f32], m: usize, n: usize) -> Vec<f32> {
+    let mut out = vec![0.0f32; m * n];
+    for i in 0..m {
+        for j in 0..n {
+            out[j * m + i] = a[i * n + j];
+        }
+    }
+    out
+}
+
+fn gram_schmidt_cols_cpu(mat: &[f32], m: usize, l: usize) -> Vec<f32> {
+    let mut cols: Vec<Vec<f32>> = Vec::with_capacity(l);
+    for j in 0..l {
+        let mut col: Vec<f32> = (0..m).map(|r| mat[r * l + j]).collect();
+        for prev in &cols {
+            let dot: f32 = prev.iter().zip(&col).map(|(a, b)| a * b).sum();
+            for (dst, &p) in col.iter_mut().zip(prev.iter()) {
+                *dst -= dot * p;
+            }
+        }
+        let norm_sq: f64 = col.iter().map(|&v| (v as f64) * (v as f64)).sum();
+        if norm_sq > 1e-18 && norm_sq.is_finite() {
+            let inv = (1.0 / norm_sq.sqrt()) as f32;
+            for v in &mut col {
+                *v *= inv;
+            }
+        } else {
+            col.fill(0.0);
+        }
+        cols.push(col);
+    }
+    let mut out = vec![0.0f32; m * l];
+    for (j, col) in cols.iter().enumerate() {
+        for (r, &v) in col.iter().enumerate() {
+            out[r * l + j] = v;
+        }
+    }
+    out
+}
+
+fn orthonormalize_cols_cpu(mat: &[f32], m: usize, l: usize) -> Vec<f32> {
+    let mt = transpose(mat, m, l);
+    let gram_f32 = matmul(&mt, mat, l, m, l);
     let mut gram = vec![0.0f64; l * l];
     let mut mean_diag = 0.0f64;
     for i in 0..l {
         for j in 0..l {
-            gram[i * l + j] = 0.5 * (gram_cpu[i * l + j] as f64 + gram_cpu[j * l + i] as f64);
+            gram[i * l + j] = 0.5 * (gram_f32[i * l + j] as f64 + gram_f32[j * l + i] as f64);
         }
         mean_diag += gram[i * l + i].max(0.0);
     }
     mean_diag /= l.max(1) as f64;
-    if mean_diag <= 1e-18 || !mean_diag.is_finite() {
-        return Ok(None);
-    }
-    let jitter = 1e-10 * mean_diag;
-    for i in 0..l {
-        gram[i * l + i] += jitter;
-    }
-    let Some(chol) = cholesky_lower(&gram, l) else {
-        return Ok(None);
-    };
-    let l_inv = invert_lower(&chol, l);
-    let mut r_inv = vec![0.0f32; l * l];
-    for i in 0..l {
-        for j in i..l {
-            r_inv[i * l + j] = l_inv[j * l + i] as f32;
+    if mean_diag > 1e-18 && mean_diag.is_finite() {
+        let jitter = 1e-10 * mean_diag;
+        for i in 0..l {
+            gram[i * l + i] += jitter;
+        }
+        if let Some(chol) = cholesky_lower(&gram, l) {
+            let l_inv = invert_lower(&chol, l);
+            let mut r_inv = vec![0.0f32; l * l];
+            for i in 0..l {
+                for j in i..l {
+                    r_inv[i * l + j] = l_inv[j * l + i] as f32;
+                }
+            }
+            return matmul(mat, &r_inv, m, l, l);
         }
     }
-    let r_inv_t = Tensor::from_vec(r_inv, (l, l), mat.device())?;
-    Ok(Some(mat.matmul(&r_inv_t)?))
+    gram_schmidt_cols_cpu(mat, m, l)
 }
 
-pub(super) fn fast_orthonormalize_cols(mat: &Tensor) -> Result<Tensor> {
-    if let Some(q) = cholesky_qr_cols(mat)? {
-        return Ok(q);
-    }
-    orthonormalize_cols(mat)
-}
-
-fn orthonormalize_cols(mat: &Tensor) -> Result<Tensor> {
-    let (_m, l) = mat.dims2()?;
-    let mut cols: Vec<Tensor> = Vec::with_capacity(l);
-    for j in 0..l {
-        let mut col = mat.narrow(1, j, 1)?.contiguous()?;
-        for prev in &cols {
-            let dot = (prev * &col)?.sum(0)?.reshape((1, 1))?;
-            col = (&col - prev.broadcast_mul(&dot)?)?;
-        }
-        let norm_sq = col.sqr()?.sum_all()?.to_scalar::<f32>()?;
-        if norm_sq > 1e-18 && norm_sq.is_finite() {
-            let inv_n = 1.0 / (norm_sq as f64).sqrt();
-            col = (&col * inv_n)?;
-        } else {
-            col = Tensor::zeros(col.shape(), col.dtype(), col.device())?;
-        }
-        cols.push(col);
-    }
-    let refs: Vec<&Tensor> = cols.iter().collect();
-    Ok(Tensor::cat(&refs, 1)?.contiguous()?)
-}
-
-pub(super) fn deterministic_gaussian(
-    rows: usize,
-    cols: usize,
-    seed: u64,
-    device: &Device,
-) -> Result<Tensor> {
+fn deterministic_gaussian_cpu(rows: usize, cols: usize, seed: u64) -> Vec<f32> {
     let mut rng = StdRng::seed_from_u64(seed);
-    let data: Vec<f32> = (0..rows * cols)
+    (0..rows * cols)
         .map(|_| {
             let u1: f32 = rng.random_range(1e-6f32..1.0f32);
             let u2: f32 = rng.random_range(0.0f32..std::f32::consts::TAU);
             (-2.0 * u1.ln()).sqrt() * u2.cos()
         })
-        .collect();
-    Ok(Tensor::from_vec(data, (rows, cols), device)?)
+        .collect()
 }
 
-fn bf16_bytes_from_f32_rounded(t: &Tensor) -> Result<(Vec<u8>, Tensor)> {
-    let bf = t.to_dtype(DType::BF16)?;
-    let f32_exact = bf.to_dtype(DType::F32)?;
-    let vals = f32_exact
-        .to_device(&Device::Cpu)?
-        .flatten_all()?
-        .to_vec1::<f32>()?;
+fn round_bf16_bytes(vals: &[f32]) -> (Vec<u8>, Vec<f32>) {
     let mut bytes = Vec::with_capacity(vals.len() * 2);
-    for v in vals {
-        bytes.extend_from_slice(&((v.to_bits() >> 16) as u16).to_le_bytes());
+    let mut exact = Vec::with_capacity(vals.len());
+    for &v in vals {
+        let bits = v.to_bits();
+        let rounding = 0x7FFFu32 + ((bits >> 16) & 1);
+        let bf16 = (bits.wrapping_add(rounding) >> 16) as u16;
+        bytes.extend_from_slice(&bf16.to_le_bytes());
+        exact.push(f32::from_bits((bf16 as u32) << 16));
     }
-    Ok((bytes, f32_exact))
+    (bytes, exact)
 }
 
 /// Decompose `[rows, cols]` weight matrix into a BF16 low-rank bypass branch (`rank`)
@@ -227,7 +238,7 @@ pub fn decompose_svd_branch(
     cols: usize,
     rank: usize,
     calib: Option<&LayerCalibration>,
-    device: &Device,
+    _device: &Device,
 ) -> Result<SvdBranch> {
     if rows == 0 || cols == 0 || weights_f32.len() != rows * cols {
         bail!(
@@ -238,83 +249,82 @@ pub fn decompose_svd_branch(
     let r = rank.min(rows / 4).min(cols / 4).max(1);
     let l = (r + 8).min(rows).min(cols);
 
-    let w = Tensor::from_slice(weights_f32, (rows, cols), device)?;
-    let d_opt: Option<Tensor> = calib
+    let d_opt = calib
         .filter(|c| c.in_features == cols && c.n_samples > 0)
-        .map(|c| Tensor::from_vec(tempered_diag_weights(c), (1, cols), device))
-        .transpose()?;
-    let w_s = match &d_opt {
-        Some(d) => w.broadcast_mul(d)?,
-        None => w.clone(),
+        .map(tempered_diag_weights);
+    let w_s: Vec<f32> = match &d_opt {
+        Some(d) => weights_f32
+            .chunks_exact(cols)
+            .flat_map(|row| row.iter().zip(d.iter()).map(|(w, dv)| w * dv))
+            .collect(),
+        None => weights_f32.to_vec(),
     };
-    let w_s_t = w_s.transpose(0, 1)?.contiguous()?;
+    let w_s_t = transpose(&w_s, rows, cols);
 
-    // Deterministic Randomized SVD with 2 power iterations on `device`.
-    let omega = deterministic_gaussian(
-        cols,
-        l,
-        0x51D_A110 ^ ((rows as u64) << 16) ^ cols as u64,
-        device,
-    )?;
-    let mut q = fast_orthonormalize_cols(&w_s.matmul(&omega)?)?;
+    let omega =
+        deterministic_gaussian_cpu(cols, l, 0x51D_A110 ^ ((rows as u64) << 16) ^ cols as u64);
+    let mut q = orthonormalize_cols_cpu(&matmul(&w_s, &omega, rows, cols, l), rows, l);
     for _ in 0..2 {
-        let z = fast_orthonormalize_cols(&w_s_t.matmul(&q)?)?;
-        q = fast_orthonormalize_cols(&w_s.matmul(&z)?)?;
+        let z = orthonormalize_cols_cpu(&matmul(&w_s_t, &q, cols, rows, l), cols, l);
+        q = orthonormalize_cols_cpu(&matmul(&w_s, &z, rows, cols, l), rows, l);
     }
 
-    let b = q.transpose(0, 1)?.contiguous()?.matmul(&w_s)?; // [l, cols]
-    let g_cpu = b
-        .matmul(&b.transpose(0, 1)?.contiguous()?)?
-        .flatten_all()?
-        .to_device(&Device::Cpu)?
-        .to_vec1::<f32>()?;
-    let g_f64: Vec<f64> = g_cpu.into_iter().map(f64::from).collect();
+    let qt = transpose(&q, rows, l);
+    let b = matmul(&qt, &w_s, l, rows, cols);
+    let bt = transpose(&b, l, cols);
+    let g_f32 = matmul(&b, &bt, l, cols, l);
+    let g_f64: Vec<f64> = g_f32.into_iter().map(f64::from).collect();
     let (eigvals, eigvecs) = jacobi_eigen_desc(&g_f64, l);
 
-    let mut ub_data = vec![0.0f32; l * r];
+    let mut ub = vec![0.0f32; l * r];
     let mut sqrt_s = vec![0.0f32; r];
     let mut inv_sqrt_s = vec![0.0f32; r];
     for c_idx in 0..r {
-        let sigma = eigvals[c_idx].max(0.0).sqrt();
-        let ss = sigma.sqrt();
+        let ss = eigvals[c_idx].max(0.0).sqrt().sqrt();
         sqrt_s[c_idx] = ss as f32;
         inv_sqrt_s[c_idx] = if ss > 1e-12 { (1.0 / ss) as f32 } else { 0.0 };
         for row_idx in 0..l {
-            ub_data[row_idx * r + c_idx] = eigvecs[row_idx * l + c_idx] as f32;
+            ub[row_idx * r + c_idx] = eigvecs[row_idx * l + c_idx] as f32;
         }
     }
 
-    let ub = Tensor::from_vec(ub_data, (l, r), device)?;
-    let u_r = q.matmul(&ub)?; // [rows, r]
-    let v_scaled = ub.transpose(0, 1)?.contiguous()?.matmul(&b)?; // [r, cols] = diag(sigma) * V^T * D
-    let v_t = match &d_opt {
-        Some(d) => v_scaled.broadcast_div(d)?,
-        None => v_scaled,
-    };
+    let u_r = matmul(&q, &ub, rows, l, r);
+    let ub_t = transpose(&ub, l, r);
+    let mut v_t = matmul(&ub_t, &b, r, l, cols);
+    if let Some(d) = &d_opt {
+        for row in v_t.chunks_exact_mut(cols) {
+            for (v, &dv) in row.iter_mut().zip(d.iter()) {
+                *v /= dv;
+            }
+        }
+    }
 
-    let sqrt_row = Tensor::from_vec(sqrt_s, (1, r), device)?;
-    let inv_sqrt_col = Tensor::from_vec(inv_sqrt_s, (r, 1), device)?;
-    let down_t = v_t
-        .broadcast_mul(&inv_sqrt_col)?
-        .transpose(0, 1)?
-        .contiguous()?; // [cols, r]
-    let up_t = u_r
-        .broadcast_mul(&sqrt_row)?
-        .transpose(0, 1)?
-        .contiguous()?; // [r, rows]
+    let mut down_scaled = v_t;
+    for (ri, row) in down_scaled.chunks_exact_mut(cols).enumerate() {
+        let s = inv_sqrt_s[ri];
+        for v in row {
+            *v *= s;
+        }
+    }
+    let down_t = transpose(&down_scaled, r, cols);
 
-    let (down_t_bf16, down_f32) = bf16_bytes_from_f32_rounded(&down_t)?;
-    let (up_t_bf16, up_f32) = bf16_bytes_from_f32_rounded(&up_t)?;
-    let approx = down_f32.matmul(&up_f32)?.transpose(0, 1)?.contiguous()?;
-    let residual = (&w - &approx)?;
-    let approx_f32 = approx
-        .to_device(&Device::Cpu)?
-        .flatten_all()?
-        .to_vec1::<f32>()?;
-    let residual_f32 = residual
-        .to_device(&Device::Cpu)?
-        .flatten_all()?
-        .to_vec1::<f32>()?;
+    let mut up_scaled = u_r;
+    for row in up_scaled.chunks_exact_mut(r) {
+        for (v, &s) in row.iter_mut().zip(sqrt_s.iter()) {
+            *v *= s;
+        }
+    }
+    let up_t = transpose(&up_scaled, rows, r);
+
+    let (down_t_bf16, down_f32) = round_bf16_bytes(&down_t);
+    let (up_t_bf16, up_f32) = round_bf16_bytes(&up_t);
+    let approx_t = matmul(&down_f32, &up_f32, cols, r, rows);
+    let approx_f32 = transpose(&approx_t, cols, rows);
+    let residual_f32: Vec<f32> = weights_f32
+        .iter()
+        .zip(&approx_f32)
+        .map(|(w, a)| w - a)
+        .collect();
 
     Ok(SvdBranch {
         down_t_bf16,
@@ -332,18 +342,7 @@ fn eval_svd_nvfp4_combo(
     branch: &SvdBranch,
     q: &Nvfp4QuantizedWeight,
 ) -> Result<(Vec<f32>, (f32, f32, f32))> {
-    let deq_r = dequantize_nvfp4(
-        &q.weight,
-        &q.scale_blocked,
-        q.scale_2,
-        q.rows,
-        q.cols,
-        true,
-        &Device::Cpu,
-        DType::F32,
-    )?
-    .flatten_all()?
-    .to_vec1::<f32>()?;
+    let deq_r = dequantize_nvfp4_f32(&q.weight, &q.scale_blocked, q.scale_2, q.rows, q.cols, true)?;
     let combined: Vec<f32> = branch
         .approx_f32
         .iter()
@@ -355,7 +354,6 @@ fn eval_svd_nvfp4_combo(
 }
 
 /// Alternating residual SVDQuant-NVFP4 decomposition minimizing `||W - (W_lr + Q(R))||_2`.
-/// Tracks the best iteration so reconstruction SQNR is monotonically non-decreasing.
 #[allow(clippy::too_many_arguments)]
 pub fn decompose_svd_alternating_nvfp4(
     weights_f32: &[f32],
@@ -369,8 +367,8 @@ pub fn decompose_svd_alternating_nvfp4(
 ) -> Result<(Nvfp4QuantizedWeight, SvdBranch, (f32, f32, f32))> {
     #[cfg(feature = "cuda")]
     if device.is_cuda() {
-        let w_gpu = Tensor::from_slice(weights_f32, (rows, cols), device)?;
-        return super::quantize_gpu::decompose_svd_alternating_nvfp4_gpu(
+        let w_gpu = anima_tensor::Tensor::from_slice(weights_f32, (rows, cols), device)?;
+        return crate::common::native::native_decompose_svd_alternating_nvfp4_gpu(
             &w_gpu, rank, iters, cal, calib,
         );
     }

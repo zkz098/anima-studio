@@ -6,14 +6,13 @@ license.workspace = true
 
 [features]
 default = []
-cuda = ["anima-core/cuda", "anima-weights/cuda", "anima-models/cuda", "anima-tensor/cuda", "anima-tensor/candle-cuda"]
+cuda = ["anima-core/cuda", "anima-weights/cuda", "anima-models/cuda", "anima-tensor/cuda"]
 
 [dependencies]
 anima-core.workspace = true
 anima-weights.workspace = true
 anima-models.workspace = true
 anima-tensor.workspace = true
-candle-core.workspace = true
 image.workspace = true
 petgraph.workspace = true
 blake3.workspace = true

@@ -1,24 +1,18 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::str::FromStr;
 use std::sync::Arc;
 
-use anima_core::{
-    AutoEncoder, ConditioningEntry, LatentTensor, NodeSchema, ParsedPrompt, ServerEvent,
-    TextEncoder, Value,
-};
-use anima_models::anima::{
-    AnimaTokenizer, FBCacheConfig, SamplerKind, SamplerOptions, TeaCacheConfig,
-    sample_flow_matching,
-};
+use anima_core::{AutoEncoder, LatentTensor, NodeSchema, ParsedPrompt, ServerEvent, Value};
+#[cfg(feature = "cuda")]
+use anima_core::{ConditioningEntry, TextEncoder};
+use anima_tensor::{DType, Device, Tensor};
 use anima_weights::{LoraPatch, ModelArchitecture, ModelPatcher, inspect_safetensors};
 use anyhow::{Context, Result, bail};
-use candle_core::{DType, Device, Tensor};
 use image::{Rgb, RgbImage};
 
 use super::image_nodes::{PendingImageSave, SaveImageFormat, enqueue_image_save};
-use super::pool::{LoadedDit, ManagedTe, ManagedVae, ModelPool};
-use super::vram_budget::{prepare_sampler_vram_options, resolve_vae_tiling};
+use super::pool::ModelPool;
+use super::vram_budget::resolve_vae_tiling;
 use crate::registry::{ExecutionContext, NodeExecutor};
 
 pub(super) fn tensor_to_rgb_image(img: &Tensor) -> Result<RgbImage> {
@@ -32,10 +26,10 @@ pub(super) fn tensor_to_rgb_image(img: &Tensor) -> Result<RgbImage> {
         bail!("expected 3 RGB channels, got {c}");
     }
     if img.dtype() == DType::U8 {
-        let bytes = img.flatten_all()?.to_vec1::<u8>()?;
+        let bytes = img.contiguous()?.to_vec1::<u8>()?;
         return RgbImage::from_raw(w as u32, h as u32, bytes).context("invalid RGB u8 buffer size");
     }
-    let data = img.to_dtype(DType::F32)?.flatten_all()?.to_vec1::<f32>()?;
+    let data = img.contiguous()?.to_dtype(DType::F32)?.to_vec1::<f32>()?;
     let mut rgb = RgbImage::new(w as u32, h as u32);
     for y in 0..h {
         for x in 0..w {
@@ -159,37 +153,40 @@ impl NodeExecutor for LoadLoraNode {
             strength_clip,
             timestep_range,
         };
-        let updated = patcher.with_patch(patch.clone());
+        let updated = patcher.with_patch(patch);
         let mut out = HashMap::from([("model".into(), Value::Model(Arc::new(updated)))]);
         if let Some(te) = te_in {
-            let patched_te = if let Some(mte) =
-                te.as_any().and_then(|a| a.downcast_ref::<ManagedTe>())
-                && patch.strength_clip.abs() >= 1e-6
-            {
-                let mut patches = mte.patches.clone();
-                patches.push(patch);
-                let inner = mte.pool.get_or_load_te_with_patches(
-                    &mte.path,
-                    &mte.tok_dir,
-                    &patches,
-                    &mte.device,
-                    mte.dtype,
-                )?;
-                Arc::new(ManagedTe {
-                    pool: Arc::clone(&mte.pool),
-                    path: mte.path.clone(),
-                    tok_dir: mte.tok_dir.clone(),
-                    patches,
-                    dtype: mte.dtype,
-                    inner,
-                    device: mte.device.clone(),
-                }) as Arc<dyn TextEncoder>
-            } else {
-                te
-            };
-            out.insert("text_encoder".into(), Value::TextEncoder(patched_te));
+            out.insert("text_encoder".into(), Value::TextEncoder(te));
         }
         Ok(out)
+    }
+}
+
+#[cfg(feature = "cuda")]
+struct PooledNativeTe(super::native_nodes::LoadedNativeTe);
+
+#[cfg(feature = "cuda")]
+impl TextEncoder for PooledNativeTe {
+    fn name(&self) -> &str {
+        match &self.0 {
+            super::native_nodes::LoadedNativeTe::Qwen3(_) => "qwen3-native",
+            super::native_nodes::LoadedNativeTe::Qwen35(_) => "qwen3.5-native",
+        }
+    }
+
+    fn encode(&self, prompt: &ParsedPrompt, device: &Device) -> Result<Vec<ConditioningEntry>> {
+        match &self.0 {
+            super::native_nodes::LoadedNativeTe::Qwen3(m) => {
+                let te = m.read().unwrap_or_else(|e| e.into_inner());
+                let embeds = te.encode_text(&prompt.raw, device)?;
+                Ok(vec![ConditioningEntry::new(embeds)])
+            }
+            super::native_nodes::LoadedNativeTe::Qwen35(m) => {
+                let te = m.read().unwrap_or_else(|e| e.into_inner());
+                let (_ids, embeds) = te.encode_prompt_with_ids(&prompt.raw, device)?;
+                Ok(vec![ConditioningEntry::new(embeds)])
+            }
+        }
     }
 }
 
@@ -212,40 +209,98 @@ impl NodeExecutor for LoadTextEncoderNode {
         _inputs: &HashMap<String, Value>,
         params: &HashMap<String, serde_json::Value>,
     ) -> Result<HashMap<String, Value>> {
-        let name = params
-            .get("te_name")
-            .and_then(|v| v.as_str())
-            .unwrap_or("qwen_3_06b_base.safetensors");
-        let path = self.models_dir.join("text_encoders").join(name);
-        let arch = inspect_safetensors(&path, "text_encoders")
-            .map(|i| i.architecture)
-            .unwrap_or(ModelArchitecture::Qwen3TextEncoder);
-        let tok_dir = if arch == ModelArchitecture::Qwen35TextEncoder {
-            let local = self.models_dir.join("qwen35_tokenizer");
-            if local.exists() {
-                local
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (
+                params,
+                &self.models_dir,
+                &self.device,
+                self.dtype,
+                &self.pool,
+            );
+            bail!("LoadTextEncoder requires CUDA build (--features cuda)");
+        }
+        #[cfg(feature = "cuda")]
+        {
+            use anima_models::anima::AnimaTokenizer;
+            use anima_models::common::{Qwen3OutputMode, Qwen3PromptProfile};
+
+            let name = params
+                .get("te_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("qwen_3_06b_base.safetensors");
+            let path = self.models_dir.join("text_encoders").join(name);
+            let arch = inspect_safetensors(&path, "text_encoders")
+                .map(|i| i.architecture)
+                .unwrap_or(ModelArchitecture::Qwen3TextEncoder);
+            let tok_dir = if arch == ModelArchitecture::Qwen35TextEncoder {
+                let local = self.models_dir.join("qwen35_tokenizer");
+                if local.exists() {
+                    local
+                } else {
+                    PathBuf::from("/home/zkz098/ComfyUI/comfy/text_encoders/qwen35_tokenizer")
+                }
             } else {
-                PathBuf::from("/home/zkz098/ComfyUI/comfy/text_encoders/qwen35_tokenizer")
-            }
-        } else {
-            AnimaTokenizer::resolve_dir(Some(&self.models_dir))
-        };
-        let inner = self
-            .pool
-            .get_or_load_te(&path, &tok_dir, &self.device, self.dtype)?;
-        let te: Arc<dyn TextEncoder> = Arc::new(ManagedTe {
-            pool: Arc::clone(&self.pool),
-            path,
-            tok_dir,
-            patches: Vec::new(),
-            dtype: self.dtype,
-            inner,
-            device: self.device.clone(),
-        });
-        Ok(HashMap::from([(
-            "text_encoder".into(),
-            Value::TextEncoder(te),
-        )]))
+                AnimaTokenizer::resolve_dir(Some(&self.models_dir))
+            };
+            let (out_mode, profile) = match arch {
+                ModelArchitecture::Qwen34BTextEncoder => (
+                    Qwen3OutputMode::HiddenLayer(-2),
+                    Qwen3PromptProfile::ZImage { thinking: true },
+                ),
+                ModelArchitecture::Qwen3VLTextEncoder => (
+                    Qwen3OutputMode::MultiLayerConcat(vec![4, 8, 12, 16, 20, 24, 28, 32]),
+                    Qwen3PromptProfile::Flux3,
+                ),
+                _ => (
+                    Qwen3OutputMode::LastHiddenNormed,
+                    Qwen3PromptProfile::Qwen3VLInstruct,
+                ),
+            };
+            let loaded = self.pool.get_or_load_native_te(
+                &path,
+                &tok_dir,
+                out_mode,
+                profile,
+                &self.device,
+                self.dtype,
+            )?;
+            let te: Arc<dyn TextEncoder> = Arc::new(PooledNativeTe(loaded));
+            Ok(HashMap::from([(
+                "text_encoder".into(),
+                Value::TextEncoder(te),
+            )]))
+        }
+    }
+}
+
+#[cfg(feature = "cuda")]
+struct PooledNativeVae(Arc<dyn AutoEncoder>);
+
+#[cfg(feature = "cuda")]
+impl AutoEncoder for PooledNativeVae {
+    fn latent_channels(&self) -> usize {
+        self.0.latent_channels()
+    }
+
+    fn downscale_factor(&self) -> usize {
+        self.0.downscale_factor()
+    }
+
+    fn encode(&self, image: &Tensor, tiling: Option<anima_core::TilingConfig>) -> Result<Tensor> {
+        self.0.encode(image, tiling)
+    }
+
+    fn decode(&self, latent: &Tensor, tiling: Option<anima_core::TilingConfig>) -> Result<Tensor> {
+        self.0.decode(latent, tiling)
+    }
+
+    fn decode_rgb_u8(
+        &self,
+        latent: &Tensor,
+        tiling: Option<anima_core::TilingConfig>,
+    ) -> Result<(usize, usize, Vec<u8>)> {
+        self.0.decode_rgb_u8(latent, tiling)
     }
 }
 
@@ -268,18 +323,30 @@ impl NodeExecutor for LoadVaeNode {
         _inputs: &HashMap<String, Value>,
         params: &HashMap<String, serde_json::Value>,
     ) -> Result<HashMap<String, Value>> {
-        let name = params
-            .get("vae_name")
-            .and_then(|v| v.as_str())
-            .unwrap_or("qwen_image_vae.safetensors");
-        let path = self.models_dir.join("vae").join(name);
-        let inner = self.pool.get_or_load_vae(&path, &self.device, self.dtype)?;
-        let vae: Arc<dyn AutoEncoder> = Arc::new(ManagedVae {
-            pool: Arc::clone(&self.pool),
-            inner,
-            device: self.device.clone(),
-        });
-        Ok(HashMap::from([("vae".into(), Value::Vae(vae))]))
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (
+                params,
+                &self.models_dir,
+                &self.device,
+                self.dtype,
+                &self.pool,
+            );
+            bail!("LoadVAE requires CUDA build (--features cuda)");
+        }
+        #[cfg(feature = "cuda")]
+        {
+            let name = params
+                .get("vae_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("qwen_image_vae.safetensors");
+            let path = self.models_dir.join("vae").join(name);
+            let inner = self
+                .pool
+                .get_or_load_native_vae(&path, &self.device, self.dtype)?;
+            let vae: Arc<dyn AutoEncoder> = Arc::new(PooledNativeVae(inner));
+            Ok(HashMap::from([("vae".into(), Value::Vae(vae))]))
+        }
     }
 }
 
@@ -356,22 +423,9 @@ impl NodeExecutor for EmptyLatentImageNode {
 
 pub(super) struct KSamplerNode {
     pub(super) schema: NodeSchema,
-    pub(super) models_dir: PathBuf,
     pub(super) device: Device,
     pub(super) dtype: DType,
     pub(super) pool: Arc<ModelPool>,
-}
-
-impl KSamplerNode {
-    fn prepare_dit_and_sampler_opts(
-        &self,
-        dit_lock: &LoadedDit,
-        lw: usize,
-        lh: usize,
-        base_opts: &mut SamplerOptions,
-    ) -> Result<()> {
-        prepare_sampler_vram_options(&self.pool, dit_lock, &self.device, lw, lh, base_opts)
-    }
 }
 
 impl NodeExecutor for KSamplerNode {
@@ -385,299 +439,165 @@ impl NodeExecutor for KSamplerNode {
         inputs: &HashMap<String, Value>,
         params: &HashMap<String, serde_json::Value>,
     ) -> Result<HashMap<String, Value>> {
-        let model_handle = match inputs.get("model") {
-            Some(Value::Model(m)) => m,
-            _ => bail!("KSampler requires a Model input"),
-        };
-        let model_path = model_handle
-            .source_path()
-            .context("model handle has no source path")?;
-        let patches: &[LoraPatch] = model_handle
-            .as_any()
-            .downcast_ref::<ModelPatcher>()
-            .map(|p| p.patches.as_slice())
-            .unwrap_or(&[]);
-        let positive: &ConditioningEntry = match inputs.get("positive") {
-            Some(Value::Conditioning(c)) => {
-                c.first().context("positive conditioning list is empty")?
-            }
-            _ => bail!("KSampler requires a positive Conditioning input"),
-        };
-        let negative: Option<&ConditioningEntry> = match inputs.get("negative") {
-            Some(Value::Conditioning(c)) => c.first(),
-            _ => None,
-        };
-        let latent_in = match inputs.get("latent_image") {
-            Some(Value::Latent(l)) => l,
-            _ => bail!("KSampler requires a Latent input"),
-        };
-
-        let dims = latent_in.tensor.dims();
-        let (batch_size, lh, lw) = match dims.len() {
-            5 => (dims[0], dims[3], dims[4]),
-            4 => (dims[0], dims[2], dims[3]),
-            r => bail!("unexpected latent rank {r}"),
-        };
-
-        let dit_handle = self.pool.get_or_load_dit(
-            std::path::Path::new(model_path),
-            patches,
-            &self.device,
-            self.dtype,
-        )?;
-        let num_blocks = dit_handle.total_block_count();
-        let ds = latent_in.downscale_factor;
-        let pixel_w = lw * ds;
-        let pixel_h = lh * ds;
-
-        match &dit_handle {
-            LoadedDit::Moss(moss_lock) => {
-                self.pool.ensure_dit_ready(&dit_handle, &self.device)?;
-                return super::moss_node::execute_moss_ksampler(
-                    ctx,
-                    moss_lock,
-                    positive,
-                    negative,
-                    latent_in,
-                    params,
-                    batch_size,
-                    pixel_w,
-                    pixel_h,
-                    &self.device,
-                    self.dtype,
-                );
-            }
-            LoadedDit::Flux3(flux3_lock) => {
-                self.pool.ensure_dit_ready(&dit_handle, &self.device)?;
-                return super::flux3_node::execute_flux3_ksampler(
-                    ctx,
-                    flux3_lock,
-                    positive,
-                    negative,
-                    latent_in,
-                    params,
-                    batch_size,
-                    pixel_w,
-                    pixel_h,
-                    &self.device,
-                    self.dtype,
-                );
-            }
-            LoadedDit::ZImage(zimage_lock) => {
-                self.pool.ensure_dit_ready(&dit_handle, &self.device)?;
-                return super::zimage_node::execute_zimage_ksampler(
-                    ctx,
-                    zimage_lock,
-                    positive,
-                    negative,
-                    latent_in,
-                    params,
-                    batch_size,
-                    pixel_w,
-                    pixel_h,
-                    &self.device,
-                    self.dtype,
-                );
-            }
-            LoadedDit::Anima(_) => {}
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (ctx, inputs, params, &self.device, self.dtype, &self.pool);
+            bail!("KSampler requires CUDA build (--features cuda)");
         }
+        #[cfg(feature = "cuda")]
+        {
+            use std::str::FromStr;
 
-        let LoadedDit::Anima(dit_lock) = &dit_handle else {
-            unreachable!()
-        };
-        let latent_fmt = anima_models::common::Wan21LatentFormat::default();
-        let custom_teacache = anima_models::anima::lookup_teacache_coeffs(
-            &self.models_dir,
-            std::path::Path::new(model_path),
-        );
-        let mut base_opts =
-            parse_base_sampler_opts(params, pixel_w, pixel_h, num_blocks, custom_teacache);
-        self.prepare_dit_and_sampler_opts(&dit_handle, lw, lh, &mut base_opts)?;
-        let dit_guard = dit_lock.read().unwrap_or_else(|e| e.into_inner());
-        let dit = &*dit_guard;
-        let use_init = base_opts.denoise < 1.0 - 1e-6 || latent_in.noise_mask.is_some();
+            use anima_models::common::SchedulerKind;
+            use anima_models::common::native::{
+                NativeSamplerKind, NativeSamplerOptions, native_cfg_blend,
+                native_integrate_flow_matching, prepare_native_flow_init,
+            };
 
-        // Offload CPU RGB conversion to a bounded worker thread so preview
-        // generation never stalls the GPU sampling loop (drops stale frames) and
-        // pass raw RGB8 directly to UI without JPEG/Base64 encode/decode overhead.
-        let (preview_tx, preview_rx) = std::sync::mpsc::sync_channel::<Tensor>(1);
-        let (result_tx, result_rx) = std::sync::mpsc::channel::<(usize, usize, Arc<Vec<u8>>)>();
-        let preview_worker = std::thread::spawn(move || {
-            while let Ok(rgb_t) = preview_rx.recv() {
-                if let Ok(rgb) = tensor_to_rgb_image(&rgb_t) {
-                    let (w, h) = (rgb.width() as usize, rgb.height() as usize);
-                    let _ = result_tx.send((w, h, Arc::new(rgb.into_raw())));
+            use super::native_nodes::{
+                LoadedNativeDit, execute_native_flux3_ksampler, execute_native_moss_ksampler,
+                execute_native_zimage_ksampler,
+            };
+
+            let model_handle = match inputs.get("model") {
+                Some(Value::Model(m)) => m,
+                _ => bail!("KSampler requires a Model input"),
+            };
+            let model_path = model_handle
+                .source_path()
+                .context("model handle has no source path")?;
+            let positive: &ConditioningEntry = match inputs.get("positive") {
+                Some(Value::Conditioning(c)) => {
+                    c.first().context("positive conditioning list is empty")?
                 }
-            }
-        });
+                _ => bail!("KSampler requires a positive Conditioning input"),
+            };
+            let negative: Option<&ConditioningEntry> = match inputs.get("negative") {
+                Some(Value::Conditioning(c)) => c.first(),
+                _ => None,
+            };
+            let latent_in = match inputs.get("latent_image") {
+                Some(Value::Latent(l)) => l,
+                _ => bail!("KSampler requires a Latent input"),
+            };
 
-        let mut batch_outputs = Vec::with_capacity(batch_size);
-        for b in 0..batch_size {
-            if ctx.is_cancelled() {
-                break;
-            }
-            let opts = build_item_sampler_opts(&base_opts, latent_in, b, use_init)?;
-            let sample = sample_flow_matching(
-                dit,
-                positive,
-                negative,
-                &opts,
+            let dims = latent_in.tensor.dims();
+            let (lh, lw) = match dims.len() {
+                5 => (dims[3], dims[4]),
+                4 => (dims[2], dims[3]),
+                r => bail!("unexpected latent rank {r}"),
+            };
+            let ds = latent_in.downscale_factor;
+            let width = lw * ds;
+            let height = lh * ds;
+            let steps = params.get("steps").and_then(|v| v.as_u64()).unwrap_or(24) as usize;
+            let cfg = params.get("cfg").and_then(|v| v.as_f64()).unwrap_or(4.5) as f32;
+            let shift = params.get("shift").and_then(|v| v.as_f64()).unwrap_or(3.0) as f32;
+            let seed = params.get("seed").and_then(|v| v.as_u64()).unwrap_or(42);
+            let denoise = params
+                .get("denoise")
+                .and_then(|v| v.as_f64())
+                .unwrap_or(1.0)
+                .clamp(0.0, 1.0) as f32;
+            let sampler = match params
+                .get("sampler_name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("dpmpp_2m")
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "euler" | "euler_a" | "euler_ancestral" => NativeSamplerKind::Euler,
+                "heun" => NativeSamplerKind::Heun,
+                _ => NativeSamplerKind::DpmPlusPlus2M,
+            };
+            let scheduler = params
+                .get("scheduler")
+                .and_then(|v| v.as_str())
+                .and_then(|s| SchedulerKind::from_str(s).ok())
+                .unwrap_or_default();
+            let opts = NativeSamplerOptions {
+                width,
+                height,
+                steps: steps.max(1),
+                cfg,
+                shift,
+                seed,
+                sampler,
+                scheduler,
+                denoise,
+                init_latent: (denoise < 1.0 - 1e-6).then(|| latent_in.tensor.clone()),
+                noise_mask: latent_in.noise_mask.clone(),
+                ..Default::default()
+            };
+
+            let dit = self.pool.get_or_load_native_dit(
+                std::path::Path::new(model_path),
                 &self.device,
                 self.dtype,
-                |step, total, it_per_sec, x| {
-                    ctx.emit_event(ServerEvent::StepProgress {
-                        job_id: ctx.job_id.to_string(),
-                        node_id: ctx.node_id.to_string(),
-                        step,
-                        total_steps: total,
-                        it_per_sec,
-                    });
-                    drain_preview_events(ctx, &result_rx);
-                    if (step % 2 == 0 || step == total)
-                        && let Ok(rgb_t) = latent_fmt.latent_to_rgb_preview(x)
-                    {
-                        let _ = preview_tx.try_send(rgb_t);
-                    }
-                    !ctx.is_cancelled()
-                },
-            );
-            match sample {
-                Ok(t) => batch_outputs.push(t),
-                Err(err) => {
-                    drop(preview_tx);
-                    let _ = preview_worker.join();
-                    drain_preview_events(ctx, &result_rx);
-                    return Err(err);
+            )?;
+            let out_latent = match &dit {
+                LoadedNativeDit::ZImage(m) => {
+                    execute_native_zimage_ksampler(m, positive, negative, &opts, &self.device)?
                 }
-            }
+                LoadedNativeDit::Flux3(m) => {
+                    execute_native_flux3_ksampler(m, positive, negative, &opts, &self.device)?
+                }
+                LoadedNativeDit::Moss(m) => {
+                    execute_native_moss_ksampler(m, positive, negative, &opts, &self.device)?
+                }
+                LoadedNativeDit::Anima(m) => {
+                    let guard = m.read().unwrap_or_else(|e| e.into_inner());
+                    let (sigmas, x_init, blend, done) =
+                        prepare_native_flow_init(16, lh, lw, &opts, &self.device)?;
+                    if done {
+                        LatentTensor::new(x_init, 16, 8)
+                    } else {
+                        let pos_ctx = positive
+                            .embeds
+                            .to_device(&self.device)?
+                            .to_dtype(DType::BF16)?;
+                        let neg_ctx = negative
+                            .map(|n| n.embeds.to_device(&self.device)?.to_dtype(DType::BF16))
+                            .transpose()?;
+                        let use_cfg = neg_ctx.is_some() && (opts.cfg - 1.0).abs() > 1e-4;
+                        let sampled = native_integrate_flow_matching(
+                            x_init,
+                            &sigmas,
+                            opts.sampler,
+                            blend.as_ref(),
+                            |x_cur, sigma_val, _| {
+                                let x5 = x_cur.to_dtype(DType::BF16)?.unsqueeze(2)?;
+                                let v_pos = guard
+                                    .forward_video(&x5, &[sigma_val], &pos_ctx, None)?
+                                    .squeeze(2)?;
+                                if use_cfg && let Some(neg_c) = &neg_ctx {
+                                    let v_neg = guard
+                                        .forward_video(&x5, &[sigma_val], neg_c, None)?
+                                        .squeeze(2)?;
+                                    return native_cfg_blend(&v_pos, &v_neg, opts.cfg);
+                                }
+                                Ok(v_pos.to_dtype(DType::F32)?)
+                            },
+                            |step, total, it_per_sec, _| {
+                                ctx.emit_event(ServerEvent::StepProgress {
+                                    job_id: ctx.job_id.to_string(),
+                                    node_id: ctx.node_id.to_string(),
+                                    step,
+                                    total_steps: total,
+                                    it_per_sec,
+                                });
+                                !ctx.is_cancelled()
+                            },
+                        )?;
+                        LatentTensor::new(sampled.unsqueeze(2)?, 16, 8)
+                    }
+                }
+            };
+            Ok(HashMap::from([(
+                "latent".into(),
+                Value::Latent(Arc::new(out_latent)),
+            )]))
         }
-        drop(preview_tx);
-        let _ = preview_worker.join();
-        drain_preview_events(ctx, &result_rx);
-        if batch_outputs.is_empty() {
-            bail!("sampling cancelled before producing any latent");
-        }
-        let sampled = if batch_outputs.len() == 1 {
-            batch_outputs.remove(0)
-        } else {
-            let refs: Vec<&Tensor> = batch_outputs.iter().collect();
-            Tensor::cat(&refs, 0)?
-        };
-
-        Ok(HashMap::from([(
-            "latent".into(),
-            Value::Latent(Arc::new(LatentTensor::new(sampled, 16, 8))),
-        )]))
-    }
-}
-
-fn parse_base_sampler_opts(
-    params: &HashMap<String, serde_json::Value>,
-    width: usize,
-    height: usize,
-    num_blocks: usize,
-    custom_teacache_coeffs: Option<[f32; 5]>,
-) -> SamplerOptions {
-    let steps = params.get("steps").and_then(|v| v.as_u64()).unwrap_or(24) as usize;
-    let cfg = params.get("cfg").and_then(|v| v.as_f64()).unwrap_or(4.5) as f32;
-    let shift = params.get("shift").and_then(|v| v.as_f64()).unwrap_or(3.0) as f32;
-    let seed = params.get("seed").and_then(|v| v.as_u64()).unwrap_or(42);
-    let denoise = params
-        .get("denoise")
-        .and_then(|v| v.as_f64())
-        .unwrap_or(1.0)
-        .clamp(0.0, 1.0) as f32;
-    let sampler = params
-        .get("sampler_name")
-        .and_then(|v| v.as_str())
-        .and_then(|s| SamplerKind::from_str(s).ok())
-        .unwrap_or(SamplerKind::DpmPlusPlus2M);
-    let scheduler = params
-        .get("scheduler")
-        .and_then(|v| v.as_str())
-        .and_then(|s| anima_models::common::SchedulerKind::from_str(s).ok())
-        .unwrap_or_default();
-    let use_cuda_graph = params
-        .get("use_cuda_graph")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
-    let cfg_end_percent = params
-        .get("cfg_end_percent")
-        .and_then(|v| v.as_f64())
-        .unwrap_or(1.0) as f32;
-    let fbcache_threshold = params
-        .get("fbcache_threshold")
-        .and_then(|v| v.as_f64())
-        .unwrap_or(0.0) as f32;
-    let fbcache = (fbcache_threshold > 0.0).then(|| FBCacheConfig::new(fbcache_threshold));
-    let teacache_threshold = params
-        .get("teacache_threshold")
-        .and_then(|v| v.as_f64())
-        .unwrap_or(0.0) as f32;
-    let teacache = (teacache_threshold > 0.0).then(|| match custom_teacache_coeffs {
-        Some(coeffs) => TeaCacheConfig::with_coefficients(teacache_threshold, coeffs),
-        None => TeaCacheConfig::for_num_blocks(teacache_threshold, num_blocks),
-    });
-    SamplerOptions {
-        width,
-        height,
-        steps: steps.max(1),
-        cfg,
-        shift,
-        seed,
-        sampler,
-        scheduler,
-        batched_cfg: true,
-        use_cuda_graph,
-        cfg_start_percent: 0.0,
-        cfg_end_percent,
-        fbcache,
-        teacache,
-        denoise,
-        init_latent: None,
-        noise_mask: None,
-    }
-}
-
-fn build_item_sampler_opts(
-    base_opts: &SamplerOptions,
-    latent_in: &LatentTensor,
-    batch_idx: usize,
-    use_init: bool,
-) -> Result<SamplerOptions> {
-    let mut opts = base_opts.clone();
-    opts.seed = base_opts.seed.wrapping_add(batch_idx as u64);
-    if use_init {
-        let item = latent_in.tensor.narrow(0, batch_idx, 1)?;
-        opts.init_latent = Some(if item.rank() == 4 {
-            item.unsqueeze(2)?
-        } else {
-            item
-        });
-    }
-    if let Some(mask) = &latent_in.noise_mask {
-        let idx = if mask.dims()[0] > batch_idx {
-            batch_idx
-        } else {
-            0
-        };
-        opts.noise_mask = Some(mask.narrow(0, idx, 1)?);
-    }
-    Ok(opts)
-}
-
-pub(super) fn drain_preview_events(
-    ctx: &ExecutionContext<'_>,
-    result_rx: &std::sync::mpsc::Receiver<(usize, usize, Arc<Vec<u8>>)>,
-) {
-    while let Ok((width, height, rgb)) = result_rx.try_recv() {
-        ctx.emit_event(ServerEvent::ImagePreviewRaw {
-            job_id: ctx.job_id.to_string(),
-            node_id: ctx.node_id.to_string(),
-            width,
-            height,
-            rgb,
-        });
     }
 }
 
@@ -718,19 +638,23 @@ impl NodeExecutor for VaeDecodeNode {
         let tiling = resolve_vae_tiling(&self.pool, lw, lh, tiled);
 
         let latent_fmt = anima_models::common::Wan21LatentFormat::default();
-        let unscaled = latent_fmt.process_out(&latent.tensor)?;
+        let unscaled = if latent.channels == 16 {
+            latent_fmt.process_out(&latent.tensor)?
+        } else {
+            latent.tensor.clone()
+        };
         let batch = dims[0];
         let mut all_bytes = Vec::new();
         let mut out_w = 0usize;
         let mut out_h = 0usize;
         for b in 0..batch {
-            let item = unscaled.narrow(0, b, 1)?;
+            let item = unscaled.narrow(0, b, 1)?.contiguous()?;
             let (w, h, rgb_bytes) = AutoEncoder::decode_rgb_u8(vae.as_ref(), &item, tiling)?;
             out_w = w;
             out_h = h;
             all_bytes.extend_from_slice(&rgb_bytes);
         }
-        let image = Tensor::from_vec(all_bytes, (batch, out_h, out_w, 3), &Device::Cpu)?;
+        let image = Tensor::from_slice(&all_bytes, (batch, out_h, out_w, 3), &Device::Cpu)?;
         let _ = anima_models::cuda_mempool_trim(0);
         Ok(HashMap::from([(
             "image".into(),

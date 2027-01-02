@@ -1,4 +1,5 @@
-use candle_core::{DType, Device, Result, Tensor};
+use anima_tensor::{DType, Tensor};
+use anyhow::{Result, bail};
 
 /// Wan2.1 / Qwen-Image 16-channel latent format matching
 /// `/home/zkz098/ComfyUI/comfy/latent_formats.py`.
@@ -11,6 +12,63 @@ impl Default for Wan21LatentFormat {
     fn default() -> Self {
         Self { scale_factor: 1.0 }
     }
+}
+
+fn transform_per_channel(
+    latent: &Tensor,
+    channels: usize,
+    f: impl Fn(usize, f32) -> f32,
+) -> Result<Tensor> {
+    let orig_dtype = latent.dtype();
+    let dev = latent.device();
+    let dims = latent.dims().to_vec();
+    let (batch, c, inner) = match dims.as_slice() {
+        [b, c, t, h, w] => (*b, *c, *t * *h * *w),
+        [b, c, h, w] => (*b, *c, *h * *w),
+        other => bail!("expected rank 4 or 5 latent, got {other:?}"),
+    };
+    if c != channels {
+        bail!("expected {channels} latent channels, got {c}");
+    }
+    let mut vals = latent
+        .contiguous()?
+        .to_dtype(DType::F32)?
+        .to_vec1::<f32>()?;
+    for bi in 0..batch {
+        for ci in 0..c {
+            let start = (bi * c + ci) * inner;
+            for v in &mut vals[start..start + inner] {
+                *v = f(ci, *v);
+            }
+        }
+    }
+    Ok(Tensor::from_slice(&vals, dims.as_slice(), &dev)?.to_dtype(orig_dtype)?)
+}
+
+fn project_chw_rgb(
+    chw: &[f32],
+    channels: usize,
+    h: usize,
+    w: usize,
+    factors: &[[f32; 3]],
+    bias: [f32; 3],
+) -> Vec<f32> {
+    let hw = h * w;
+    let mut out = vec![0.0f32; hw * 3];
+    for p in 0..hw {
+        let (mut r, mut g, mut b) = (bias[0], bias[1], bias[2]);
+        for (c, fac) in factors.iter().enumerate().take(channels) {
+            let v = chw[c * hw + p];
+            r += v * fac[0];
+            g += v * fac[1];
+            b += v * fac[2];
+        }
+        let base = p * 3;
+        out[base] = r.clamp(0.0, 1.0);
+        out[base + 1] = g.clamp(0.0, 1.0);
+        out[base + 2] = b.clamp(0.0, 1.0);
+    }
+    out
 }
 
 impl Wan21LatentFormat {
@@ -49,57 +107,42 @@ impl Wan21LatentFormat {
 
     pub const RGB_FACTORS_BIAS: [f32; 3] = [-0.1835, -0.0868, -0.3360];
 
-    fn stats_tensors(
-        &self,
-        device: &Device,
-        dtype: DType,
-        rank: usize,
-    ) -> Result<(Tensor, Tensor)> {
-        let shape: Vec<usize> = match rank {
-            5 => vec![1, Self::LATENT_CHANNELS, 1, 1, 1],
-            _ => vec![1, Self::LATENT_CHANNELS, 1, 1],
-        };
-        let mean =
-            Tensor::from_slice(&Self::LATENTS_MEAN, shape.as_slice(), device)?.to_dtype(dtype)?;
-        let std =
-            Tensor::from_slice(&Self::LATENTS_STD, shape.as_slice(), device)?.to_dtype(dtype)?;
-        Ok((mean, std))
-    }
-
     pub fn process_in(&self, latent: &Tensor) -> Result<Tensor> {
-        let (mean, std) = self.stats_tensors(latent.device(), latent.dtype(), latent.rank())?;
-        let shifted = latent.broadcast_sub(&mean)?;
-        let scaled = (shifted * (self.scale_factor as f64))?;
-        scaled.broadcast_div(&std)
+        let sf = self.scale_factor;
+        transform_per_channel(latent, Self::LATENT_CHANNELS, |c, v| {
+            (v - Self::LATENTS_MEAN[c]) * sf / Self::LATENTS_STD[c]
+        })
     }
 
     pub fn process_out(&self, latent: &Tensor) -> Result<Tensor> {
-        let (mean, std) = self.stats_tensors(latent.device(), latent.dtype(), latent.rank())?;
-        let scaled = latent.broadcast_mul(&std)?;
-        let unscaled = (scaled / (self.scale_factor as f64))?;
-        unscaled.broadcast_add(&mean)
+        let sf = self.scale_factor;
+        transform_per_channel(latent, Self::LATENT_CHANNELS, |c, v| {
+            v * Self::LATENTS_STD[c] / sf + Self::LATENTS_MEAN[c]
+        })
     }
 
     /// Fast linear projection from a `[16, H, W]` latent frame to `[H, W, 3]` RGB in `[0, 1]`.
     pub fn latent_to_rgb_preview(&self, latent: &Tensor) -> Result<Tensor> {
         let l = match latent.rank() {
-            5 => latent.squeeze(0)?.squeeze(1)?, // [1, C, 1, H, W] -> [C, H, W]
-            4 => latent.squeeze(0)?,             // [1, C, H, W] -> [C, H, W]
+            5 => latent.squeeze(0)?.squeeze(1)?,
+            4 => latent.squeeze(0)?,
             3 => latent.clone(),
-            r => candle_core::bail!("expected latent rank 3, 4, or 5 for preview, got {r}"),
+            r => bail!("expected latent rank 3, 4, or 5 for preview, got {r}"),
         };
         let (c, h, w) = l.dims3()?;
         if c != Self::LATENT_CHANNELS {
-            candle_core::bail!("expected 16 latent channels, got {c}");
+            bail!("expected 16 latent channels, got {c}");
         }
-
-        let flat = l.to_dtype(DType::F32)?.reshape((c, h * w))?.t()?; // [H*W, 16]
-        let weights_flat: Vec<f32> = Self::RGB_FACTORS.iter().flat_map(|r| *r).collect();
-        let factors = Tensor::from_slice(&weights_flat, (16, 3), l.device())?;
-        let bias = Tensor::from_slice(&Self::RGB_FACTORS_BIAS, (1, 3), l.device())?;
-        let rgb = flat.matmul(&factors)?.broadcast_add(&bias)?;
-        let rgb = rgb.reshape((h, w, 3))?;
-        rgb.clamp(0.0f32, 1.0f32)
+        let chw = l.contiguous()?.to_dtype(DType::F32)?.to_vec1::<f32>()?;
+        let rgb = project_chw_rgb(
+            &chw,
+            Self::LATENT_CHANNELS,
+            h,
+            w,
+            &Self::RGB_FACTORS,
+            Self::RGB_FACTORS_BIAS,
+        );
+        Ok(Tensor::from_slice(&rgb, (h, w, 3), &l.device())?)
     }
 }
 
@@ -153,29 +196,39 @@ impl Flux2LatentFormat {
     /// Fast linear projection from `[B, 128, H, W]` or `[128, H, W]` to `[2*H, 2*W, 3]` RGB in `[0, 1]`.
     pub fn latent_to_rgb_preview(&self, latent: &Tensor) -> Result<Tensor> {
         let l = match latent.rank() {
-            4 => latent.narrow(0, 0, 1)?,
+            4 => latent.narrow(0, 0, 1)?.contiguous()?,
             3 => latent.unsqueeze(0)?,
-            r => candle_core::bail!("expected Flux2 latent rank 3 or 4 for preview, got {r}"),
+            r => bail!("expected Flux2 latent rank 3 or 4 for preview, got {r}"),
         };
-        let (b, c, h, w) = l.dims4()?;
+        let (_b, c, h, w) = l.dims4()?;
         if c != Self::LATENT_CHANNELS {
-            candle_core::bail!("expected 128 Flux2 latent channels, got {c}");
+            bail!("expected 128 Flux2 latent channels, got {c}");
         }
-        // Unpatchify: [B, 32, 2, 2, H, W] -> permute(0,1,4,2,5,3) -> [B, 32, 2*H, 2*W]
-        let un = l
-            .reshape((b, Self::BASE_CHANNELS, 2, 2, h, w))?
-            .permute([0, 1, 4, 2, 5, 3])?
-            .contiguous()?
-            .reshape((Self::BASE_CHANNELS, h * 2, w * 2))?;
-        let flat = un
-            .to_dtype(DType::F32)?
-            .reshape((Self::BASE_CHANNELS, h * 2 * w * 2))?
-            .t()?;
-        let weights_flat: Vec<f32> = Self::RGB_FACTORS.iter().flat_map(|r| *r).collect();
-        let factors = Tensor::from_slice(&weights_flat, (Self::BASE_CHANNELS, 3), l.device())?;
-        let bias = Tensor::from_slice(&Self::RGB_FACTORS_BIAS, (1, 3), l.device())?;
-        let rgb = flat.matmul(&factors)?.broadcast_add(&bias)?;
-        rgb.reshape((h * 2, w * 2, 3))?.clamp(0.0f32, 1.0f32)
+        let raw = l.contiguous()?.to_dtype(DType::F32)?.to_vec1::<f32>()?;
+        let (h2, w2) = (h * 2, w * 2);
+        let mut un = vec![0.0f32; Self::BASE_CHANNELS * h2 * w2];
+        for bc in 0..Self::BASE_CHANNELS {
+            for dy in 0..2 {
+                for dx in 0..2 {
+                    let src_c = (bc * 2 + dy) * 2 + dx;
+                    for y in 0..h {
+                        for x in 0..w {
+                            let val = raw[(src_c * h + y) * w + x];
+                            un[(bc * h2 + y * 2 + dy) * w2 + (x * 2 + dx)] = val;
+                        }
+                    }
+                }
+            }
+        }
+        let rgb = project_chw_rgb(
+            &un,
+            Self::BASE_CHANNELS,
+            h2,
+            w2,
+            &Self::RGB_FACTORS,
+            Self::RGB_FACTORS_BIAS,
+        );
+        Ok(Tensor::from_slice(&rgb, (h2, w2, 3), &l.device())?)
     }
 }
 
@@ -213,12 +266,16 @@ impl Flux1LatentFormat {
 
     /// `(latent - shift) * scale`
     pub fn process_in(&self, latent: &Tensor) -> Result<Tensor> {
-        (latent - Self::SHIFT_FACTOR as f64)? * Self::SCALE_FACTOR as f64
+        let shift = Self::SHIFT_FACTOR;
+        let scale = Self::SCALE_FACTOR;
+        transform_per_channel(latent, Self::LATENT_CHANNELS, |_, v| (v - shift) * scale)
     }
 
     /// `latent / scale + shift`
     pub fn process_out(&self, latent: &Tensor) -> Result<Tensor> {
-        (latent / Self::SCALE_FACTOR as f64)? + Self::SHIFT_FACTOR as f64
+        let shift = Self::SHIFT_FACTOR;
+        let scale = Self::SCALE_FACTOR;
+        transform_per_channel(latent, Self::LATENT_CHANNELS, |_, v| v / scale + shift)
     }
 
     /// Fast linear projection from `[B, 16, H, W]` or `[16, H, W]` to `[H, W, 3]` RGB in `[0, 1]`.
@@ -226,40 +283,58 @@ impl Flux1LatentFormat {
         let l = match latent.rank() {
             4 => latent.narrow(0, 0, 1)?.squeeze(0)?,
             3 => latent.clone(),
-            r => candle_core::bail!("expected Flux1 latent rank 3 or 4 for preview, got {r}"),
+            r => bail!("expected Flux1 latent rank 3 or 4 for preview, got {r}"),
         };
         let (c, h, w) = l.dims3()?;
         if c != Self::LATENT_CHANNELS {
-            candle_core::bail!("expected 16 Flux1 latent channels, got {c}");
+            bail!("expected 16 Flux1 latent channels, got {c}");
         }
-        let flat = l.to_dtype(DType::F32)?.reshape((c, h * w))?.t()?;
-        let weights_flat: Vec<f32> = Self::RGB_FACTORS.iter().flat_map(|r| *r).collect();
-        let factors = Tensor::from_slice(&weights_flat, (Self::LATENT_CHANNELS, 3), l.device())?;
-        let bias = Tensor::from_slice(&Self::RGB_FACTORS_BIAS, (1, 3), l.device())?;
-        let rgb = flat.matmul(&factors)?.broadcast_add(&bias)?;
-        rgb.reshape((h, w, 3))?.clamp(0.0f32, 1.0f32)
+        let chw = l.contiguous()?.to_dtype(DType::F32)?.to_vec1::<f32>()?;
+        let rgb = project_chw_rgb(
+            &chw,
+            Self::LATENT_CHANNELS,
+            h,
+            w,
+            &Self::RGB_FACTORS,
+            Self::RGB_FACTORS_BIAS,
+        );
+        Ok(Tensor::from_slice(&rgb, (h, w, 3), &l.device())?)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anima_tensor::Device;
 
     #[test]
-    fn flux1_latent_format_roundtrip_and_preview() -> Result<()> {
+    fn wan21_and_flux1_latent_roundtrip_and_preview() -> Result<()> {
         let dev = Device::Cpu;
-        let fmt = Flux1LatentFormat;
-        let raw = Tensor::from_vec(
-            (0..16 * 4 * 4).map(|i| (i as f32) * 0.01 - 1.0).collect(),
-            (1, 16, 4, 4),
-            &dev,
-        )?;
-        let z = fmt.process_in(&raw)?;
-        let back = fmt.process_out(&z)?;
-        let max_err = (&raw - &back)?.abs()?.max_all()?.to_scalar::<f32>()?;
-        assert!(max_err < 1e-5, "max_err={max_err}");
-        let rgb = fmt.latent_to_rgb_preview(&z)?;
-        assert_eq!(rgb.dims(), &[4, 4, 3]);
+        let data: Vec<f32> = (0..16 * 4 * 4).map(|i| (i as f32) * 0.01 - 1.0).collect();
+
+        let wfmt = Wan21LatentFormat::default();
+        let wraw = Tensor::from_slice(&data, (1, 16, 1, 4, 4), &dev)?;
+        let wz = wfmt.process_in(&wraw)?;
+        let wback = wfmt.process_out(&wz)?.to_vec1::<f32>()?;
+        let werr = data
+            .iter()
+            .zip(&wback)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(werr < 1e-5, "wan21 max_err={werr}");
+        assert_eq!(wfmt.latent_to_rgb_preview(&wz)?.dims(), &[4, 4, 3]);
+
+        let ffmt = Flux1LatentFormat;
+        let fraw = Tensor::from_slice(&data, (1, 16, 4, 4), &dev)?;
+        let fz = ffmt.process_in(&fraw)?;
+        let fback = ffmt.process_out(&fz)?.to_vec1::<f32>()?;
+        let ferr = data
+            .iter()
+            .zip(&fback)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(ferr < 1e-5, "flux1 max_err={ferr}");
+        assert_eq!(ffmt.latent_to_rgb_preview(&fz)?.dims(), &[4, 4, 3]);
         Ok(())
     }
 }
