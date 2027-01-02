@@ -23,7 +23,7 @@ impl NeuralUpscaleNode {
             id: "anima.NeuralUpscale".into(),
             display_name: "Neural Upscale".into(),
             category: "image".into(),
-            description: "Super-resolve an RGB image with Real-ESRGAN (RRDBNet / SRVGGNetCompact) tiled inference.".into(),
+            description: "Super-resolve an RGB image with Real-ESRGAN / SRVGG / SPAN / PLKSR / RealPLKSR / SwinIR tiled inference.".into(),
             inputs: vec![
                 PortSchema {
                     name: "image".into(),

@@ -200,6 +200,50 @@ fn detect_moss_meta(shapes: &HashMap<&str, &[usize]>) -> Option<MossModelMeta> {
     })
 }
 
+fn is_upscaler_arch(shapes: &HashMap<&str, &[usize]>) -> bool {
+    let has_key = |k: &str| shapes.contains_key(k);
+    // Real-ESRGAN RRDBNet
+    if has_key("conv_first.weight") && has_key("body.0.rdb1.conv1.weight") {
+        return true;
+    }
+    // Legacy ESRGAN
+    if has_key("model.0.weight") && has_key("model.1.sub.0.RDB1.conv1.0.weight") {
+        return true;
+    }
+    // SRVGGNetCompact
+    if has_key("body.0.weight")
+        && has_key("body.1.weight")
+        && shapes
+            .get("body.0.weight")
+            .is_some_and(|s| s.len() == 4 && s[1] == 3)
+    {
+        return true;
+    }
+    // SPAN
+    if has_key("conv_1.sk.weight")
+        && has_key("block_1.c1_r.sk.weight")
+        && has_key("conv_cat.weight")
+        && has_key("upsampler.0.weight")
+    {
+        return true;
+    }
+    // PLKSR / RealPLKSR
+    let has_plk_lk = has_key("feats.1.lk.conv.weight")
+        || has_key("feats.1.lk.convs.0.weight")
+        || has_key("feats.1.lk.mn_conv.weight");
+    let has_plk_mixer =
+        has_key("feats.1.channe_mixer.0.weight") || has_key("feats.1.channel_mixer.0.weight");
+    if has_key("feats.0.weight") && has_key("feats.1.refine.weight") && has_plk_lk && has_plk_mixer
+    {
+        return true;
+    }
+    // SwinIR
+    let has_swin_first = has_key("conv_first.weight") || has_key("conv_first.1.weight");
+    has_swin_first
+        && has_key("layers.0.residual_group.blocks.0.norm1.weight")
+        && has_key("layers.0.residual_group.blocks.0.attn.relative_position_index")
+}
+
 fn detect_architecture(
     shapes: &HashMap<&str, &[usize]>,
     metadata: &safetensors::tensor::Metadata,
@@ -318,16 +362,8 @@ fn detect_architecture(
         return (ModelArchitecture::Lora, None, None);
     }
 
-    // 8. Neural Upscaler (Real-ESRGAN RRDBNet / legacy ESRGAN / SRVGGNetCompact)
-    if (shapes.contains_key("conv_first.weight") && shapes.contains_key("body.0.rdb1.conv1.weight"))
-        || (shapes.contains_key("model.0.weight")
-            && shapes.contains_key("model.1.sub.0.RDB1.conv1.0.weight"))
-        || (shapes.contains_key("body.0.weight")
-            && shapes.contains_key("body.1.weight")
-            && shapes
-                .get("body.0.weight")
-                .is_some_and(|s| s.len() == 4 && s[1] == 3))
-    {
+    // 8. Neural Upscaler (RRDBNet / legacy ESRGAN / SRVGGNetCompact / SPAN / PLKSR / RealPLKSR / SwinIR)
+    if is_upscaler_arch(shapes) {
         return (ModelArchitecture::Upscaler, None, None);
     }
 
@@ -381,6 +417,65 @@ mod tests {
     use std::path::Path;
 
     use super::*;
+
+    #[test]
+    fn is_upscaler_arch_detects_all_supported_layouts() {
+        let check = |keys: &[(&str, &[usize])]| -> bool {
+            let mut m: HashMap<&str, &[usize]> = HashMap::new();
+            for &(k, s) in keys {
+                m.insert(k, s);
+            }
+            is_upscaler_arch(&m)
+        };
+
+        // RRDBNet
+        assert!(check(&[
+            ("conv_first.weight", &[64, 3, 3, 3]),
+            ("body.0.rdb1.conv1.weight", &[32, 64, 3, 3]),
+        ]));
+        // Legacy ESRGAN
+        assert!(check(&[
+            ("model.0.weight", &[64, 3, 3, 3]),
+            ("model.1.sub.0.RDB1.conv1.0.weight", &[32, 64, 3, 3]),
+        ]));
+        // SRVGGNetCompact
+        assert!(check(&[
+            ("body.0.weight", &[64, 3, 3, 3]),
+            ("body.1.weight", &[64]),
+        ]));
+        // SPAN
+        assert!(check(&[
+            ("conv_1.sk.weight", &[48, 3, 1, 1]),
+            ("block_1.c1_r.sk.weight", &[48, 48, 1, 1]),
+            ("conv_cat.weight", &[48, 192, 1, 1]),
+            ("upsampler.0.weight", &[48, 48, 3, 3]),
+        ]));
+        // PLKSR
+        assert!(check(&[
+            ("feats.0.weight", &[64, 3, 3, 3]),
+            ("feats.1.channe_mixer.0.weight", &[128, 64, 3, 3]),
+            ("feats.1.lk.conv.weight", &[16, 16, 17, 17]),
+            ("feats.1.refine.weight", &[64, 64, 1, 1]),
+        ]));
+        // RealPLKSR
+        assert!(check(&[
+            ("feats.0.weight", &[64, 3, 3, 3]),
+            ("feats.1.channel_mixer.0.weight", &[128, 64, 3, 3]),
+            ("feats.1.lk.conv.weight", &[16, 16, 17, 17]),
+            ("feats.1.refine.weight", &[64, 64, 1, 1]),
+        ]));
+        // SwinIR
+        assert!(check(&[
+            ("conv_first.weight", &[60, 3, 3, 3]),
+            ("layers.0.residual_group.blocks.0.norm1.weight", &[60]),
+            (
+                "layers.0.residual_group.blocks.0.attn.relative_position_index",
+                &[64, 64],
+            ),
+        ]));
+        // Non-upscaler rejected
+        assert!(!check(&[("random.weight", &[10, 10])]));
+    }
 
     #[test]
     fn inspect_real_moss_dit_and_flux2_vae() -> Result<()> {
