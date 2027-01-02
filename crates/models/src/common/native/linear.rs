@@ -39,6 +39,22 @@ impl NativeLinearLayer {
         Ok(Self::Dense(lin))
     }
 
+    pub fn load_with_quant(
+        vb: &VarPrefix,
+        in_dim: usize,
+        out_dim: usize,
+        with_bias: bool,
+        quant: Option<&std::collections::HashMap<String, NativeLinearLayer>>,
+        full_key: &str,
+    ) -> Result<Self> {
+        if let Some(q) = quant
+            && let Some(layer) = q.get(full_key)
+        {
+            return Ok(layer.clone());
+        }
+        Self::load_dense(vb, in_dim, out_dim, with_bias)
+    }
+
     pub fn from_candle(layer: &LinearLayer, ctx: &Arc<CudaContext>) -> Result<Self> {
         match layer {
             LinearLayer::Dense(l) => {

@@ -1,5 +1,7 @@
 pub mod embed;
 pub mod linear;
+pub mod metrics;
+pub mod quant_loader;
 pub mod qwen3;
 pub mod sampler;
 pub mod vae;
@@ -12,6 +14,11 @@ use anyhow::{Result, anyhow};
 
 pub use self::embed::{native_embed_nd_rope, native_timestep_embedding};
 pub use self::linear::NativeLinearLayer;
+pub use self::metrics::{
+    native_compute_mae, native_compute_mse, native_compute_psnr, native_compute_ssim,
+    native_evaluate_rgb_u8, native_rgb_u8_to_nchw_f32,
+};
+pub use self::quant_loader::{NativeCheckpoint, load_native_checkpoint};
 pub use self::qwen3::{NativeQwen3Attn, NativeQwen3Backbone, NativeQwen3Block};
 pub use self::sampler::{
     NativeMaskedBlend, NativeSamplerKind, NativeSamplerOptions, native_cfg_blend,

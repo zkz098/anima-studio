@@ -315,6 +315,34 @@ impl NativeMossImageDiT {
         })
     }
 
+    pub fn load(
+        path: &std::path::Path,
+        device: &Device,
+        dtype: DType,
+        resident_blocks: Option<usize>,
+    ) -> Result<Self> {
+        let info = anima_weights::inspect_safetensors(path, "diffusion_models")?;
+        if info.architecture != anima_weights::ModelArchitecture::MossImageDiT {
+            anyhow::bail!(
+                "expected MossImageDiT checkpoint at {}, got {:?}",
+                path.display(),
+                info.architecture
+            );
+        }
+        let meta = info
+            .moss_meta
+            .ok_or_else(|| anyhow::anyhow!("MossImageDiT checkpoint missing moss_meta"))?;
+        let cfg = MossImageConfig::from_moss_meta(&meta);
+        let ckpt =
+            crate::common::native::load_native_checkpoint(path, device, dtype, resident_blocks)?;
+        let root = ckpt.var_prefix().pp(meta.prefix.trim_end_matches('.'));
+        let mut dit = Self::from_var_prefix(cfg, &root)?;
+        if let Some(keep) = resident_blocks {
+            dit.configure_resident_blocks(keep, device)?;
+        }
+        Ok(dit)
+    }
+
     pub fn configure_resident_blocks(&mut self, keep: usize, dev: &Device) -> Result<()> {
         let keep = keep.min(self.layers.len());
         for layer in self.layers.iter_mut().skip(keep) {

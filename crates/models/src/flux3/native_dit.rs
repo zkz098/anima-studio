@@ -164,6 +164,42 @@ impl NativeFlux3DiT {
         })
     }
 
+    pub fn load(
+        path: &std::path::Path,
+        device: &Device,
+        dtype: DType,
+        resident_blocks: Option<usize>,
+    ) -> Result<Self> {
+        let info = anima_weights::inspect_safetensors(path, "diffusion_models")?;
+        if info.architecture != anima_weights::ModelArchitecture::Flux3DiT {
+            bail!(
+                "expected Flux3DiT checkpoint at {}, got {:?}",
+                path.display(),
+                info.architecture
+            );
+        }
+        let meta = info
+            .flux3_meta
+            .ok_or_else(|| anyhow::anyhow!("Flux3DiT checkpoint missing flux3_meta"))?;
+        let cfg = Flux3Config {
+            hidden_size: meta.hidden_size,
+            num_heads: meta.num_heads,
+            depth: meta.depth,
+            depth_single_blocks: meta.depth_single_blocks,
+            fused_qkv: meta.fused_qkv,
+            flow_map: meta.flow_map,
+            ..Flux3Config::default()
+        };
+        let ckpt =
+            crate::common::native::load_native_checkpoint(path, device, dtype, resident_blocks)?;
+        let root = ckpt.var_prefix().pp(meta.prefix.trim_end_matches('.'));
+        let mut dit = Self::from_var_prefix(cfg, &root)?;
+        if let Some(keep) = resident_blocks {
+            dit.set_resident_blocks(keep);
+        }
+        Ok(dit)
+    }
+
     pub fn set_resident_blocks(&mut self, count: usize) {
         self.resident_blocks = count.min(self.single_blocks.len());
     }

@@ -284,6 +284,11 @@ impl NativeFlux1VaeDecoder {
         })
     }
 
+    pub fn load(path: &std::path::Path, device: &Device, dtype: DType) -> Result<Self> {
+        let ckpt = crate::common::native::load_native_checkpoint(path, device, dtype, None)?;
+        Self::from_var_prefix(&ckpt.var_prefix(), 128, &[1, 2, 4, 4], 2, 16)
+    }
+
     /// Decode NCHW latent `[B, z_channels, H, W]` -> NHWC RGB `[B, H*2^(L-1), W*2^(L-1), 3]` in `[0, 1]`.
     pub fn decode_raw(&self, latent: &Tensor) -> Result<Tensor> {
         let (_b, c, _h, _w) = latent.dims4()?;

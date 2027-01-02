@@ -38,6 +38,15 @@ pub struct ModelPool {
     te: Mutex<Option<(String, LoadedTe)>>,
     vae: Mutex<Option<(PathBuf, LoadedVae)>>,
     dit: Mutex<Option<CachedDitEntry>>,
+    #[cfg(feature = "cuda")]
+    pub(super) native_dit: Mutex<Option<(PathBuf, super::native_nodes::LoadedNativeDit)>>,
+    #[cfg(feature = "cuda")]
+    pub(super) native_vae: Mutex<
+        Option<(
+            PathBuf,
+            Arc<anima_models::common::native::NativeFlux1VaeDecoder>,
+        )>,
+    >,
 }
 
 impl Default for ModelPool {
@@ -48,6 +57,10 @@ impl Default for ModelPool {
             te: Mutex::new(None),
             vae: Mutex::new(None),
             dit: Mutex::new(None),
+            #[cfg(feature = "cuda")]
+            native_dit: Mutex::new(None),
+            #[cfg(feature = "cuda")]
+            native_vae: Mutex::new(None),
         }
     }
 }

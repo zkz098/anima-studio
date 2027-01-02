@@ -1,16 +1,18 @@
+use std::path::Path;
 use std::sync::{Arc, RwLock};
 
 use anima_core::TilingConfig;
 use anima_core::native::{NativeAutoEncoder, NativeConditioningEntry, NativeLatentTensor};
 use anima_models::anima::dit::native_dit::NativeAnimaDiT;
 use anima_models::common::native::{
-    NativeSamplerKind, NativeSamplerOptions, native_cfg_blend, native_integrate_flow_matching,
-    prepare_native_flow_init,
+    NativeFlux1VaeDecoder, NativeSamplerKind, NativeSamplerOptions, native_cfg_blend,
+    native_integrate_flow_matching, prepare_native_flow_init,
 };
 use anima_models::flux3::native_dit::NativeFlux3DiT;
 use anima_models::moss::native_dit::NativeMossImageDiT;
 use anima_models::zimage::native_dit::NativeZImageDiT;
 use anima_tensor::{DType, Device, Tensor};
+use anima_weights::{ModelArchitecture, inspect_safetensors};
 use anyhow::Result;
 
 fn find_next_sigma(sigmas: &[f32], cur: f32) -> f32 {
@@ -258,6 +260,68 @@ pub fn execute_native_vae_decode(
     tiling: Option<TilingConfig>,
 ) -> Result<(usize, usize, Vec<u8>)> {
     vae.decode_rgb_u8(&latent.tensor, tiling)
+}
+
+impl super::ModelPool {
+    /// Load (or fetch from 1-slot cache) a zero-Candle DiT directly into `anima-tensor`.
+    pub fn get_or_load_native_dit(
+        &self,
+        path: &Path,
+        device: &Device,
+        dtype: DType,
+    ) -> Result<LoadedNativeDit> {
+        let mut slot = self.native_dit.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_path, cached)) = slot.as_ref()
+            && cached_path == path
+        {
+            return Ok(cached.clone());
+        }
+        *slot = None;
+        let arch = inspect_safetensors(path, "diffusion_models")
+            .map(|i| i.architecture)
+            .unwrap_or(ModelArchitecture::AnimaDiT);
+        let dit = match arch {
+            ModelArchitecture::MossImageDiT => LoadedNativeDit::Moss(Arc::new(RwLock::new(
+                NativeMossImageDiT::load(path, device, dtype, None)?,
+            ))),
+            ModelArchitecture::Flux3DiT => LoadedNativeDit::Flux3(Arc::new(RwLock::new(
+                NativeFlux3DiT::load(path, device, dtype, None)?,
+            ))),
+            ModelArchitecture::ZImageDiT => LoadedNativeDit::ZImage(Arc::new(RwLock::new(
+                NativeZImageDiT::load(path, device, dtype, None)?,
+            ))),
+            _ => LoadedNativeDit::Anima(Arc::new(RwLock::new(NativeAnimaDiT::load(
+                path, device, dtype, None,
+            )?))),
+        };
+        *slot = Some((path.to_path_buf(), dit.clone()));
+        Ok(dit)
+    }
+
+    /// Load (or fetch from 1-slot cache) a zero-Candle FLUX.1/Z-Image VAE decoder.
+    pub fn get_or_load_native_vae(
+        &self,
+        path: &Path,
+        device: &Device,
+        dtype: DType,
+    ) -> Result<Arc<NativeFlux1VaeDecoder>> {
+        let mut slot = self.native_vae.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_path, cached)) = slot.as_ref()
+            && cached_path == path
+        {
+            return Ok(Arc::clone(cached));
+        }
+        *slot = None;
+        let vae = Arc::new(NativeFlux1VaeDecoder::load(path, device, dtype)?);
+        *slot = Some((path.to_path_buf(), Arc::clone(&vae)));
+        Ok(vae)
+    }
+
+    /// Drop cached zero-Candle DiT and VAE handles.
+    pub fn clear_native_cache(&self) {
+        *self.native_dit.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.native_vae.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
 }
 
 #[cfg(test)]

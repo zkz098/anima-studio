@@ -189,6 +189,30 @@ impl NativeAnimaDiT {
         })
     }
 
+    pub fn load(
+        path: &std::path::Path,
+        device: &Device,
+        dtype: DType,
+        resident_blocks: Option<usize>,
+    ) -> Result<Self> {
+        let info = anima_weights::inspect_safetensors(path, "diffusion_models")?;
+        if info.architecture != anima_weights::ModelArchitecture::AnimaDiT {
+            bail!(
+                "expected AnimaDiT checkpoint at {}, got {:?}",
+                path.display(),
+                info.architecture
+            );
+        }
+        let meta = info
+            .anima_meta
+            .ok_or_else(|| anyhow::anyhow!("AnimaDiT checkpoint missing anima_meta"))?;
+        let cfg = AnimaConfig::from_anima_meta(&meta);
+        let ckpt =
+            crate::common::native::load_native_checkpoint(path, device, dtype, resident_blocks)?;
+        let root = ckpt.var_prefix().pp(meta.prefix.trim_end_matches('.'));
+        Self::from_var_prefix(cfg, &root)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn prepare_run_cache(
         &self,

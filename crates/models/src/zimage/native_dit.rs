@@ -170,6 +170,55 @@ impl NativeZImageDiT {
         })
     }
 
+    pub fn load(
+        path: &std::path::Path,
+        device: &Device,
+        dtype: DType,
+        resident_blocks: Option<usize>,
+    ) -> Result<Self> {
+        let info = anima_weights::inspect_safetensors(path, "diffusion_models")?;
+        if info.architecture != anima_weights::ModelArchitecture::ZImageDiT {
+            bail!(
+                "expected ZImageDiT checkpoint at {}, got {:?}",
+                path.display(),
+                info.architecture
+            );
+        }
+        let meta = info
+            .zimage_meta
+            .ok_or_else(|| anyhow::anyhow!("ZImageDiT checkpoint missing zimage_meta"))?;
+        let ckpt =
+            crate::common::native::load_native_checkpoint(path, device, dtype, resident_blocks)?;
+        let root = ckpt.var_prefix().pp(meta.prefix.trim_end_matches('.'));
+        let ffn_hidden_dim = ckpt
+            .store
+            .load_tensor(
+                &format!("{}context_refiner.0.feed_forward.w1.weight", meta.prefix),
+                None,
+                None,
+            )
+            .ok()
+            .map(|t| t.dims()[0])
+            .unwrap_or(10240);
+        let cfg = ZImageConfig {
+            dim: meta.dim,
+            n_layers: meta.n_layers,
+            n_refiner_layers: meta.n_refiner_layers,
+            n_heads: meta.n_heads,
+            n_kv_heads: meta.n_kv_heads,
+            ffn_hidden_dim,
+            cap_feat_dim: meta.cap_feat_dim,
+            in_channels: meta.in_channels,
+            patch_size: meta.patch_size,
+            pad_tokens_multiple: meta.pad_tokens_multiple,
+        };
+        let mut dit = Self::from_var_prefix(cfg, &root)?;
+        if let Some(keep) = resident_blocks {
+            dit.set_resident_blocks(keep);
+        }
+        Ok(dit)
+    }
+
     pub fn set_resident_blocks(&mut self, count: usize) {
         self.resident_blocks = count.min(self.layers.len());
     }
