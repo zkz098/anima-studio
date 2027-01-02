@@ -20,13 +20,33 @@ impl NativeAdalnLoraModulation {
         n_chunks: usize,
         vb: &VarPrefix,
     ) -> Result<Self> {
+        Self::load_with_quant(hidden_size, lora_dim, n_chunks, vb, None, "")
+    }
+
+    pub fn load_with_quant(
+        hidden_size: usize,
+        lora_dim: usize,
+        n_chunks: usize,
+        vb: &VarPrefix,
+        quant: Option<&std::collections::HashMap<String, NativeLinearLayer>>,
+        prefix: &str,
+    ) -> Result<Self> {
         Ok(Self {
-            linear_1: NativeLinearLayer::load_dense(&vb.pp("1"), hidden_size, lora_dim, false)?,
-            linear_2: NativeLinearLayer::load_dense(
+            linear_1: NativeLinearLayer::load_with_quant(
+                &vb.pp("1"),
+                hidden_size,
+                lora_dim,
+                false,
+                quant,
+                &format!("{prefix}1"),
+            )?,
+            linear_2: NativeLinearLayer::load_with_quant(
                 &vb.pp("2"),
                 lora_dim,
                 n_chunks * hidden_size,
                 false,
+                quant,
+                &format!("{prefix}2"),
             )?,
         })
     }
@@ -67,9 +87,33 @@ pub struct NativeGPT2FeedForward {
 
 impl NativeGPT2FeedForward {
     pub fn load(d_model: usize, d_ff: usize, vb: &VarPrefix) -> Result<Self> {
+        Self::load_with_quant(d_model, d_ff, vb, None, "")
+    }
+
+    pub fn load_with_quant(
+        d_model: usize,
+        d_ff: usize,
+        vb: &VarPrefix,
+        quant: Option<&std::collections::HashMap<String, NativeLinearLayer>>,
+        prefix: &str,
+    ) -> Result<Self> {
         Ok(Self {
-            layer1: NativeLinearLayer::load_dense(&vb.pp("layer1"), d_model, d_ff, false)?,
-            layer2: NativeLinearLayer::load_dense(&vb.pp("layer2"), d_ff, d_model, false)?,
+            layer1: NativeLinearLayer::load_with_quant(
+                &vb.pp("layer1"),
+                d_model,
+                d_ff,
+                false,
+                quant,
+                &format!("{prefix}layer1"),
+            )?,
+            layer2: NativeLinearLayer::load_with_quant(
+                &vb.pp("layer2"),
+                d_ff,
+                d_model,
+                false,
+                quant,
+                &format!("{prefix}layer2"),
+            )?,
         })
     }
 
@@ -122,6 +166,18 @@ impl NativeAnimaAttention {
         head_dim: usize,
         vb: &VarPrefix,
     ) -> Result<Self> {
+        Self::load_with_quant(query_dim, context_dim, n_heads, head_dim, vb, None, "")
+    }
+
+    pub fn load_with_quant(
+        query_dim: usize,
+        context_dim: Option<usize>,
+        n_heads: usize,
+        head_dim: usize,
+        vb: &VarPrefix,
+        quant: Option<&std::collections::HashMap<String, NativeLinearLayer>>,
+        prefix: &str,
+    ) -> Result<Self> {
         let is_self_attn = context_dim.is_none();
         let ctx_dim = context_dim.unwrap_or(query_dim);
         let inner_dim = n_heads * head_dim;
@@ -129,16 +185,39 @@ impl NativeAnimaAttention {
             is_self_attn,
             n_heads,
             head_dim,
-            q_proj: NativeLinearLayer::load_dense(&vb.pp("q_proj"), query_dim, inner_dim, false)?,
-            k_proj: NativeLinearLayer::load_dense(&vb.pp("k_proj"), ctx_dim, inner_dim, false)?,
-            v_proj: NativeLinearLayer::load_dense(&vb.pp("v_proj"), ctx_dim, inner_dim, false)?,
+            q_proj: NativeLinearLayer::load_with_quant(
+                &vb.pp("q_proj"),
+                query_dim,
+                inner_dim,
+                false,
+                quant,
+                &format!("{prefix}q_proj"),
+            )?,
+            k_proj: NativeLinearLayer::load_with_quant(
+                &vb.pp("k_proj"),
+                ctx_dim,
+                inner_dim,
+                false,
+                quant,
+                &format!("{prefix}k_proj"),
+            )?,
+            v_proj: NativeLinearLayer::load_with_quant(
+                &vb.pp("v_proj"),
+                ctx_dim,
+                inner_dim,
+                false,
+                quant,
+                &format!("{prefix}v_proj"),
+            )?,
             q_norm_w: vb.pp("q_norm").get(head_dim, "weight")?,
             k_norm_w: vb.pp("k_norm").get(head_dim, "weight")?,
-            output_proj: NativeLinearLayer::load_dense(
+            output_proj: NativeLinearLayer::load_with_quant(
                 &vb.pp("output_proj"),
                 inner_dim,
                 query_dim,
                 false,
+                quant,
+                &format!("{prefix}output_proj"),
             )?,
         })
     }
@@ -278,6 +357,15 @@ pub struct NativeAnimaDiTBlock {
 
 impl NativeAnimaDiTBlock {
     pub fn load(cfg: &AnimaConfig, vb: &VarPrefix) -> Result<Self> {
+        Self::load_with_quant(cfg, vb, None, "")
+    }
+
+    pub fn load_with_quant(
+        cfg: &AnimaConfig,
+        vb: &VarPrefix,
+        quant: Option<&std::collections::HashMap<String, NativeLinearLayer>>,
+        prefix: &str,
+    ) -> Result<Self> {
         let d = cfg.model_channels;
         if cfg.num_heads == 0 || !d.is_multiple_of(cfg.num_heads) {
             bail!(
@@ -288,38 +376,54 @@ impl NativeAnimaDiTBlock {
         let head_dim = d / cfg.num_heads;
         let d_ff = (d as f64 * cfg.mlp_ratio) as usize;
         Ok(Self {
-            self_attn: NativeAnimaAttention::load(
+            self_attn: NativeAnimaAttention::load_with_quant(
                 d,
                 None,
                 cfg.num_heads,
                 head_dim,
                 &vb.pp("self_attn"),
+                quant,
+                &format!("{prefix}self_attn."),
             )?,
-            cross_attn: NativeAnimaAttention::load(
+            cross_attn: NativeAnimaAttention::load_with_quant(
                 d,
                 Some(cfg.crossattn_emb_channels),
                 cfg.num_heads,
                 head_dim,
                 &vb.pp("cross_attn"),
+                quant,
+                &format!("{prefix}cross_attn."),
             )?,
-            mlp: NativeGPT2FeedForward::load(d, d_ff, &vb.pp("mlp"))?,
-            adaln_sa: NativeAdalnLoraModulation::load(
+            mlp: NativeGPT2FeedForward::load_with_quant(
+                d,
+                d_ff,
+                &vb.pp("mlp"),
+                quant,
+                &format!("{prefix}mlp."),
+            )?,
+            adaln_sa: NativeAdalnLoraModulation::load_with_quant(
                 d,
                 cfg.adaln_lora_dim,
                 3,
                 &vb.pp("adaln_modulation_self_attn"),
+                quant,
+                &format!("{prefix}adaln_modulation_self_attn."),
             )?,
-            adaln_ca: NativeAdalnLoraModulation::load(
+            adaln_ca: NativeAdalnLoraModulation::load_with_quant(
                 d,
                 cfg.adaln_lora_dim,
                 3,
                 &vb.pp("adaln_modulation_cross_attn"),
+                quant,
+                &format!("{prefix}adaln_modulation_cross_attn."),
             )?,
-            adaln_mlp: NativeAdalnLoraModulation::load(
+            adaln_mlp: NativeAdalnLoraModulation::load_with_quant(
                 d,
                 cfg.adaln_lora_dim,
                 3,
                 &vb.pp("adaln_modulation_mlp"),
+                quant,
+                &format!("{prefix}adaln_modulation_mlp."),
             )?,
             hidden_size: d,
         })

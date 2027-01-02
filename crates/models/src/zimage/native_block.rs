@@ -28,43 +28,75 @@ pub struct NativeZImageBlock {
 
 impl NativeZImageBlock {
     pub fn load(vb: &VarPrefix, cfg: &ZImageConfig, with_modulation: bool) -> Result<Self> {
+        Self::load_with_quant(vb, cfg, with_modulation, None, "")
+    }
+
+    pub fn load_with_quant(
+        vb: &VarPrefix,
+        cfg: &ZImageConfig,
+        with_modulation: bool,
+        quant: Option<&std::collections::HashMap<String, NativeLinearLayer>>,
+        prefix: &str,
+    ) -> Result<Self> {
         let hd = cfg.head_dim();
         let q_dim = cfg.n_heads * hd;
         let kv_dim = cfg.n_kv_heads * hd;
         let qkv_out = q_dim + 2 * kv_dim;
         let eps = NORM_EPS as f32;
         let ada_ln = if with_modulation {
-            Some(NativeLinearLayer::load_dense(
+            Some(NativeLinearLayer::load_with_quant(
                 &vb.pp("adaLN_modulation.0"),
                 cfg.dim.min(256),
                 4 * cfg.dim,
                 true,
+                quant,
+                &format!("{prefix}adaLN_modulation.0"),
             )?)
         } else {
             None
         };
         Ok(Self {
-            qkv: NativeLinearLayer::load_dense(&vb.pp("attention.qkv"), cfg.dim, qkv_out, false)?,
-            out: NativeLinearLayer::load_dense(&vb.pp("attention.out"), q_dim, cfg.dim, false)?,
+            qkv: NativeLinearLayer::load_with_quant(
+                &vb.pp("attention.qkv"),
+                cfg.dim,
+                qkv_out,
+                false,
+                quant,
+                &format!("{prefix}attention.qkv"),
+            )?,
+            out: NativeLinearLayer::load_with_quant(
+                &vb.pp("attention.out"),
+                q_dim,
+                cfg.dim,
+                false,
+                quant,
+                &format!("{prefix}attention.out"),
+            )?,
             q_norm: RmsNorm::load(&vb.pp("attention.q_norm"), hd, eps)?,
             k_norm: RmsNorm::load(&vb.pp("attention.k_norm"), hd, eps)?,
-            w1: NativeLinearLayer::load_dense(
+            w1: NativeLinearLayer::load_with_quant(
                 &vb.pp("feed_forward.w1"),
                 cfg.dim,
                 cfg.ffn_hidden_dim,
                 false,
+                quant,
+                &format!("{prefix}feed_forward.w1"),
             )?,
-            w2: NativeLinearLayer::load_dense(
+            w2: NativeLinearLayer::load_with_quant(
                 &vb.pp("feed_forward.w2"),
                 cfg.ffn_hidden_dim,
                 cfg.dim,
                 false,
+                quant,
+                &format!("{prefix}feed_forward.w2"),
             )?,
-            w3: NativeLinearLayer::load_dense(
+            w3: NativeLinearLayer::load_with_quant(
                 &vb.pp("feed_forward.w3"),
                 cfg.dim,
                 cfg.ffn_hidden_dim,
                 false,
+                quant,
+                &format!("{prefix}feed_forward.w3"),
             )?,
             attn_norm1: RmsNorm::load(&vb.pp("attention_norm1"), cfg.dim, eps)?,
             attn_norm2: RmsNorm::load(&vb.pp("attention_norm2"), cfg.dim, eps)?,

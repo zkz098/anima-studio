@@ -258,10 +258,24 @@ pub struct NativeMossImageDiT {
 
 impl NativeMossImageDiT {
     pub fn from_var_prefix(cfg: MossImageConfig, vb: &VarPrefix) -> Result<Self> {
+        Self::from_var_prefix_with_quant(cfg, vb, None, "")
+    }
+
+    pub fn from_var_prefix_with_quant(
+        cfg: MossImageConfig,
+        vb: &VarPrefix,
+        quant: Option<&std::collections::HashMap<String, NativeLinearLayer>>,
+        prefix: &str,
+    ) -> Result<Self> {
         let dim = cfg.dim;
         let mut layers = Vec::with_capacity(cfg.num_layers);
         for i in 0..cfg.num_layers {
-            layers.push(NativeMossBlock::load(&vb.pp(format!("layers.{i}")), &cfg)?);
+            layers.push(NativeMossBlock::load_with_quant(
+                &vb.pp(format!("layers.{i}")),
+                &cfg,
+                quant,
+                &format!("{prefix}layers.{i}."),
+            )?);
         }
         let resident_blocks = layers.len();
         Ok(Self {
@@ -336,7 +350,8 @@ impl NativeMossImageDiT {
         let ckpt =
             crate::common::native::load_native_checkpoint(path, device, dtype, resident_blocks)?;
         let root = ckpt.var_prefix().pp(meta.prefix.trim_end_matches('.'));
-        let mut dit = Self::from_var_prefix(cfg, &root)?;
+        let mut dit =
+            Self::from_var_prefix_with_quant(cfg, &root, Some(&ckpt.quant_layers), &meta.prefix)?;
         if let Some(keep) = resident_blocks {
             dit.configure_resident_blocks(keep, device)?;
         }

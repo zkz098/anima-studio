@@ -77,13 +77,17 @@ fn load_blocks(
     count: usize,
     cfg: &ZImageConfig,
     with_modulation: bool,
+    quant: Option<&std::collections::HashMap<String, NativeLinearLayer>>,
+    prefix: &str,
 ) -> Result<Vec<NativeZImageBlock>> {
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
-        out.push(NativeZImageBlock::load(
+        out.push(NativeZImageBlock::load_with_quant(
             &vb.pp(format!("{sub}.{i}")),
             cfg,
             with_modulation,
+            quant,
+            &format!("{prefix}{sub}.{i}."),
         )?);
     }
     Ok(out)
@@ -109,6 +113,15 @@ pub struct NativeZImageDiT {
 
 impl NativeZImageDiT {
     pub fn from_var_prefix(cfg: ZImageConfig, vb: &VarPrefix) -> Result<Self> {
+        Self::from_var_prefix_with_quant(cfg, vb, None, "")
+    }
+
+    pub fn from_var_prefix_with_quant(
+        cfg: ZImageConfig,
+        vb: &VarPrefix,
+        quant: Option<&std::collections::HashMap<String, NativeLinearLayer>>,
+        prefix: &str,
+    ) -> Result<Self> {
         let head_dim = cfg.head_dim();
         let axes_sum: usize = AXES_DIMS.iter().sum();
         if head_dim != axes_sum {
@@ -118,10 +131,25 @@ impl NativeZImageDiT {
         let mod_in = cfg.dim.min(256);
         let t_hidden = cfg.dim.min(1024);
 
-        let noise_refiner = load_blocks(vb, "noise_refiner", cfg.n_refiner_layers, &cfg, true)?;
-        let context_refiner =
-            load_blocks(vb, "context_refiner", cfg.n_refiner_layers, &cfg, false)?;
-        let layers = load_blocks(vb, "layers", cfg.n_layers, &cfg, true)?;
+        let noise_refiner = load_blocks(
+            vb,
+            "noise_refiner",
+            cfg.n_refiner_layers,
+            &cfg,
+            true,
+            quant,
+            prefix,
+        )?;
+        let context_refiner = load_blocks(
+            vb,
+            "context_refiner",
+            cfg.n_refiner_layers,
+            &cfg,
+            false,
+            quant,
+            prefix,
+        )?;
+        let layers = load_blocks(vb, "layers", cfg.n_layers, &cfg, true, quant, prefix)?;
         let (x_pad_token, cap_pad_token) = if cfg.pad_tokens_multiple.is_some() {
             (
                 Some(vb.get((1, cfg.dim), "x_pad_token")?),
@@ -190,14 +218,19 @@ impl NativeZImageDiT {
             crate::common::native::load_native_checkpoint(path, device, dtype, resident_blocks)?;
         let root = ckpt.var_prefix().pp(meta.prefix.trim_end_matches('.'));
         let ffn_hidden_dim = ckpt
-            .store
-            .load_tensor(
-                &format!("{}context_refiner.0.feed_forward.w1.weight", meta.prefix),
-                None,
-                None,
-            )
-            .ok()
-            .map(|t| t.dims()[0])
+            .quant_layers
+            .get(&format!("{}layers.0.feed_forward.w1", meta.prefix))
+            .and_then(NativeLinearLayer::out_features)
+            .or_else(|| {
+                ckpt.store
+                    .load_tensor(
+                        &format!("{}context_refiner.0.feed_forward.w1.weight", meta.prefix),
+                        None,
+                        None,
+                    )
+                    .ok()
+                    .map(|t| t.dims()[0])
+            })
             .unwrap_or(10240);
         let cfg = ZImageConfig {
             dim: meta.dim,
@@ -211,7 +244,8 @@ impl NativeZImageDiT {
             patch_size: meta.patch_size,
             pad_tokens_multiple: meta.pad_tokens_multiple,
         };
-        let mut dit = Self::from_var_prefix(cfg, &root)?;
+        let mut dit =
+            Self::from_var_prefix_with_quant(cfg, &root, Some(&ckpt.quant_layers), &meta.prefix)?;
         if let Some(keep) = resident_blocks {
             dit.set_resident_blocks(keep);
         }

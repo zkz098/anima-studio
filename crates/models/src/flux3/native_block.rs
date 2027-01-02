@@ -136,27 +136,80 @@ pub struct NativeFlux3Block {
 
 impl NativeFlux3Block {
     pub fn load(vb: &VarPrefix, cfg: &Flux3Config) -> Result<Self> {
+        Self::load_with_quant(vb, cfg, None, "")
+    }
+
+    pub fn load_with_quant(
+        vb: &VarPrefix,
+        cfg: &Flux3Config,
+        quant: Option<&std::collections::HashMap<String, NativeLinearLayer>>,
+        prefix: &str,
+    ) -> Result<Self> {
         let h = cfg.hidden_size;
         let mlp_h = cfg.mlp_hidden_dim();
         let qkv = if cfg.fused_qkv {
-            NativeFlux3Qkv::Fused(NativeLinearLayer::load_dense(
+            NativeFlux3Qkv::Fused(NativeLinearLayer::load_with_quant(
                 &vb.pp("qkv"),
                 h,
                 3 * h,
                 false,
+                quant,
+                &format!("{prefix}qkv"),
             )?)
         } else {
             NativeFlux3Qkv::Split(Box::new([
-                NativeLinearLayer::load_dense(&vb.pp("q_proj"), h, h, false)?,
-                NativeLinearLayer::load_dense(&vb.pp("k_proj"), h, h, false)?,
-                NativeLinearLayer::load_dense(&vb.pp("v_proj"), h, h, false)?,
+                NativeLinearLayer::load_with_quant(
+                    &vb.pp("q_proj"),
+                    h,
+                    h,
+                    false,
+                    quant,
+                    &format!("{prefix}q_proj"),
+                )?,
+                NativeLinearLayer::load_with_quant(
+                    &vb.pp("k_proj"),
+                    h,
+                    h,
+                    false,
+                    quant,
+                    &format!("{prefix}k_proj"),
+                )?,
+                NativeLinearLayer::load_with_quant(
+                    &vb.pp("v_proj"),
+                    h,
+                    h,
+                    false,
+                    quant,
+                    &format!("{prefix}v_proj"),
+                )?,
             ]))
         };
         Ok(Self {
             qkv,
-            mlp_in: NativeLinearLayer::load_dense(&vb.pp("mlp_in"), h, 2 * mlp_h, false)?,
-            attn_out: NativeLinearLayer::load_dense(&vb.pp("attn_out"), h, h, false)?,
-            mlp_out: NativeLinearLayer::load_dense(&vb.pp("mlp_out"), mlp_h, h, false)?,
+            mlp_in: NativeLinearLayer::load_with_quant(
+                &vb.pp("mlp_in"),
+                h,
+                2 * mlp_h,
+                false,
+                quant,
+                &format!("{prefix}mlp_in"),
+            )?,
+            attn_out: NativeLinearLayer::load_with_quant(
+                &vb.pp("attn_out"),
+                h,
+                h,
+                false,
+                quant,
+                &format!("{prefix}attn_out"),
+            )?,
+            mlp_out: NativeLinearLayer::load_with_quant(
+                &vb.pp("mlp_out"),
+                mlp_h,
+                h,
+                false,
+                quant,
+                &format!("{prefix}mlp_out"),
+            )?,
             q_norm: load_rms_norm_flex(&vb.pp("norm.query_norm"), cfg.head_dim(), EPS)?,
             k_norm: load_rms_norm_flex(&vb.pp("norm.key_norm"), cfg.head_dim(), EPS)?,
             hidden_size: h,

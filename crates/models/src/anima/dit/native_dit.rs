@@ -154,6 +154,15 @@ pub struct NativeAnimaDiT {
 
 impl NativeAnimaDiT {
     pub fn from_var_prefix(cfg: AnimaConfig, vb: &VarPrefix) -> Result<Self> {
+        Self::from_var_prefix_with_quant(cfg, vb, None, "")
+    }
+
+    pub fn from_var_prefix_with_quant(
+        cfg: AnimaConfig,
+        vb: &VarPrefix,
+        quant: Option<&std::collections::HashMap<String, NativeLinearLayer>>,
+        prefix: &str,
+    ) -> Result<Self> {
         let in_ch = cfg.in_channels + usize::from(cfg.concat_padding_mask);
         let patch_dim = in_ch * cfg.patch_spatial * cfg.patch_spatial * cfg.patch_temporal;
         let d = cfg.model_channels;
@@ -165,9 +174,11 @@ impl NativeAnimaDiT {
 
         let mut blocks = Vec::with_capacity(cfg.num_blocks);
         for i in 0..cfg.num_blocks {
-            blocks.push(NativeAnimaDiTBlock::load(
+            blocks.push(NativeAnimaDiTBlock::load_with_quant(
                 &cfg,
                 &vb.pp(format!("blocks.{i}")),
+                quant,
+                &format!("{prefix}blocks.{i}."),
             )?);
         }
         let final_layer = NativeAnimaFinalLayer::load(&cfg, &vb.pp("final_layer"))?;
@@ -210,7 +221,7 @@ impl NativeAnimaDiT {
         let ckpt =
             crate::common::native::load_native_checkpoint(path, device, dtype, resident_blocks)?;
         let root = ckpt.var_prefix().pp(meta.prefix.trim_end_matches('.'));
-        Self::from_var_prefix(cfg, &root)
+        Self::from_var_prefix_with_quant(cfg, &root, Some(&ckpt.quant_layers), &meta.prefix)
     }
 
     #[allow(clippy::too_many_arguments)]

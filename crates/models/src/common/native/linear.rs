@@ -27,6 +27,10 @@ pub enum NativeLinearLayer {
         base: Box<NativeLinearLayer>,
         lora: NativeLoraBypass,
     },
+    WithBias {
+        inner: Box<NativeLinearLayer>,
+        bias: Tensor,
+    },
 }
 
 impl NativeLinearLayer {
@@ -51,9 +55,27 @@ impl NativeLinearLayer {
         if let Some(q) = quant
             && let Some(layer) = q.get(full_key)
         {
-            return Ok(layer.clone());
+            let inner = layer.clone();
+            if with_bias && let Some(bias) = vb.get_opt((out_dim,), "bias")? {
+                return Ok(Self::WithBias {
+                    inner: Box::new(inner),
+                    bias,
+                });
+            }
+            return Ok(inner);
         }
         Self::load_dense(vb, in_dim, out_dim, with_bias)
+    }
+
+    pub fn out_features(&self) -> Option<usize> {
+        match self {
+            Self::Dense(l) => l.weight().dims().first().copied(),
+            Self::Mxfp8 { weight, .. }
+            | Self::Nvfp4 { weight, .. }
+            | Self::Int8Rowwise { weight, .. } => weight.dims().first().copied(),
+            Self::Bypass { base, .. } => base.out_features(),
+            Self::WithBias { inner, .. } => inner.out_features(),
+        }
     }
 
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
@@ -83,6 +105,10 @@ impl NativeLinearLayer {
                 let base_out = base.forward(x)?;
                 lora.apply(x, &base_out, None)
             }
+            Self::WithBias { inner, bias } => {
+                let out = inner.forward(x)?;
+                Ok(out.broadcast_add(bias)?)
+            }
         }
     }
 
@@ -93,6 +119,7 @@ impl NativeLinearLayer {
                 let b = lora.update_strengths(strengths)?;
                 Ok(a && b)
             }
+            Self::WithBias { inner, .. } => inner.update_lora_strengths(strengths),
             _ => Ok(true),
         }
     }
@@ -123,6 +150,10 @@ impl NativeLinearLayer {
                 base.move_to_device(dev)?;
                 lora.move_to_device(dev)?;
             }
+            Self::WithBias { inner, bias } => {
+                inner.move_to_device(dev)?;
+                *bias = bias.to_device(dev)?;
+            }
         }
         Ok(())
     }
@@ -143,6 +174,10 @@ impl NativeLinearLayer {
             Self::Bypass { base, lora } => {
                 base.to_pinned()?;
                 lora.to_pinned()?;
+            }
+            Self::WithBias { inner, bias } => {
+                inner.to_pinned()?;
+                *bias = bias.to_pinned()?;
             }
         }
         Ok(())
@@ -181,6 +216,10 @@ impl NativeLinearLayer {
                 base: Box::new(base.clone_to_gpu_async(dev)?),
                 lora: lora.clone_to_gpu_async(dev)?,
             },
+            Self::WithBias { inner, bias } => Self::WithBias {
+                inner: Box::new(inner.clone_to_gpu_async(dev)?),
+                bias: bias.to_device_async(dev)?,
+            },
         })
     }
 
@@ -191,6 +230,7 @@ impl NativeLinearLayer {
             | Self::Nvfp4 { weight, scale, .. }
             | Self::Int8Rowwise { weight, scale, .. } => weight.nbytes() + scale.nbytes(),
             Self::Bypass { base, lora } => base.estimated_bytes() + lora.estimated_bytes(),
+            Self::WithBias { inner, bias } => inner.estimated_bytes() + bias.nbytes(),
         }
     }
 }

@@ -54,10 +54,17 @@ fn load_blocks(
     sub: &str,
     count: usize,
     cfg: &Flux3Config,
+    quant: Option<&std::collections::HashMap<String, NativeLinearLayer>>,
+    prefix: &str,
 ) -> Result<Vec<NativeFlux3Block>> {
     let mut out = Vec::with_capacity(count);
     for i in 0..count {
-        out.push(NativeFlux3Block::load(&vb.pp(format!("{sub}.{i}")), cfg)?);
+        out.push(NativeFlux3Block::load_with_quant(
+            &vb.pp(format!("{sub}.{i}")),
+            cfg,
+            quant,
+            &format!("{prefix}{sub}.{i}."),
+        )?);
     }
     Ok(out)
 }
@@ -97,6 +104,15 @@ pub struct NativeFlux3DiT {
 
 impl NativeFlux3DiT {
     pub fn from_var_prefix(cfg: Flux3Config, vb: &VarPrefix) -> Result<Self> {
+        Self::from_var_prefix_with_quant(cfg, vb, None, "")
+    }
+
+    pub fn from_var_prefix_with_quant(
+        cfg: Flux3Config,
+        vb: &VarPrefix,
+        quant: Option<&std::collections::HashMap<String, NativeLinearLayer>>,
+        prefix: &str,
+    ) -> Result<Self> {
         let head_dim = cfg.head_dim();
         let axes_sum: usize = AXES_DIMS.iter().sum();
         if head_dim != axes_sum {
@@ -150,10 +166,31 @@ impl NativeFlux3DiT {
                 &vb.pp("single_stream_modulations.txt"),
                 h,
             )?,
-            blocks_image: load_blocks(vb, "content_mode_blocks.image", cfg.depth, &cfg)?,
-            blocks_image_cond: load_blocks(vb, "content_mode_blocks.image_cond", cfg.depth, &cfg)?,
-            blocks_txt: load_blocks(vb, "txt_mode_blocks", cfg.depth, &cfg)?,
-            single_blocks: load_blocks(vb, "single_blocks", cfg.depth_single_blocks, &cfg)?,
+            blocks_image: load_blocks(
+                vb,
+                "content_mode_blocks.image",
+                cfg.depth,
+                &cfg,
+                quant,
+                prefix,
+            )?,
+            blocks_image_cond: load_blocks(
+                vb,
+                "content_mode_blocks.image_cond",
+                cfg.depth,
+                &cfg,
+                quant,
+                prefix,
+            )?,
+            blocks_txt: load_blocks(vb, "txt_mode_blocks", cfg.depth, &cfg, quant, prefix)?,
+            single_blocks: load_blocks(
+                vb,
+                "single_blocks",
+                cfg.depth_single_blocks,
+                &cfg,
+                quant,
+                prefix,
+            )?,
             final_layer: NativeFlux3FinalLayer::load(
                 &vb.pp("final_layer.image"),
                 h,
@@ -193,7 +230,8 @@ impl NativeFlux3DiT {
         let ckpt =
             crate::common::native::load_native_checkpoint(path, device, dtype, resident_blocks)?;
         let root = ckpt.var_prefix().pp(meta.prefix.trim_end_matches('.'));
-        let mut dit = Self::from_var_prefix(cfg, &root)?;
+        let mut dit =
+            Self::from_var_prefix_with_quant(cfg, &root, Some(&ckpt.quant_layers), &meta.prefix)?;
         if let Some(keep) = resident_blocks {
             dit.set_resident_blocks(keep);
         }

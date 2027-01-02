@@ -83,22 +83,54 @@ pub struct NativeMossBlock {
 
 impl NativeMossBlock {
     pub fn load(vb: &VarPrefix, cfg: &MossImageConfig) -> Result<Self> {
+        Self::load_with_quant(vb, cfg, None, "")
+    }
+
+    pub fn load_with_quant(
+        vb: &VarPrefix,
+        cfg: &MossImageConfig,
+        quant: Option<&std::collections::HashMap<String, NativeLinearLayer>>,
+        prefix: &str,
+    ) -> Result<Self> {
         let dim = cfg.dim;
         let ffn_dim = cfg.ffn_dim;
         let head_dim = cfg.head_dim();
         let proj = vb.pp("proj");
         let qkv = if cfg.fused_qkv {
-            NativeMossQkv::Fused(NativeLinearLayer::load_dense(
+            NativeMossQkv::Fused(NativeLinearLayer::load_with_quant(
                 &proj.pp("qkv"),
                 dim,
                 3 * dim,
                 false,
+                quant,
+                &format!("{prefix}proj.qkv"),
             )?)
         } else {
             NativeMossQkv::Separate(Box::new([
-                NativeLinearLayer::load_dense(&proj.pp("q"), dim, dim, false)?,
-                NativeLinearLayer::load_dense(&proj.pp("k"), dim, dim, false)?,
-                NativeLinearLayer::load_dense(&proj.pp("v"), dim, dim, false)?,
+                NativeLinearLayer::load_with_quant(
+                    &proj.pp("q"),
+                    dim,
+                    dim,
+                    false,
+                    quant,
+                    &format!("{prefix}proj.q"),
+                )?,
+                NativeLinearLayer::load_with_quant(
+                    &proj.pp("k"),
+                    dim,
+                    dim,
+                    false,
+                    quant,
+                    &format!("{prefix}proj.k"),
+                )?,
+                NativeLinearLayer::load_with_quant(
+                    &proj.pp("v"),
+                    dim,
+                    dim,
+                    false,
+                    quant,
+                    &format!("{prefix}proj.v"),
+                )?,
             ]))
         };
         Ok(Self {
@@ -109,14 +141,30 @@ impl NativeMossBlock {
             q_norm: RmsNorm::load(&vb.pp("q_norm"), head_dim, EPS)?,
             k_norm: RmsNorm::load(&vb.pp("k_norm"), head_dim, EPS)?,
             qkv,
-            o: NativeLinearLayer::load_dense(&proj.pp("o"), dim, dim, false)?,
-            ffn_up_gate: NativeLinearLayer::load_dense(
+            o: NativeLinearLayer::load_with_quant(
+                &proj.pp("o"),
+                dim,
+                dim,
+                false,
+                quant,
+                &format!("{prefix}proj.o"),
+            )?,
+            ffn_up_gate: NativeLinearLayer::load_with_quant(
                 &proj.pp("ffn_up_gate"),
                 dim,
                 2 * ffn_dim,
                 false,
+                quant,
+                &format!("{prefix}proj.ffn_up_gate"),
             )?,
-            ffn_down: NativeLinearLayer::load_dense(&proj.pp("ffn_down"), ffn_dim, dim, false)?,
+            ffn_down: NativeLinearLayer::load_with_quant(
+                &proj.pp("ffn_down"),
+                ffn_dim,
+                dim,
+                false,
+                quant,
+                &format!("{prefix}proj.ffn_down"),
+            )?,
         })
     }
 

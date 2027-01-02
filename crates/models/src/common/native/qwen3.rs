@@ -101,24 +101,51 @@ pub struct NativeQwen3Attn {
 
 impl NativeQwen3Attn {
     pub fn load(vb: &VarPrefix, cfg: &Qwen3VariantConfig) -> Result<Self> {
+        Self::load_with_quant(vb, cfg, None, "")
+    }
+
+    pub fn load_with_quant(
+        vb: &VarPrefix,
+        cfg: &Qwen3VariantConfig,
+        quant: Option<&HashMap<String, NativeLinearLayer>>,
+        prefix: &str,
+    ) -> Result<Self> {
         let q_dim = cfg.num_attention_heads * cfg.head_dim;
         let kv_dim = cfg.num_key_value_heads * cfg.head_dim;
         let eps = cfg.rms_norm_eps as f32;
         Ok(Self {
-            q_proj: NativeLinearLayer::load_dense(&vb.pp("q_proj"), cfg.hidden_size, q_dim, false)?,
-            k_proj: NativeLinearLayer::load_dense(
+            q_proj: NativeLinearLayer::load_with_quant(
+                &vb.pp("q_proj"),
+                cfg.hidden_size,
+                q_dim,
+                false,
+                quant,
+                &format!("{prefix}q_proj"),
+            )?,
+            k_proj: NativeLinearLayer::load_with_quant(
                 &vb.pp("k_proj"),
                 cfg.hidden_size,
                 kv_dim,
                 false,
+                quant,
+                &format!("{prefix}k_proj"),
             )?,
-            v_proj: NativeLinearLayer::load_dense(
+            v_proj: NativeLinearLayer::load_with_quant(
                 &vb.pp("v_proj"),
                 cfg.hidden_size,
                 kv_dim,
                 false,
+                quant,
+                &format!("{prefix}v_proj"),
             )?,
-            o_proj: NativeLinearLayer::load_dense(&vb.pp("o_proj"), q_dim, cfg.hidden_size, false)?,
+            o_proj: NativeLinearLayer::load_with_quant(
+                &vb.pp("o_proj"),
+                q_dim,
+                cfg.hidden_size,
+                false,
+                quant,
+                &format!("{prefix}o_proj"),
+            )?,
             q_norm: RmsNorm::load(&vb.pp("q_norm"), cfg.head_dim, eps)?,
             k_norm: RmsNorm::load(&vb.pp("k_norm"), cfg.head_dim, eps)?,
             num_heads: cfg.num_attention_heads,
@@ -214,26 +241,46 @@ pub struct NativeQwen3Block {
 
 impl NativeQwen3Block {
     pub fn load(vb: &VarPrefix, cfg: &Qwen3VariantConfig) -> Result<Self> {
+        Self::load_with_quant(vb, cfg, None, "")
+    }
+
+    pub fn load_with_quant(
+        vb: &VarPrefix,
+        cfg: &Qwen3VariantConfig,
+        quant: Option<&HashMap<String, NativeLinearLayer>>,
+        prefix: &str,
+    ) -> Result<Self> {
         let eps = cfg.rms_norm_eps as f32;
         Ok(Self {
-            attn: NativeQwen3Attn::load(&vb.pp("self_attn"), cfg)?,
-            gate_proj: NativeLinearLayer::load_dense(
+            attn: NativeQwen3Attn::load_with_quant(
+                &vb.pp("self_attn"),
+                cfg,
+                quant,
+                &format!("{prefix}self_attn."),
+            )?,
+            gate_proj: NativeLinearLayer::load_with_quant(
                 &vb.pp("mlp.gate_proj"),
                 cfg.hidden_size,
                 cfg.intermediate_size,
                 false,
+                quant,
+                &format!("{prefix}mlp.gate_proj"),
             )?,
-            up_proj: NativeLinearLayer::load_dense(
+            up_proj: NativeLinearLayer::load_with_quant(
                 &vb.pp("mlp.up_proj"),
                 cfg.hidden_size,
                 cfg.intermediate_size,
                 false,
+                quant,
+                &format!("{prefix}mlp.up_proj"),
             )?,
-            down_proj: NativeLinearLayer::load_dense(
+            down_proj: NativeLinearLayer::load_with_quant(
                 &vb.pp("mlp.down_proj"),
                 cfg.intermediate_size,
                 cfg.hidden_size,
                 false,
+                quant,
+                &format!("{prefix}mlp.down_proj"),
             )?,
             input_layernorm: RmsNorm::load(&vb.pp("input_layernorm"), cfg.hidden_size, eps)?,
             post_attention_layernorm: RmsNorm::load(
@@ -291,12 +338,95 @@ impl NativeQwen3Block {
     }
 }
 
+fn build_regular_hadamard_f32(size: usize) -> Result<Vec<f32>> {
+    if !(size >= 4 && size.is_power_of_two() && size.trailing_zeros().is_multiple_of(2)) {
+        bail!("ConvRot Hadamard size must be a power of four, got {size}");
+    }
+    let h4: [f32; 16] = [
+        1.0, 1.0, 1.0, -1.0, 1.0, 1.0, -1.0, 1.0, 1.0, -1.0, 1.0, 1.0, -1.0, 1.0, 1.0, 1.0,
+    ];
+    let mut cur = h4.to_vec();
+    let mut cur_n = 4usize;
+    while cur_n < size {
+        let next_n = cur_n * 4;
+        let mut next = vec![0.0f32; next_n * next_n];
+        for r in 0..cur_n {
+            for c in 0..cur_n {
+                let v = cur[r * cur_n + c];
+                for hr in 0..4 {
+                    for hc in 0..4 {
+                        next[(r * 4 + hr) * next_n + (c * 4 + hc)] = v * h4[hr * 4 + hc];
+                    }
+                }
+            }
+        }
+        cur = next;
+        cur_n = next_n;
+    }
+    let inv_sqrt = 1.0f32 / (size as f32).sqrt();
+    for v in &mut cur {
+        *v *= inv_sqrt;
+    }
+    Ok(cur)
+}
+
+fn gather_int8_embed_rows(
+    weight: &Tensor,
+    scale: &Tensor,
+    convrot_groupsize: usize,
+    ids: &[u32],
+    dev: &Device,
+) -> Result<Tensor> {
+    let (vocab, hidden) = weight.dims2()?;
+    let w_cpu = weight.to_device(&Device::Cpu)?;
+    let s_cpu = scale.to_device(&Device::Cpu)?;
+    let w_bytes = w_cpu.host_bytes()?;
+    let s_vals = s_cpu.to_vec1::<f32>()?;
+    let mut out = vec![0.0f32; ids.len() * hidden];
+    for (row_i, &tok_id) in ids.iter().enumerate() {
+        let idx = tok_id as usize;
+        if idx >= vocab {
+            bail!("token id {idx} out of bounds for vocab {vocab}");
+        }
+        let sc = s_vals[idx];
+        let src = &w_bytes[idx * hidden..(idx + 1) * hidden];
+        let dst = &mut out[row_i * hidden..(row_i + 1) * hidden];
+        for (d, &q) in dst.iter_mut().zip(src.iter()) {
+            *d = (q as i8) as f32 * sc;
+        }
+    }
+    if convrot_groupsize > 0 {
+        if !hidden.is_multiple_of(convrot_groupsize) {
+            bail!("embed hidden {hidden} not divisible by convrot_groupsize {convrot_groupsize}");
+        }
+        let h = build_regular_hadamard_f32(convrot_groupsize)?;
+        let g = convrot_groupsize;
+        let mut tmp = vec![0.0f32; g];
+        for row in out.chunks_exact_mut(hidden) {
+            for grp in row.chunks_exact_mut(g) {
+                tmp.fill(0.0);
+                for (c, dst) in tmp.iter_mut().enumerate() {
+                    let mut acc = 0.0f32;
+                    for (r, &xv) in grp.iter().enumerate() {
+                        acc += xv * h[r * g + c];
+                    }
+                    *dst = acc;
+                }
+                grp.copy_from_slice(&tmp);
+            }
+        }
+    }
+    Ok(Tensor::from_slice(&out, (1, ids.len(), hidden), dev)?.to_dtype(DType::BF16)?)
+}
+
 /// Zero-Candle Qwen3 / Qwen3-VL text encoder backbone supporting
 /// `LastHiddenNormed`, `HiddenLayer(idx)`, and `MultiLayerConcat(taps)`.
 pub struct NativeQwen3Backbone {
     pub config: Qwen3VariantConfig,
     pub output_mode: Qwen3OutputMode,
     embed_weight: Tensor,
+    embed_scale: Option<Tensor>,
+    embed_convrot_groupsize: usize,
     layers: Vec<NativeQwen3Block>,
     final_norm: RmsNorm,
     rms_eps: f32,
@@ -308,17 +438,49 @@ impl NativeQwen3Backbone {
         output_mode: Qwen3OutputMode,
         vb: &VarPrefix,
     ) -> Result<Self> {
+        Self::from_var_prefix_with_quant(cfg, output_mode, vb, None, "")
+    }
+
+    pub fn from_var_prefix_with_quant(
+        cfg: Qwen3VariantConfig,
+        output_mode: Qwen3OutputMode,
+        vb: &VarPrefix,
+        quant: Option<&HashMap<String, NativeLinearLayer>>,
+        prefix: &str,
+    ) -> Result<Self> {
         let eps = cfg.rms_norm_eps as f32;
-        let embed_weight = vb.get((cfg.vocab_size, cfg.hidden_size), "embed_tokens.weight")?;
+        let emb_key = format!("{prefix}embed_tokens");
+        let (embed_weight, embed_scale, embed_convrot_groupsize) = if let Some(q) = quant
+            && let Some(NativeLinearLayer::Int8Rowwise {
+                weight,
+                scale,
+                convrot_groupsize,
+            }) = q.get(&emb_key)
+        {
+            (weight.clone(), Some(scale.clone()), *convrot_groupsize)
+        } else {
+            (
+                vb.get((cfg.vocab_size, cfg.hidden_size), "embed_tokens.weight")?,
+                None,
+                0,
+            )
+        };
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         for i in 0..cfg.num_hidden_layers {
-            layers.push(NativeQwen3Block::load(&vb.pp(format!("layers.{i}")), &cfg)?);
+            layers.push(NativeQwen3Block::load_with_quant(
+                &vb.pp(format!("layers.{i}")),
+                &cfg,
+                quant,
+                &format!("{prefix}layers.{i}."),
+            )?);
         }
         let final_norm = RmsNorm::load(&vb.pp("norm"), cfg.hidden_size, eps)?;
         Ok(Self {
             config: cfg,
             output_mode,
             embed_weight,
+            embed_scale,
+            embed_convrot_groupsize,
             layers,
             final_norm,
             rms_eps: eps,
@@ -332,13 +494,22 @@ impl NativeQwen3Backbone {
         pos_ids: &[u32],
         dev: &Device,
     ) -> Result<Tensor> {
-        let idx = Tensor::from_slice(ids, (ids.len(),), &self.embed_weight.device())?;
-        let mut x = self
-            .embed_weight
-            .index_select(&idx, 0)?
-            .to_device(dev)?
-            .to_dtype(DType::BF16)?
-            .unsqueeze(0)?;
+        let mut x = if let Some(scale) = &self.embed_scale {
+            gather_int8_embed_rows(
+                &self.embed_weight,
+                scale,
+                self.embed_convrot_groupsize,
+                ids,
+                dev,
+            )?
+        } else {
+            let idx = Tensor::from_slice(ids, (ids.len(),), &self.embed_weight.device())?;
+            self.embed_weight
+                .index_select(&idx, 0)?
+                .to_device(dev)?
+                .to_dtype(DType::BF16)?
+                .unsqueeze(0)?
+        };
 
         let (cos, sin) = compute_rope_1d(
             pos_ids,
@@ -449,15 +620,30 @@ impl NativeQwen3TextEncoder {
     ) -> Result<Self> {
         let tokenizer = crate::common::qwen3::load_qwen_tokenizer_from_dir(tok_dir)?;
         let ckpt = super::load_native_checkpoint(path, device, dtype, None)?;
-        let keys = ckpt.store.names();
+        let mut keys = ckpt.store.names();
+        for qk in ckpt.quant_layers.keys() {
+            keys.push(format!("{qk}.weight"));
+        }
         let (prefix, cfg) = crate::common::qwen3::detect_qwen3_prefix_and_config(&keys, &|name| {
-            ckpt.store
-                .load_tensor(name, None, None)
-                .ok()
-                .map(|t| t.dims().to_vec())
+            if let Ok(t) = ckpt.store.load_tensor(name, None, None) {
+                return Some(t.dims().to_vec());
+            }
+            if let Some(base) = name.strip_suffix(".weight")
+                && let Some(NativeLinearLayer::Int8Rowwise { weight, .. }) =
+                    ckpt.quant_layers.get(base)
+            {
+                return Some(weight.dims().to_vec());
+            }
+            None
         })?;
         let root = ckpt.var_prefix().pp(prefix.trim_end_matches('.'));
-        let backbone = NativeQwen3Backbone::from_var_prefix(cfg, output_mode, &root)?;
+        let backbone = NativeQwen3Backbone::from_var_prefix_with_quant(
+            cfg,
+            output_mode,
+            &root,
+            Some(&ckpt.quant_layers),
+            &prefix,
+        )?;
         Ok(Self::from_backbone(
             backbone,
             prompt_profile,

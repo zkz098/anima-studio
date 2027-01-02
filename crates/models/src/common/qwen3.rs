@@ -30,6 +30,22 @@ pub struct Qwen3VariantConfig {
 }
 
 impl Qwen3VariantConfig {
+    pub fn qwen3_06b() -> Self {
+        Self {
+            name: "qwen3-0.6b",
+            vocab_size: 151936,
+            hidden_size: 1024,
+            intermediate_size: 3072,
+            num_hidden_layers: 28,
+            num_attention_heads: 16,
+            num_key_value_heads: 8,
+            head_dim: 128,
+            rms_norm_eps: 1e-6,
+            rope_theta: 1_000_000.0,
+            is_vl: false,
+        }
+    }
+
     pub fn qwen3_4b() -> Self {
         Self {
             name: "qwen3-4b",
@@ -191,6 +207,7 @@ pub fn detect_qwen3_prefix_and_config(
                 (true, 4096..) => Qwen3VariantConfig::qwen3vl_8b(),
                 (true, _) => Qwen3VariantConfig::qwen3vl_4b(),
                 (false, 4096..) => Qwen3VariantConfig::qwen3_8b(),
+                (false, ..=1536) => Qwen3VariantConfig::qwen3_06b(),
                 (false, _) => Qwen3VariantConfig::qwen3_4b(),
             };
             return Ok((prefix.to_string(), cfg));
