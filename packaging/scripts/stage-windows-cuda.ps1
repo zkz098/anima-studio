@@ -93,9 +93,19 @@ try {
     if (Test-Path -LiteralPath $RuntimeArchiveOut) {
         Remove-Item -LiteralPath $RuntimeArchiveOut -Force
     }
-    & $LauncherBinaryPath --pack-runtime $tmpRuntimeDir $RuntimeArchiveOut
-    if ($LASTEXITCODE -ne 0) {
-        throw "Failed to pack CUDA runtime archive with $LauncherBinaryPath (exit code $LASTEXITCODE)"
+    # anima-studio.exe uses windows_subsystem="windows" in release builds, so PowerShell's `&`
+    # returns immediately without waiting. Use Start-Process -Wait -PassThru to wait reliably.
+    $packArgs = @(
+        "--pack-runtime",
+        "`"$tmpRuntimeDir`"",
+        "`"$RuntimeArchiveOut`""
+    )
+    $packProc = Start-Process -FilePath $LauncherBinaryPath `
+        -ArgumentList $packArgs `
+        -WorkingDirectory (Get-Location).Path `
+        -NoNewWindow -Wait -PassThru
+    if ($packProc.ExitCode -ne 0) {
+        throw "Failed to pack CUDA runtime archive with $LauncherBinaryPath (exit code $($packProc.ExitCode))"
     }
 } finally {
     if (Test-Path -LiteralPath $tmpRuntimeDir) {
