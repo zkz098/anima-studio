@@ -4,6 +4,8 @@ mod dit_ops;
 mod dit_text;
 #[cfg(feature = "cuda")]
 pub mod native_block;
+#[cfg(feature = "cuda")]
+pub mod native_dit;
 mod qwen35_attn;
 pub mod sampler;
 pub mod text_encoder;

@@ -490,6 +490,31 @@ impl MossImageDiT {
             vb_cpu.pp(prefix.trim_end_matches('.'))
         };
 
+        let mut model = Self::build_from_roots(
+            cfg,
+            prefix,
+            &root_gpu,
+            &root_cpu,
+            Some(&quant_store),
+            device,
+            dtype,
+            resident_blocks,
+        )?;
+        model.refresh_pinned_cpu_layers();
+        Ok(model)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn build_from_roots(
+        cfg: MossImageConfig,
+        prefix: &str,
+        root_gpu: &VarBuilder,
+        root_cpu: &VarBuilder,
+        quant: Option<&NativeQuantWeights>,
+        device: &Device,
+        dtype: DType,
+        resident_blocks: Option<usize>,
+    ) -> Result<Self> {
         let dim = cfg.dim;
         let video_embedder = load_dense_linear(
             root_gpu.pp("video_embedder"),
@@ -517,7 +542,6 @@ impl MossImageDiT {
         )?;
         let video_head_modulation =
             load_dense_linear(root_gpu.pp("video_head_modulation"), dim, 2 * dim, true)?;
-
         let mut layers = Vec::with_capacity(cfg.num_layers);
         for i in 0..cfg.num_layers {
             let on_cpu = resident_blocks.is_some_and(|keep| i >= keep) && device.is_cuda();
@@ -526,16 +550,14 @@ impl MossImageDiT {
             } else {
                 root_gpu.pp(format!("layers.{i}"))
             };
-            let full_prefix = format!("{prefix}layers.{i}.");
             layers.push(MossBlock::load(
                 block_vb,
-                &full_prefix,
+                &format!("{prefix}layers.{i}."),
                 &cfg,
-                Some(&quant_store),
+                quant,
             )?);
         }
-
-        let mut model = Self {
+        Ok(Self {
             config: cfg,
             video_embedder,
             text_embedder,
@@ -549,9 +571,7 @@ impl MossImageDiT {
             video_head_modulation,
             compute_device: device.clone(),
             compute_dtype: dtype,
-        };
-        model.refresh_pinned_cpu_layers();
-        Ok(model)
+        })
     }
 
     pub fn total_block_count(&self) -> usize {

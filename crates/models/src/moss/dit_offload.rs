@@ -140,4 +140,14 @@ impl MossImageDiT {
         }
         Ok(hidden)
     }
+
+    #[cfg(all(test, feature = "cuda"))]
+    pub(crate) fn from_varbuilder(
+        cfg: super::MossImageConfig,
+        vb: candle_nn::VarBuilder,
+        device: &candle_core::Device,
+        dtype: candle_core::DType,
+    ) -> anyhow::Result<Self> {
+        Self::build_from_roots(cfg, "", &vb, &vb, None, device, dtype, None)
+    }
 }

@@ -1,5 +1,7 @@
 pub mod embed;
 pub mod linear;
+pub mod qwen3;
+pub mod vae;
 pub mod vae_nhwc;
 
 use std::sync::{Arc, OnceLock};
@@ -9,6 +11,11 @@ use anyhow::{Result, anyhow};
 
 pub use self::embed::{native_embed_nd_rope, native_timestep_embedding};
 pub use self::linear::NativeLinearLayer;
+pub use self::qwen3::{NativeQwen3Attn, NativeQwen3Backbone, NativeQwen3Block};
+pub use self::vae::{
+    NativeFlux1VaeDecoder, NativeVaeAttnBlock, NativeVaeMidBlock, NativeVaeResnetBlock,
+    NativeVaeUpStage,
+};
 pub use self::vae_nhwc::{NativeVaeConv2d, NativeVaeGroupNorm};
 
 static DEFAULT_CUDA_CTX: OnceLock<Arc<CudaContext>> = OnceLock::new();
