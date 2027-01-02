@@ -8,7 +8,7 @@ mod cutile_fa_cubins;
 #[cfg(feature = "cutile")]
 mod cutile_poc;
 mod dit_fused_ops;
-mod ffi;
+pub(crate) mod ffi;
 mod fused_gate;
 mod fused_norm;
 mod linear_ops;
@@ -111,4 +111,36 @@ pub(super) fn f64_ptr<'a>(
     let (_, guard) = slice.device_ptr(stream);
     let (ptr, _) = slice.slice(offset..).device_ptr(stream);
     Ok((ptr, guard))
+}
+
+pub(super) fn bf16_out_tensor(
+    slice: candle_core::cuda_backend::cudarc::driver::CudaSlice<bf16>,
+    device: candle_core::cuda_backend::CudaDevice,
+    shape: candle_core::Shape,
+) -> candle_core::Tensor {
+    candle_core::Tensor::from_storage(
+        candle_core::Storage::Cuda(CudaStorage {
+            slice: candle_core::cuda_backend::CudaStorageSlice::BF16(slice),
+            device,
+        }),
+        shape,
+        candle_core::op::BackpropOp::none(),
+        false,
+    )
+}
+
+pub(super) fn u8_out_tensor(
+    slice: candle_core::cuda_backend::cudarc::driver::CudaSlice<u8>,
+    device: candle_core::cuda_backend::CudaDevice,
+    shape: candle_core::Shape,
+) -> candle_core::Tensor {
+    candle_core::Tensor::from_storage(
+        candle_core::Storage::Cuda(CudaStorage {
+            slice: candle_core::cuda_backend::CudaStorageSlice::U8(slice),
+            device,
+        }),
+        shape,
+        candle_core::op::BackpropOp::none(),
+        false,
+    )
 }

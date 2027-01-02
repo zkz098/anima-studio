@@ -1,89 +1,15 @@
 use std::ffi::c_void;
 
-use candle_core::cuda_backend::CudaStorageSlice;
 use candle_core::cuda_backend::cudarc::driver::DevicePtr;
-use candle_core::{CpuStorage, CudaStorage, CustomOp3, Layout, Result, Shape, Tensor, bail};
+use candle_core::{Result, Shape, Storage, Tensor, bail};
 use half::bf16;
 
-use super::bf16_ptr;
 use super::cutile_fa_aot::{
     cutile_fa_aot_bhsd_bf16, cutile_fa_aot_bshd_bf16, cutile_fa_aot_bshd_strided_v_bf16,
     cutile_fa_aot_supported,
 };
 use super::ffi::*;
-
-struct FlashAttnOp {
-    scale: f32,
-    is_causal: bool,
-}
-
-impl CustomOp3 for FlashAttnOp {
-    fn name(&self) -> &'static str {
-        "anima_flash_attn_bf16"
-    }
-
-    fn cpu_fwd(
-        &self,
-        _s1: &CpuStorage,
-        _l1: &Layout,
-        _s2: &CpuStorage,
-        _l2: &Layout,
-        _s3: &CpuStorage,
-        _l3: &Layout,
-    ) -> Result<(CpuStorage, Shape)> {
-        bail!("anima_flash_attn_bf16 is CUDA-only")
-    }
-
-    fn cuda_fwd(
-        &self,
-        s_q: &CudaStorage,
-        l_q: &Layout,
-        s_k: &CudaStorage,
-        l_k: &Layout,
-        s_v: &CudaStorage,
-        l_v: &Layout,
-    ) -> Result<(CudaStorage, Shape)> {
-        let (b, h, sq, d) = l_q.shape().dims4()?;
-        let (_bk, _hk, sk, _dk) = l_k.shape().dims4()?;
-        let dev = s_q.device.clone();
-        let stream = dev.cuda_stream();
-        // SAFETY: Output buffer is fully written by the immediately following CUDA kernel/memcpy before any read.
-        let out_slice = unsafe { dev.alloc::<bf16>(b * h * sq * d) }?;
-
-        let (qp, _gq) = bf16_ptr(s_q, l_q, &stream)?;
-        let (kp, _gk) = bf16_ptr(s_k, l_k, &stream)?;
-        let (vp, _gv) = bf16_ptr(s_v, l_v, &stream)?;
-        let rc = {
-            let (op, _go) = out_slice.device_ptr(&stream);
-            // SAFETY: All device pointers passed to `anima_flash_attn_bf16` come from live `CudaStorage` allocations with validated shapes/dtypes on the active stream.
-            unsafe {
-                anima_flash_attn_bf16(
-                    qp as *const c_void,
-                    kp as *const c_void,
-                    vp as *const c_void,
-                    op as *mut c_void,
-                    b as i32,
-                    h as i32,
-                    sq as i32,
-                    sk as i32,
-                    d as i32,
-                    self.scale,
-                    i32::from(self.is_causal),
-                    stream.cu_stream() as *mut c_void,
-                )
-            }
-        };
-        if rc != 0 {
-            bail!("anima_flash_attn_bf16 failed with error code {rc} (D={d})");
-        }
-
-        let out_storage = CudaStorage {
-            slice: CudaStorageSlice::BF16(out_slice),
-            device: dev,
-        };
-        Ok((out_storage, Shape::from_dims(&[b, h, sq, d])))
-    }
-}
+use super::{bf16_out_tensor, bf16_ptr};
 
 fn repeat_kv_heads_bhsd(x: &Tensor, repeat: usize) -> Result<Tensor> {
     if repeat == 1 {
@@ -127,7 +53,51 @@ pub fn flash_attn_bf16(
     let q = q.contiguous()?;
     let k = k.contiguous()?;
     let v = v.contiguous()?;
-    q.apply_op3_no_bwd(&k, &v, &FlashAttnOp { scale, is_causal })
+    let (b, h, sq, d) = q.dims4()?;
+    let (_bk, _hk, sk, _dk) = k.dims4()?;
+
+    let (sq_s, lq) = q.storage_and_layout();
+    let (sk_s, lk) = k.storage_and_layout();
+    let (sv_s, lv) = v.storage_and_layout();
+    let (Storage::Cuda(s_q), Storage::Cuda(s_k), Storage::Cuda(s_v)) = (&*sq_s, &*sk_s, &*sv_s)
+    else {
+        bail!("anima_flash_attn_bf16 is CUDA-only");
+    };
+    let dev = s_q.device.clone();
+    let stream = dev.cuda_stream();
+    // SAFETY: Output buffer is fully written by the immediately following CUDA kernel before any read.
+    let out_slice = unsafe { dev.alloc::<bf16>(b * h * sq * d) }?;
+    let (qp, _gq) = bf16_ptr(s_q, lq, &stream)?;
+    let (kp, _gk) = bf16_ptr(s_k, lk, &stream)?;
+    let (vp, _gv) = bf16_ptr(s_v, lv, &stream)?;
+    let rc = {
+        let (op, _go) = out_slice.device_ptr(&stream);
+        // SAFETY: All device pointers come from live `CudaStorage` allocations with validated shapes/dtypes on the active stream.
+        unsafe {
+            anima_flash_attn_bf16(
+                qp as *const c_void,
+                kp as *const c_void,
+                vp as *const c_void,
+                op as *mut c_void,
+                b as i32,
+                h as i32,
+                sq as i32,
+                sk as i32,
+                d as i32,
+                scale,
+                i32::from(is_causal),
+                stream.cu_stream() as *mut c_void,
+            )
+        }
+    };
+    if rc != 0 {
+        bail!("anima_flash_attn_bf16 failed with error code {rc} (D={d})");
+    }
+    Ok(bf16_out_tensor(
+        out_slice,
+        dev,
+        Shape::from_dims(&[b, h, sq, d]),
+    ))
 }
 
 pub fn flash_attn_fa2_bshd(
@@ -176,88 +146,73 @@ pub fn flash_attn_fa2_bshd_strided_v(
     flash_attn_fa2_bshd(q, k, &v, scale, is_causal)
 }
 
-struct Sage2ppBshdAttnOp {
+fn sage2pp_bshd_impl(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
     v_row_stride: usize,
     v_col_offset: usize,
     scale: f32,
     is_causal: bool,
-}
-
-impl CustomOp3 for Sage2ppBshdAttnOp {
-    fn name(&self) -> &'static str {
-        "anima_sage2pp_bshd_bf16"
+) -> Result<Tensor> {
+    let q = q.contiguous()?;
+    let k = k.contiguous()?;
+    let v = v.contiguous()?;
+    let (b, sq, h, d) = q.dims4()?;
+    let (bk, sk, h_k, dk) = k.dims4()?;
+    if bk != b || dk != d || h_k == 0 || !h.is_multiple_of(h_k) || (d != 64 && d != 128) {
+        bail!(
+            "anima_sage2pp_bshd_bf16 invalid shapes: q={:?}, k={:?}, v={:?}",
+            q.shape(),
+            k.shape(),
+            v.shape()
+        );
     }
-
-    fn cpu_fwd(
-        &self,
-        _s1: &CpuStorage,
-        _l1: &Layout,
-        _s2: &CpuStorage,
-        _l2: &Layout,
-        _s3: &CpuStorage,
-        _l3: &Layout,
-    ) -> Result<(CpuStorage, Shape)> {
-        bail!("anima_sage2pp_bshd_bf16 is CUDA-only")
-    }
-
-    fn cuda_fwd(
-        &self,
-        s_q: &CudaStorage,
-        l_q: &Layout,
-        s_k: &CudaStorage,
-        l_k: &Layout,
-        s_v: &CudaStorage,
-        l_v: &Layout,
-    ) -> Result<(CudaStorage, Shape)> {
-        let (b, sq, h, d) = l_q.shape().dims4()?;
-        let (bk, sk, h_k, dk) = l_k.shape().dims4()?;
-        if bk != b || dk != d || h_k == 0 || h % h_k != 0 || (d != 64 && d != 128) {
-            bail!(
-                "anima_sage2pp_bshd_bf16 invalid shapes: q={:?}, k={:?}, v={:?}",
-                l_q.shape(),
-                l_k.shape(),
-                l_v.shape()
-            );
+    let (sq_s, lq) = q.storage_and_layout();
+    let (sk_s, lk) = k.storage_and_layout();
+    let (sv_s, lv) = v.storage_and_layout();
+    let (Storage::Cuda(s_q), Storage::Cuda(s_k), Storage::Cuda(s_v)) = (&*sq_s, &*sk_s, &*sv_s)
+    else {
+        bail!("anima_sage2pp_bshd_bf16 is CUDA-only");
+    };
+    let dev = s_q.device.clone();
+    let stream = dev.cuda_stream();
+    // SAFETY: Output buffer is fully written by the immediately following CUDA kernel before any read.
+    let out_slice = unsafe { dev.alloc::<bf16>(b * sq * h * d) }?;
+    let (qp, _gq) = bf16_ptr(s_q, lq, &stream)?;
+    let (kp, _gk) = bf16_ptr(s_k, lk, &stream)?;
+    let (vp, _gv) = bf16_ptr(s_v, lv, &stream)?;
+    let rc = {
+        let (op, _go) = out_slice.device_ptr(&stream);
+        // SAFETY: All device pointers come from live `CudaStorage` allocations with validated shapes/dtypes on the active stream.
+        unsafe {
+            anima_sage2pp_bshd_bf16(
+                qp as *const c_void,
+                kp as *const c_void,
+                vp as *const c_void,
+                op as *mut c_void,
+                b as i32,
+                sq as i32,
+                sk as i32,
+                h as i32,
+                h_k as i32,
+                d as i32,
+                v_row_stride as i32,
+                v_col_offset as i32,
+                scale,
+                i32::from(is_causal),
+                stream.cu_stream() as *mut c_void,
+            )
         }
-        let dev = s_q.device.clone();
-        let stream = dev.cuda_stream();
-        // SAFETY: Output buffer is fully written by the immediately following CUDA kernel/memcpy before any read.
-        let out_slice = unsafe { dev.alloc::<bf16>(b * sq * h * d) }?;
-        let (qp, _gq) = bf16_ptr(s_q, l_q, &stream)?;
-        let (kp, _gk) = bf16_ptr(s_k, l_k, &stream)?;
-        let (vp, _gv) = bf16_ptr(s_v, l_v, &stream)?;
-        let rc = {
-            let (op, _go) = out_slice.device_ptr(&stream);
-            // SAFETY: All device pointers passed to `anima_sage2pp_bshd_bf16` come from live `CudaStorage` allocations with validated shapes/dtypes on the active stream.
-            unsafe {
-                anima_sage2pp_bshd_bf16(
-                    qp as *const c_void,
-                    kp as *const c_void,
-                    vp as *const c_void,
-                    op as *mut c_void,
-                    b as i32,
-                    sq as i32,
-                    sk as i32,
-                    h as i32,
-                    h_k as i32,
-                    d as i32,
-                    self.v_row_stride as i32,
-                    self.v_col_offset as i32,
-                    self.scale,
-                    i32::from(self.is_causal),
-                    stream.cu_stream() as *mut c_void,
-                )
-            }
-        };
-        if rc != 0 {
-            bail!("anima_sage2pp_bshd_bf16 failed with error code {rc}");
-        }
-        let out_storage = CudaStorage {
-            slice: CudaStorageSlice::BF16(out_slice),
-            device: dev,
-        };
-        Ok((out_storage, Shape::from_dims(&[b, sq, h, d])))
+    };
+    if rc != 0 {
+        bail!("anima_sage2pp_bshd_bf16 failed with error code {rc}");
     }
+    Ok(bf16_out_tensor(
+        out_slice,
+        dev,
+        Shape::from_dims(&[b, sq, h, d]),
+    ))
 }
 
 pub fn sage2pp_bshd_bf16(
@@ -268,19 +223,7 @@ pub fn sage2pp_bshd_bf16(
     is_causal: bool,
 ) -> Result<Tensor> {
     let (_b, _sk, h_k, d) = k.dims4()?;
-    let q = q.contiguous()?;
-    let k = k.contiguous()?;
-    let v = v.contiguous()?;
-    q.apply_op3_no_bwd(
-        &k,
-        &v,
-        &Sage2ppBshdAttnOp {
-            v_row_stride: h_k * d,
-            v_col_offset: 0,
-            scale,
-            is_causal,
-        },
-    )
+    sage2pp_bshd_impl(q, k, v, h_k * d, 0, scale, is_causal)
 }
 
 pub fn sage2pp_bshd_strided_v_bf16(
@@ -292,17 +235,5 @@ pub fn sage2pp_bshd_strided_v_bf16(
     scale: f32,
     is_causal: bool,
 ) -> Result<Tensor> {
-    let q = q.contiguous()?;
-    let k = k.contiguous()?;
-    let v_packed = v_packed.contiguous()?;
-    q.apply_op3_no_bwd(
-        &k,
-        &v_packed,
-        &Sage2ppBshdAttnOp {
-            v_row_stride,
-            v_col_offset,
-            scale,
-            is_causal,
-        },
-    )
+    sage2pp_bshd_impl(q, k, v_packed, v_row_stride, v_col_offset, scale, is_causal)
 }

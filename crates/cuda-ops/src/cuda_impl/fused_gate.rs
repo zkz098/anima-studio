@@ -1,99 +1,11 @@
 use std::ffi::c_void;
 
-use candle_core::cuda_backend::CudaStorageSlice;
 use candle_core::cuda_backend::cudarc::driver::DevicePtr;
-use candle_core::{
-    CpuStorage, CudaStorage, CustomOp2, CustomOp3, DType, Layout, Result, Shape, Storage, Tensor,
-    bail,
-};
+use candle_core::{DType, Result, Shape, Storage, Tensor, bail};
 use half::bf16;
 
-use super::bf16_ptr;
 use super::ffi::*;
-
-struct FusedRmsNormRope3dOp<'a> {
-    weight: &'a Tensor,
-    b: usize,
-    s: usize,
-    h: usize,
-    d: usize,
-    x_row_stride: usize,
-    x_col_offset: usize,
-    eps: f32,
-}
-
-impl CustomOp3 for FusedRmsNormRope3dOp<'_> {
-    fn name(&self) -> &'static str {
-        "anima_fused_rmsnorm_rope_3d_bshd_bf16"
-    }
-
-    fn cpu_fwd(
-        &self,
-        _s1: &CpuStorage,
-        _l1: &Layout,
-        _s2: &CpuStorage,
-        _l2: &Layout,
-        _s3: &CpuStorage,
-        _l3: &Layout,
-    ) -> Result<(CpuStorage, Shape)> {
-        bail!("anima_fused_rmsnorm_rope_3d_bshd_bf16 is CUDA-only")
-    }
-
-    fn cuda_fwd(
-        &self,
-        s_x: &CudaStorage,
-        l_x: &Layout,
-        s_cos: &CudaStorage,
-        l_cos: &Layout,
-        s_sin: &CudaStorage,
-        l_sin: &Layout,
-    ) -> Result<(CudaStorage, Shape)> {
-        let dev = s_x.device.clone();
-        let stream = dev.cuda_stream();
-        // SAFETY: Output buffer is fully written by the immediately following CUDA kernel/memcpy before any read.
-        let out_slice = unsafe { dev.alloc::<bf16>(self.b * self.s * self.h * self.d) }?;
-        let (ws, wl) = self.weight.storage_and_layout();
-        let Storage::Cuda(wc) = &*ws else {
-            bail!("fused_rmsnorm_rope_3d_bshd_bf16 requires CUDA weight");
-        };
-        let (xp, _gx) = bf16_ptr(s_x, l_x, &stream)?;
-        let (wp, _gw) = bf16_ptr(wc, wl, &stream)?;
-        let (cp, _gc) = bf16_ptr(s_cos, l_cos, &stream)?;
-        let (sp, _gs) = bf16_ptr(s_sin, l_sin, &stream)?;
-        let rc = {
-            let (op, _go) = out_slice.device_ptr(&stream);
-            // SAFETY: All device pointers passed to `anima_fused_rmsnorm_rope_3d_bshd_bf16` come from live `CudaStorage` allocations with validated shapes/dtypes on the active stream.
-            unsafe {
-                anima_fused_rmsnorm_rope_3d_bshd_bf16(
-                    xp as *const c_void,
-                    wp as *const c_void,
-                    cp as *const c_void,
-                    sp as *const c_void,
-                    op as *mut c_void,
-                    self.b as i32,
-                    self.s as i32,
-                    self.h as i32,
-                    self.d as i32,
-                    self.x_row_stride as i32,
-                    self.x_col_offset as i32,
-                    self.eps,
-                    stream.cu_stream() as *mut c_void,
-                )
-            }
-        };
-        if rc != 0 {
-            bail!("anima_fused_rmsnorm_rope_3d_bshd_bf16 failed with error code {rc}");
-        }
-        let out_storage = CudaStorage {
-            slice: CudaStorageSlice::BF16(out_slice),
-            device: dev,
-        };
-        Ok((
-            out_storage,
-            Shape::from_dims(&[self.b, self.s, self.h, self.d]),
-        ))
-    }
-}
+use super::{bf16_out_tensor, bf16_ptr};
 
 #[allow(clippy::too_many_arguments)]
 pub fn fused_rmsnorm_rope_3d_bshd_bf16(
@@ -113,82 +25,53 @@ pub fn fused_rmsnorm_rope_3d_bshd_bf16(
     let w = weight.contiguous()?;
     let cos = cos.reshape((s, d))?.contiguous()?;
     let sin = sin.reshape((s, d))?.contiguous()?;
-    x.apply_op3_no_bwd(
-        &cos,
-        &sin,
-        &FusedRmsNormRope3dOp {
-            weight: &w,
-            b,
-            s,
-            h,
-            d,
-            x_row_stride,
-            x_col_offset,
-            eps,
-        },
-    )
-}
 
-struct FusedChannelRmsNormOp {
-    b: usize,
-    c: usize,
-    hw: usize,
-    apply_silu: bool,
-}
-
-impl CustomOp2 for FusedChannelRmsNormOp {
-    fn name(&self) -> &'static str {
-        "anima_fused_channel_rmsnorm_bf16"
-    }
-
-    fn cpu_fwd(
-        &self,
-        _s1: &CpuStorage,
-        _l1: &Layout,
-        _s2: &CpuStorage,
-        _l2: &Layout,
-    ) -> Result<(CpuStorage, Shape)> {
-        bail!("anima_fused_channel_rmsnorm_bf16 is CUDA-only")
-    }
-
-    fn cuda_fwd(
-        &self,
-        s_x: &CudaStorage,
-        l_x: &Layout,
-        s_g: &CudaStorage,
-        l_g: &Layout,
-    ) -> Result<(CudaStorage, Shape)> {
-        let dev = s_x.device.clone();
-        let stream = dev.cuda_stream();
-        // SAFETY: Output buffer is fully written by the immediately following CUDA kernel/memcpy before any read.
-        let out_slice = unsafe { dev.alloc::<bf16>(self.b * self.c * self.hw) }?;
-        let (xp, _gx) = bf16_ptr(s_x, l_x, &stream)?;
-        let (gp, _gg) = bf16_ptr(s_g, l_g, &stream)?;
-        let rc = {
-            let (op, _go) = out_slice.device_ptr(&stream);
-            // SAFETY: All device pointers passed to `anima_fused_channel_rmsnorm_bf16` come from live `CudaStorage` allocations with validated shapes/dtypes on the active stream.
-            unsafe {
-                anima_fused_channel_rmsnorm_bf16(
-                    xp as *const c_void,
-                    gp as *const c_void,
-                    op as *mut c_void,
-                    self.b as i32,
-                    self.c as i32,
-                    self.hw as i32,
-                    i32::from(self.apply_silu),
-                    stream.cu_stream() as *mut c_void,
-                )
-            }
-        };
-        if rc != 0 {
-            bail!("anima_fused_channel_rmsnorm_bf16 failed with error code {rc}");
+    let (sx, lx) = x.storage_and_layout();
+    let (sw, lw) = w.storage_and_layout();
+    let (sc, lc) = cos.storage_and_layout();
+    let (ss, ls) = sin.storage_and_layout();
+    let (Storage::Cuda(s_x), Storage::Cuda(wc), Storage::Cuda(s_cos), Storage::Cuda(s_sin)) =
+        (&*sx, &*sw, &*sc, &*ss)
+    else {
+        bail!("fused_rmsnorm_rope_3d_bshd_bf16 requires CUDA tensors");
+    };
+    let dev = s_x.device.clone();
+    let stream = dev.cuda_stream();
+    // SAFETY: Output buffer is fully written by the immediately following CUDA kernel before any read.
+    let out_slice = unsafe { dev.alloc::<bf16>(b * s * h * d) }?;
+    let (xp, _gx) = bf16_ptr(s_x, lx, &stream)?;
+    let (wp, _gw) = bf16_ptr(wc, lw, &stream)?;
+    let (cp, _gc) = bf16_ptr(s_cos, lc, &stream)?;
+    let (sp, _gs) = bf16_ptr(s_sin, ls, &stream)?;
+    let rc = {
+        let (op, _go) = out_slice.device_ptr(&stream);
+        // SAFETY: All device pointers come from live `CudaStorage` allocations with validated shapes/dtypes on the active stream.
+        unsafe {
+            anima_fused_rmsnorm_rope_3d_bshd_bf16(
+                xp as *const c_void,
+                wp as *const c_void,
+                cp as *const c_void,
+                sp as *const c_void,
+                op as *mut c_void,
+                b as i32,
+                s as i32,
+                h as i32,
+                d as i32,
+                x_row_stride as i32,
+                x_col_offset as i32,
+                eps,
+                stream.cu_stream() as *mut c_void,
+            )
         }
-        let out_storage = CudaStorage {
-            slice: CudaStorageSlice::BF16(out_slice),
-            device: dev,
-        };
-        Ok((out_storage, l_x.shape().clone()))
+    };
+    if rc != 0 {
+        bail!("anima_fused_rmsnorm_rope_3d_bshd_bf16 failed with error code {rc}");
     }
+    Ok(bf16_out_tensor(
+        out_slice,
+        dev,
+        Shape::from_dims(&[b, s, h, d]),
+    ))
 }
 
 pub fn fused_channel_rmsnorm_bf16(x: &Tensor, gamma: &Tensor, apply_silu: bool) -> Result<Tensor> {
@@ -203,97 +86,37 @@ pub fn fused_channel_rmsnorm_bf16(x: &Tensor, gamma: &Tensor, apply_silu: bool) 
     }
     let x = x.contiguous()?;
     let g = gamma.reshape((c,))?.contiguous()?;
-    x.apply_op2_no_bwd(
-        &g,
-        &FusedChannelRmsNormOp {
-            b,
-            c,
-            hw,
-            apply_silu,
-        },
-    )
-}
-
-struct ResidualGateAdalnPackedOp<'a> {
-    mod_next: &'a Tensor,
-    g: usize,
-    s: usize,
-    d: usize,
-    mod_prev_stride: usize,
-    mod_next_stride: usize,
-    eps: f32,
-}
-
-impl CustomOp3 for ResidualGateAdalnPackedOp<'_> {
-    fn name(&self) -> &'static str {
-        "anima_residual_gate_adaln_layernorm_packed_bf16"
-    }
-
-    fn cpu_fwd(
-        &self,
-        _s1: &CpuStorage,
-        _l1: &Layout,
-        _s2: &CpuStorage,
-        _l2: &Layout,
-        _s3: &CpuStorage,
-        _l3: &Layout,
-    ) -> Result<(CpuStorage, Shape)> {
-        bail!("anima_residual_gate_adaln_layernorm_packed_bf16 is CUDA-only")
-    }
-
-    fn cuda_fwd(
-        &self,
-        s_x: &CudaStorage,
-        l_x: &Layout,
-        s_y: &CudaStorage,
-        l_y: &Layout,
-        s_mp: &CudaStorage,
-        l_mp: &Layout,
-    ) -> Result<(CudaStorage, Shape)> {
-        let m = self.g * self.s;
-        let (mn_s, mn_l) = self.mod_next.storage_and_layout();
-        let Storage::Cuda(mnc) = &*mn_s else {
-            bail!("residual_gate_adaln_layernorm_packed requires CUDA mod_next");
-        };
-        let dev = s_x.device.clone();
-        let stream = dev.cuda_stream();
-        // SAFETY: Output buffer is fully written by the immediately following CUDA kernel/memcpy before any read.
-        let out_slice = unsafe { dev.alloc::<bf16>(2 * m * self.d) }?;
-        let (xp, _gx) = bf16_ptr(s_x, l_x, &stream)?;
-        let (yp, _gy) = bf16_ptr(s_y, l_y, &stream)?;
-        let (mpp, _gmp) = bf16_ptr(s_mp, l_mp, &stream)?;
-        let (mnp, _gmn) = bf16_ptr(mnc, mn_l, &stream)?;
-        let rc = {
-            let (op_base, _go) = out_slice.device_ptr(&stream);
-            let plane_bytes = (m * self.d * 2) as u64;
-            // SAFETY: All device pointers passed to `anima_residual_gate_adaln_layernorm_packed_bf16` come from live `CudaStorage` allocations with validated shapes/dtypes on the active stream.
-            unsafe {
-                anima_residual_gate_adaln_layernorm_packed_bf16(
-                    xp as *const c_void,
-                    yp as *const c_void,
-                    mpp as *const c_void,
-                    mnp as *const c_void,
-                    op_base as *mut c_void,
-                    (op_base + plane_bytes) as *mut c_void,
-                    self.g as i32,
-                    self.s as i32,
-                    self.d as i32,
-                    self.mod_prev_stride as i32,
-                    self.mod_next_stride as i32,
-                    self.eps,
-                    stream.cu_stream() as *mut c_void,
-                )
-            }
-        };
-        if rc != 0 {
-            bail!("anima_residual_gate_adaln_layernorm_packed_bf16 failed with error code {rc}");
+    let (sx, lx) = x.storage_and_layout();
+    let (sg, lg) = g.storage_and_layout();
+    let (Storage::Cuda(s_x), Storage::Cuda(s_g)) = (&*sx, &*sg) else {
+        bail!("anima_fused_channel_rmsnorm_bf16 is CUDA-only");
+    };
+    let dev = s_x.device.clone();
+    let stream = dev.cuda_stream();
+    // SAFETY: Output buffer is fully written by the immediately following CUDA kernel before any read.
+    let out_slice = unsafe { dev.alloc::<bf16>(b * c * hw) }?;
+    let (xp, _gx) = bf16_ptr(s_x, lx, &stream)?;
+    let (gp, _gg) = bf16_ptr(s_g, lg, &stream)?;
+    let rc = {
+        let (op, _go) = out_slice.device_ptr(&stream);
+        // SAFETY: All device pointers come from live `CudaStorage` allocations with validated shapes/dtypes on the active stream.
+        unsafe {
+            anima_fused_channel_rmsnorm_bf16(
+                xp as *const c_void,
+                gp as *const c_void,
+                op as *mut c_void,
+                b as i32,
+                c as i32,
+                hw as i32,
+                i32::from(apply_silu),
+                stream.cu_stream() as *mut c_void,
+            )
         }
-        let out_storage = CudaStorage {
-            slice: CudaStorageSlice::BF16(out_slice),
-            device: dev,
-        };
-        Ok((out_storage, Shape::from_dims(&[2, m, self.d])))
+    };
+    if rc != 0 {
+        bail!("anima_fused_channel_rmsnorm_bf16 failed with error code {rc}");
     }
+    Ok(bf16_out_tensor(out_slice, dev, lx.shape().clone()))
 }
 
 pub fn residual_gate_adaln_layernorm_packed_bf16(
@@ -326,23 +149,55 @@ pub fn residual_gate_adaln_layernorm_packed_bf16(
         );
     }
     let s = total / (g * d);
+    let m = g * s;
     let x = x.contiguous()?;
     let y = y.contiguous()?;
     let mod_prev = mod_prev.contiguous()?;
     let mod_next = mod_next.contiguous()?;
-    let packed = x.apply_op3_no_bwd(
-        &y,
-        &mod_prev,
-        &ResidualGateAdalnPackedOp {
-            mod_next: &mod_next,
-            g,
-            s,
-            d,
-            mod_prev_stride,
-            mod_next_stride,
-            eps,
-        },
-    )?;
+
+    let (sx, lx) = x.storage_and_layout();
+    let (sy, ly) = y.storage_and_layout();
+    let (smp, lmp) = mod_prev.storage_and_layout();
+    let (smn, lmn) = mod_next.storage_and_layout();
+    let (Storage::Cuda(s_x), Storage::Cuda(s_y), Storage::Cuda(s_mp), Storage::Cuda(mnc)) =
+        (&*sx, &*sy, &*smp, &*smn)
+    else {
+        bail!("residual_gate_adaln_layernorm_packed_bf16 requires CUDA tensors");
+    };
+    let dev = s_x.device.clone();
+    let stream = dev.cuda_stream();
+    // SAFETY: Output buffer is fully written by the immediately following CUDA kernel before any read.
+    let out_slice = unsafe { dev.alloc::<bf16>(2 * m * d) }?;
+    let (xp, _gx) = bf16_ptr(s_x, lx, &stream)?;
+    let (yp, _gy) = bf16_ptr(s_y, ly, &stream)?;
+    let (mpp, _gmp) = bf16_ptr(s_mp, lmp, &stream)?;
+    let (mnp, _gmn) = bf16_ptr(mnc, lmn, &stream)?;
+    let rc = {
+        let (op_base, _go) = out_slice.device_ptr(&stream);
+        let plane_bytes = (m * d * 2) as u64;
+        // SAFETY: All device pointers come from live `CudaStorage` allocations with validated shapes/dtypes on the active stream.
+        unsafe {
+            anima_residual_gate_adaln_layernorm_packed_bf16(
+                xp as *const c_void,
+                yp as *const c_void,
+                mpp as *const c_void,
+                mnp as *const c_void,
+                op_base as *mut c_void,
+                (op_base + plane_bytes) as *mut c_void,
+                g as i32,
+                s as i32,
+                d as i32,
+                mod_prev_stride as i32,
+                mod_next_stride as i32,
+                eps,
+                stream.cu_stream() as *mut c_void,
+            )
+        }
+    };
+    if rc != 0 {
+        bail!("anima_residual_gate_adaln_layernorm_packed_bf16 failed with error code {rc}");
+    }
+    let packed = bf16_out_tensor(out_slice, dev, Shape::from_dims(&[2, m, d]));
     let out_x = packed.narrow(0, 0, 1)?.reshape(orig_shape.clone())?;
     let out_norm = packed.narrow(0, 1, 1)?.reshape(orig_shape)?;
     Ok((out_x, out_norm))
@@ -371,7 +226,7 @@ pub fn rel_l1_diff_bf16(a: &Tensor, b: &Tensor) -> Result<f32> {
     let (ap, _ga) = bf16_ptr(a_cs, a_l, &stream)?;
     let (bp, _gb) = bf16_ptr(b_cs, b_l, &stream)?;
     let mut pair = [0.0f32; 2];
-    // SAFETY: All device pointers passed to `anima_rel_l1_diff_bf16` come from live `CudaStorage` allocations with validated shapes/dtypes on the active stream.
+    // SAFETY: All device pointers come from live `CudaStorage` allocations with validated shapes/dtypes on the active stream.
     let rc = unsafe {
         anima_rel_l1_diff_bf16(
             ap as *const c_void,
@@ -419,7 +274,7 @@ fn elemwise_into_bf16(a: &Tensor, b: &Tensor, out: &Tensor, is_add: bool) -> Res
     let (ap, _ga) = bf16_ptr(a_cs, a_l, &stream)?;
     let (bp, _gb) = bf16_ptr(b_cs, b_l, &stream)?;
     let (op, _go) = bf16_ptr(o_cs, o_l, &stream)?;
-    // SAFETY: All device pointers passed to `anima_add_into_bf16` come from live `CudaStorage` allocations with validated shapes/dtypes on the active stream.
+    // SAFETY: All device pointers come from live `CudaStorage` allocations with validated shapes/dtypes on the active stream.
     let rc = unsafe {
         if is_add {
             anima_add_into_bf16(

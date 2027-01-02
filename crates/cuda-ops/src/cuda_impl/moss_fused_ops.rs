@@ -1,110 +1,17 @@
 use std::ffi::c_void;
 
-use candle_core::cuda_backend::CudaStorageSlice;
 use candle_core::cuda_backend::cudarc::driver::DevicePtr;
-use candle_core::{
-    CpuStorage, CudaStorage, CustomOp3, DType, Layout, Result, Shape, Storage, Tensor, bail,
-};
+use candle_core::{DType, Result, Shape, Storage, Tensor, bail};
 use half::bf16;
 
 use super::ffi::*;
-use super::{bf16_ptr, f32_ptr, u8_ptr};
+use super::{bf16_out_tensor, bf16_ptr, f32_ptr, u8_ptr};
 
 fn ensure_f32_contig(t: &Tensor) -> Result<Tensor> {
     if t.dtype() == DType::F32 {
         t.contiguous()
     } else {
         t.to_dtype(DType::F32)?.contiguous()
-    }
-}
-
-struct MossAdalnInt8LinearOp<'a> {
-    norm_w: &'a Tensor,
-    w_u8: &'a Tensor,
-    w_scale: &'a Tensor,
-    b: usize,
-    s: usize,
-    d: usize,
-    n: usize,
-    convrot_groupsize: usize,
-    eps: f32,
-}
-
-impl CustomOp3 for MossAdalnInt8LinearOp<'_> {
-    fn name(&self) -> &'static str {
-        "anima_moss_adaln_int8_convrot_linear_bf16"
-    }
-
-    fn cpu_fwd(
-        &self,
-        _s1: &CpuStorage,
-        _l1: &Layout,
-        _s2: &CpuStorage,
-        _l2: &Layout,
-        _s3: &CpuStorage,
-        _l3: &Layout,
-    ) -> Result<(CpuStorage, Shape)> {
-        bail!("anima_moss_adaln_int8_convrot_linear_bf16 is CUDA-only")
-    }
-
-    fn cuda_fwd(
-        &self,
-        s_x: &CudaStorage,
-        l_x: &Layout,
-        s_sc: &CudaStorage,
-        l_sc: &Layout,
-        s_sh: &CudaStorage,
-        l_sh: &Layout,
-    ) -> Result<(CudaStorage, Shape)> {
-        let (nws, nwl) = self.norm_w.storage_and_layout();
-        let (ws, wl) = self.w_u8.storage_and_layout();
-        let (ss, sl) = self.w_scale.storage_and_layout();
-        let (Storage::Cuda(nwc), Storage::Cuda(wc), Storage::Cuda(sc)) = (&*nws, &*ws, &*ss) else {
-            bail!("moss_adaln_int8_convrot_linear_bf16 requires CUDA tensors");
-        };
-        let dev = s_x.device.clone();
-        let stream = dev.cuda_stream();
-        // SAFETY: Output buffer is fully written by the immediately following CUDA kernel sequence before any read.
-        let out_slice = unsafe { dev.alloc::<bf16>(self.b * self.s * self.n) }?;
-        let (xp, _gx) = bf16_ptr(s_x, l_x, &stream)?;
-        let (nwp, _gnw) = bf16_ptr(nwc, nwl, &stream)?;
-        let (scp, _gsc) = bf16_ptr(s_sc, l_sc, &stream)?;
-        let (shp, _gsh) = bf16_ptr(s_sh, l_sh, &stream)?;
-        let (wp, _gw) = u8_ptr(wc, wl, &stream)?;
-        let (wsp, _gws) = f32_ptr(sc, sl, &stream)?;
-        let rc = {
-            let (op, _go) = out_slice.device_ptr(&stream);
-            // SAFETY: All device pointers come from live `CudaStorage` allocations with validated shapes/dtypes on the active stream.
-            unsafe {
-                anima_moss_adaln_int8_convrot_linear_bf16(
-                    xp as *const c_void,
-                    nwp as *const c_void,
-                    scp as *const c_void,
-                    shp as *const c_void,
-                    wp as *const c_void,
-                    wsp as *const c_void,
-                    op as *mut c_void,
-                    self.b as i32,
-                    self.s as i32,
-                    self.d as i32,
-                    self.n as i32,
-                    sl.shape().elem_count() as i32,
-                    self.convrot_groupsize as i32,
-                    self.eps,
-                    stream.cu_stream() as *mut c_void,
-                )
-            }
-        };
-        if rc != 0 {
-            bail!("anima_moss_adaln_int8_convrot_linear_bf16 failed with error code {rc}");
-        }
-        Ok((
-            CudaStorage {
-                slice: CudaStorageSlice::BF16(out_slice),
-                device: dev,
-            },
-            Shape::from_dims(&[self.b, self.s, self.n]),
-        ))
     }
 }
 
@@ -131,105 +38,65 @@ pub fn moss_adaln_int8_convrot_linear_bf16(
     let sh_c = shift.reshape((b, d))?.contiguous()?;
     let wc = w_u8.contiguous()?;
     let wsc = ensure_f32_contig(w_scale)?;
-    xc.apply_op3_no_bwd(
-        &sc_c,
-        &sh_c,
-        &MossAdalnInt8LinearOp {
-            norm_w: &nwc,
-            w_u8: &wc,
-            w_scale: &wsc,
-            b,
-            s,
-            d,
-            n,
-            convrot_groupsize,
-            eps,
-        },
-    )
-}
 
-struct MossInt8LinearResGateOp<'a> {
-    w_u8: &'a Tensor,
-    w_scale: &'a Tensor,
-    b: usize,
-    s: usize,
-    k: usize,
-    n: usize,
-    convrot_groupsize: usize,
-}
-
-impl CustomOp3 for MossInt8LinearResGateOp<'_> {
-    fn name(&self) -> &'static str {
-        "anima_moss_int8_convrot_linear_res_gate_bf16"
-    }
-
-    fn cpu_fwd(
-        &self,
-        _s1: &CpuStorage,
-        _l1: &Layout,
-        _s2: &CpuStorage,
-        _l2: &Layout,
-        _s3: &CpuStorage,
-        _l3: &Layout,
-    ) -> Result<(CpuStorage, Shape)> {
-        bail!("anima_moss_int8_convrot_linear_res_gate_bf16 is CUDA-only")
-    }
-
-    fn cuda_fwd(
-        &self,
-        s_x: &CudaStorage,
-        l_x: &Layout,
-        s_res: &CudaStorage,
-        l_res: &Layout,
-        s_gate: &CudaStorage,
-        l_gate: &Layout,
-    ) -> Result<(CudaStorage, Shape)> {
-        let (ws, wl) = self.w_u8.storage_and_layout();
-        let (ss, sl) = self.w_scale.storage_and_layout();
-        let (Storage::Cuda(wc), Storage::Cuda(sc)) = (&*ws, &*ss) else {
-            bail!("moss_int8_convrot_linear_res_gate_bf16 requires CUDA tensors");
-        };
-        let dev = s_x.device.clone();
-        let stream = dev.cuda_stream();
-        // SAFETY: Output buffer is fully written by the immediately following CUDA kernel sequence before any read.
-        let out_slice = unsafe { dev.alloc::<bf16>(self.b * self.s * self.n) }?;
-        let (xp, _gx) = bf16_ptr(s_x, l_x, &stream)?;
-        let (rp, _gr) = bf16_ptr(s_res, l_res, &stream)?;
-        let (gp, _gg) = bf16_ptr(s_gate, l_gate, &stream)?;
-        let (wp, _gw) = u8_ptr(wc, wl, &stream)?;
-        let (wsp, _gws) = f32_ptr(sc, sl, &stream)?;
-        let rc = {
-            let (op, _go) = out_slice.device_ptr(&stream);
-            // SAFETY: All device pointers come from live `CudaStorage` allocations with validated shapes/dtypes on the active stream.
-            unsafe {
-                anima_moss_int8_convrot_linear_res_gate_bf16(
-                    xp as *const c_void,
-                    rp as *const c_void,
-                    gp as *const c_void,
-                    wp as *const c_void,
-                    wsp as *const c_void,
-                    op as *mut c_void,
-                    self.b as i32,
-                    self.s as i32,
-                    self.k as i32,
-                    self.n as i32,
-                    sl.shape().elem_count() as i32,
-                    self.convrot_groupsize as i32,
-                    stream.cu_stream() as *mut c_void,
-                )
-            }
-        };
-        if rc != 0 {
-            bail!("anima_moss_int8_convrot_linear_res_gate_bf16 failed with error code {rc}");
+    let (sx, lx) = xc.storage_and_layout();
+    let (nws, nwl) = nwc.storage_and_layout();
+    let (scs, scl) = sc_c.storage_and_layout();
+    let (shs, shl) = sh_c.storage_and_layout();
+    let (ws, wl) = wc.storage_and_layout();
+    let (ss, sl) = wsc.storage_and_layout();
+    let (
+        Storage::Cuda(s_x),
+        Storage::Cuda(nwc_c),
+        Storage::Cuda(s_sc),
+        Storage::Cuda(s_sh),
+        Storage::Cuda(w_c),
+        Storage::Cuda(s_c),
+    ) = (&*sx, &*nws, &*scs, &*shs, &*ws, &*ss)
+    else {
+        bail!("moss_adaln_int8_convrot_linear_bf16 requires CUDA tensors");
+    };
+    let dev = s_x.device.clone();
+    let stream = dev.cuda_stream();
+    // SAFETY: Output buffer is fully written by the immediately following CUDA kernel sequence before any read.
+    let out_slice = unsafe { dev.alloc::<bf16>(b * s * n) }?;
+    let (xp, _gx) = bf16_ptr(s_x, lx, &stream)?;
+    let (nwp, _gnw) = bf16_ptr(nwc_c, nwl, &stream)?;
+    let (scp, _gsc) = bf16_ptr(s_sc, scl, &stream)?;
+    let (shp, _gsh) = bf16_ptr(s_sh, shl, &stream)?;
+    let (wp, _gw) = u8_ptr(w_c, wl, &stream)?;
+    let (wsp, _gws) = f32_ptr(s_c, sl, &stream)?;
+    let rc = {
+        let (op, _go) = out_slice.device_ptr(&stream);
+        // SAFETY: All device pointers come from live `CudaStorage` allocations with validated shapes/dtypes on the active stream.
+        unsafe {
+            anima_moss_adaln_int8_convrot_linear_bf16(
+                xp as *const c_void,
+                nwp as *const c_void,
+                scp as *const c_void,
+                shp as *const c_void,
+                wp as *const c_void,
+                wsp as *const c_void,
+                op as *mut c_void,
+                b as i32,
+                s as i32,
+                d as i32,
+                n as i32,
+                sl.shape().elem_count() as i32,
+                convrot_groupsize as i32,
+                eps,
+                stream.cu_stream() as *mut c_void,
+            )
         }
-        Ok((
-            CudaStorage {
-                slice: CudaStorageSlice::BF16(out_slice),
-                device: dev,
-            },
-            Shape::from_dims(&[self.b, self.s, self.n]),
-        ))
+    };
+    if rc != 0 {
+        bail!("anima_moss_adaln_int8_convrot_linear_bf16 failed with error code {rc}");
     }
+    Ok(bf16_out_tensor(
+        out_slice,
+        dev,
+        Shape::from_dims(&[b, s, n]),
+    ))
 }
 
 /// Fused ConvRot-256 + INT8 quant + `cublasLt` INT8 GEMM + dual-scale + residual gate add.
@@ -253,136 +120,64 @@ pub fn moss_int8_convrot_linear_res_gate_bf16(
         );
     }
     let xc = x_in.contiguous()?;
-    let rc = res.contiguous()?;
+    let rc_t = res.contiguous()?;
     let gc = gate.reshape((b, n))?.contiguous()?;
     let wc = w_u8.contiguous()?;
     let wsc = ensure_f32_contig(w_scale)?;
-    xc.apply_op3_no_bwd(
-        &rc,
-        &gc,
-        &MossInt8LinearResGateOp {
-            w_u8: &wc,
-            w_scale: &wsc,
-            b,
-            s,
-            k,
-            n,
-            convrot_groupsize,
-        },
-    )
-}
 
-struct MossFfnInt8ResGateOp<'a> {
-    norm_w: &'a Tensor,
-    gate: &'a Tensor,
-    w_up_u8: &'a Tensor,
-    w_up_scale: &'a Tensor,
-    up_gs: usize,
-    w_down_u8: &'a Tensor,
-    w_down_scale: &'a Tensor,
-    down_gs: usize,
-    b: usize,
-    s: usize,
-    d: usize,
-    ffn_dim: usize,
-    eps: f32,
-}
-
-impl CustomOp3 for MossFfnInt8ResGateOp<'_> {
-    fn name(&self) -> &'static str {
-        "anima_moss_ffn_int8_res_gate_bf16"
-    }
-
-    fn cpu_fwd(
-        &self,
-        _s1: &CpuStorage,
-        _l1: &Layout,
-        _s2: &CpuStorage,
-        _l2: &Layout,
-        _s3: &CpuStorage,
-        _l3: &Layout,
-    ) -> Result<(CpuStorage, Shape)> {
-        bail!("anima_moss_ffn_int8_res_gate_bf16 is CUDA-only")
-    }
-
-    fn cuda_fwd(
-        &self,
-        s_x: &CudaStorage,
-        l_x: &Layout,
-        s_sc: &CudaStorage,
-        l_sc: &Layout,
-        s_sh: &CudaStorage,
-        l_sh: &Layout,
-    ) -> Result<(CudaStorage, Shape)> {
-        let (nws, nwl) = self.norm_w.storage_and_layout();
-        let (gs, gl) = self.gate.storage_and_layout();
-        let (wus, wul) = self.w_up_u8.storage_and_layout();
-        let (wuss, wusl) = self.w_up_scale.storage_and_layout();
-        let (wds, wdl) = self.w_down_u8.storage_and_layout();
-        let (wdss, wdsl) = self.w_down_scale.storage_and_layout();
-        let (
-            Storage::Cuda(nwc),
-            Storage::Cuda(gc),
-            Storage::Cuda(wuc),
-            Storage::Cuda(wusc),
-            Storage::Cuda(wdc),
-            Storage::Cuda(wdsc),
-        ) = (&*nws, &*gs, &*wus, &*wuss, &*wds, &*wdss)
-        else {
-            bail!("moss_ffn_int8_res_gate_bf16 requires CUDA tensors");
-        };
-        let dev = s_x.device.clone();
-        let stream = dev.cuda_stream();
-        // SAFETY: Output buffer is fully written by the immediately following CUDA kernel sequence before any read.
-        let out_slice = unsafe { dev.alloc::<bf16>(self.b * self.s * self.d) }?;
-        let (xp, _gx) = bf16_ptr(s_x, l_x, &stream)?;
-        let (nwp, _gnw) = bf16_ptr(nwc, nwl, &stream)?;
-        let (scp, _gsc) = bf16_ptr(s_sc, l_sc, &stream)?;
-        let (shp, _gsh) = bf16_ptr(s_sh, l_sh, &stream)?;
-        let (gp, _gg) = bf16_ptr(gc, gl, &stream)?;
-        let (wup, _gwu) = u8_ptr(wuc, wul, &stream)?;
-        let (wusp, _gwus) = f32_ptr(wusc, wusl, &stream)?;
-        let (wdp, _gwd) = u8_ptr(wdc, wdl, &stream)?;
-        let (wdsp, _gwds) = f32_ptr(wdsc, wdsl, &stream)?;
-        let rc = {
-            let (op, _go) = out_slice.device_ptr(&stream);
-            // SAFETY: All device pointers come from live `CudaStorage` allocations with validated shapes/dtypes on the active stream.
-            unsafe {
-                anima_moss_ffn_int8_res_gate_bf16(
-                    xp as *const c_void,
-                    nwp as *const c_void,
-                    scp as *const c_void,
-                    shp as *const c_void,
-                    gp as *const c_void,
-                    wup as *const c_void,
-                    wusp as *const c_void,
-                    wusl.shape().elem_count() as i32,
-                    self.up_gs as i32,
-                    wdp as *const c_void,
-                    wdsp as *const c_void,
-                    wdsl.shape().elem_count() as i32,
-                    self.down_gs as i32,
-                    op as *mut c_void,
-                    self.b as i32,
-                    self.s as i32,
-                    self.d as i32,
-                    self.ffn_dim as i32,
-                    self.eps,
-                    stream.cu_stream() as *mut c_void,
-                )
-            }
-        };
-        if rc != 0 {
-            bail!("anima_moss_ffn_int8_res_gate_bf16 failed with error code {rc}");
+    let (sx, lx) = xc.storage_and_layout();
+    let (sr, lr) = rc_t.storage_and_layout();
+    let (sg, lg) = gc.storage_and_layout();
+    let (ws, wl) = wc.storage_and_layout();
+    let (ss, sl) = wsc.storage_and_layout();
+    let (
+        Storage::Cuda(s_x),
+        Storage::Cuda(s_res),
+        Storage::Cuda(s_gate),
+        Storage::Cuda(w_c),
+        Storage::Cuda(s_c),
+    ) = (&*sx, &*sr, &*sg, &*ws, &*ss)
+    else {
+        bail!("moss_int8_convrot_linear_res_gate_bf16 requires CUDA tensors");
+    };
+    let dev = s_x.device.clone();
+    let stream = dev.cuda_stream();
+    // SAFETY: Output buffer is fully written by the immediately following CUDA kernel sequence before any read.
+    let out_slice = unsafe { dev.alloc::<bf16>(b * s * n) }?;
+    let (xp, _gx) = bf16_ptr(s_x, lx, &stream)?;
+    let (rp, _gr) = bf16_ptr(s_res, lr, &stream)?;
+    let (gp, _gg) = bf16_ptr(s_gate, lg, &stream)?;
+    let (wp, _gw) = u8_ptr(w_c, wl, &stream)?;
+    let (wsp, _gws) = f32_ptr(s_c, sl, &stream)?;
+    let rc = {
+        let (op, _go) = out_slice.device_ptr(&stream);
+        // SAFETY: All device pointers come from live `CudaStorage` allocations with validated shapes/dtypes on the active stream.
+        unsafe {
+            anima_moss_int8_convrot_linear_res_gate_bf16(
+                xp as *const c_void,
+                rp as *const c_void,
+                gp as *const c_void,
+                wp as *const c_void,
+                wsp as *const c_void,
+                op as *mut c_void,
+                b as i32,
+                s as i32,
+                k as i32,
+                n as i32,
+                sl.shape().elem_count() as i32,
+                convrot_groupsize as i32,
+                stream.cu_stream() as *mut c_void,
+            )
         }
-        Ok((
-            CudaStorage {
-                slice: CudaStorageSlice::BF16(out_slice),
-                device: dev,
-            },
-            Shape::from_dims(&[self.b, self.s, self.d]),
-        ))
+    };
+    if rc != 0 {
+        bail!("anima_moss_int8_convrot_linear_res_gate_bf16 failed with error code {rc}");
     }
+    Ok(bf16_out_tensor(
+        out_slice,
+        dev,
+        Shape::from_dims(&[b, s, n]),
+    ))
 }
 
 /// Full fused MOSS FFN super-op:
@@ -422,23 +217,79 @@ pub fn moss_ffn_int8_res_gate_bf16(
     let wusc = ensure_f32_contig(w_up_scale)?;
     let wdc = w_down_u8.contiguous()?;
     let wdsc = ensure_f32_contig(w_down_scale)?;
-    xc.apply_op3_no_bwd(
-        &sc_c,
-        &sh_c,
-        &MossFfnInt8ResGateOp {
-            norm_w: &nwc,
-            gate: &gc,
-            w_up_u8: &wuc,
-            w_up_scale: &wusc,
-            up_gs: up_convrot_groupsize,
-            w_down_u8: &wdc,
-            w_down_scale: &wdsc,
-            down_gs: down_convrot_groupsize,
-            b,
-            s,
-            d,
-            ffn_dim,
-            eps,
-        },
+
+    let (sx, lx) = xc.storage_and_layout();
+    let (nws, nwl) = nwc.storage_and_layout();
+    let (scs, scl) = sc_c.storage_and_layout();
+    let (shs, shl) = sh_c.storage_and_layout();
+    let (gs, gl) = gc.storage_and_layout();
+    let (wus, wul) = wuc.storage_and_layout();
+    let (wuss, wusl) = wusc.storage_and_layout();
+    let (wds, wdl) = wdc.storage_and_layout();
+    let (wdss, wdsl) = wdsc.storage_and_layout();
+    let (
+        Storage::Cuda(s_x),
+        Storage::Cuda(nwc_c),
+        Storage::Cuda(s_sc),
+        Storage::Cuda(s_sh),
+        Storage::Cuda(gc_c),
+        Storage::Cuda(wuc_c),
+        Storage::Cuda(wusc_c),
+        Storage::Cuda(wdc_c),
+        Storage::Cuda(wdsc_c),
+    ) = (
+        &*sx, &*nws, &*scs, &*shs, &*gs, &*wus, &*wuss, &*wds, &*wdss,
     )
+    else {
+        bail!("moss_ffn_int8_res_gate_bf16 requires CUDA tensors");
+    };
+    let dev = s_x.device.clone();
+    let stream = dev.cuda_stream();
+    // SAFETY: Output buffer is fully written by the immediately following CUDA kernel sequence before any read.
+    let out_slice = unsafe { dev.alloc::<bf16>(b * s * d) }?;
+    let (xp, _gx) = bf16_ptr(s_x, lx, &stream)?;
+    let (nwp, _gnw) = bf16_ptr(nwc_c, nwl, &stream)?;
+    let (scp, _gsc) = bf16_ptr(s_sc, scl, &stream)?;
+    let (shp, _gsh) = bf16_ptr(s_sh, shl, &stream)?;
+    let (gp, _gg) = bf16_ptr(gc_c, gl, &stream)?;
+    let (wup, _gwu) = u8_ptr(wuc_c, wul, &stream)?;
+    let (wusp, _gwus) = f32_ptr(wusc_c, wusl, &stream)?;
+    let (wdp, _gwd) = u8_ptr(wdc_c, wdl, &stream)?;
+    let (wdsp, _gwds) = f32_ptr(wdsc_c, wdsl, &stream)?;
+    let rc = {
+        let (op, _go) = out_slice.device_ptr(&stream);
+        // SAFETY: All device pointers come from live `CudaStorage` allocations with validated shapes/dtypes on the active stream.
+        unsafe {
+            anima_moss_ffn_int8_res_gate_bf16(
+                xp as *const c_void,
+                nwp as *const c_void,
+                scp as *const c_void,
+                shp as *const c_void,
+                gp as *const c_void,
+                wup as *const c_void,
+                wusp as *const c_void,
+                wusl.shape().elem_count() as i32,
+                up_convrot_groupsize as i32,
+                wdp as *const c_void,
+                wdsp as *const c_void,
+                wdsl.shape().elem_count() as i32,
+                down_convrot_groupsize as i32,
+                op as *mut c_void,
+                b as i32,
+                s as i32,
+                d as i32,
+                ffn_dim as i32,
+                eps,
+                stream.cu_stream() as *mut c_void,
+            )
+        }
+    };
+    if rc != 0 {
+        bail!("anima_moss_ffn_int8_res_gate_bf16 failed with error code {rc}");
+    }
+    Ok(bf16_out_tensor(
+        out_slice,
+        dev,
+        Shape::from_dims(&[b, s, d]),
+    ))
 }

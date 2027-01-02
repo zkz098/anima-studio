@@ -6,11 +6,13 @@ license.workspace = true
 
 [features]
 default = []
-cuda = ["candle-core/cuda"]
+cuda = ["dep:anima-tensor", "anima-tensor/cuda", "candle-core/cuda"]
+candle-interop = ["cuda", "anima-tensor/candle-cuda"]
 flash-attn = ["cuda"]
 cutile = ["cuda", "dep:cutile"]
 
 [dependencies]
+anima-tensor = { workspace = true, optional = true }
 candle-core.workspace = true
 half.workspace = true
 cutile = { version = "0.5.1", optional = true }

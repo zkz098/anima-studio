@@ -193,6 +193,7 @@ dependencies = [
 name = "anima-cuda-ops"
 version = "0.0.1-alpha13"
 dependencies = [
+ "anima-tensor",
  "bindgen 0.71.1",
  "candle-core",
  "cutile",
@@ -286,6 +287,17 @@ dependencies = [
  "serde_json",
  "tokenizers",
  "tracing",
+]
+
+[[package]]
+name = "anima-tensor"
+version = "0.0.1-alpha13"
+dependencies = [
+ "candle-core",
+ "foldhash 0.2.0",
+ "half",
+ "memmap2",
+ "safetensors",
 ]
 
 [[package]]

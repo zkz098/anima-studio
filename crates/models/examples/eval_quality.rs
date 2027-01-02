@@ -29,13 +29,27 @@ fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
     let Some(ref_str) = parse_arg(&args, "--ref") else {
         bail!(
-            "usage: eval_quality --ref <ref.png> --cand <cand.png> [--cand <cand2.png> ...] [--lpips-weights <lpips_alex.safetensors>] [--cpu]"
+            "usage: eval_quality --ref <ref.png> --cand <cand.png> [--cand <cand2.png> ...] [--lpips-weights <lpips_alex.safetensors>] [--min-psnr <dB>] [--max-mae <val>] [--cpu]"
         );
     };
     let cands = parse_multi_arg(&args, "--cand");
     if cands.is_empty() {
         bail!("at least one --cand <path.png> is required");
     }
+    let min_psnr = match parse_arg(&args, "--min-psnr") {
+        Some(s) => Some(
+            s.parse::<f32>()
+                .with_context(|| format!("invalid --min-psnr value: {s}"))?,
+        ),
+        None => None,
+    };
+    let max_mae = match parse_arg(&args, "--max-mae") {
+        Some(s) => Some(
+            s.parse::<f32>()
+                .with_context(|| format!("invalid --max-mae value: {s}"))?,
+        ),
+        None => None,
+    };
     let force_cpu = args.iter().any(|a| a == "--cpu");
 
     #[cfg(feature = "cuda")]
@@ -78,6 +92,7 @@ fn main() -> Result<()> {
     );
     println!("{}", "-".repeat(92));
 
+    let mut failures: Vec<String> = Vec::new();
     for cand_str in &cands {
         let cand_path = Path::new(cand_str);
         let (cand_t, _cw, _ch) = load_image_tensor(cand_path, &device)?;
@@ -105,6 +120,26 @@ fn main() -> Result<()> {
             "{:<36} | {:>9} | {:>7.5} | {:>10.2} | {:>8} | {:>9.2}",
             name, psnr_s, report.ssim, report.mae_255, lpips_s, ms
         );
+        if let Some(limit) = min_psnr
+            && report.psnr_db < limit
+        {
+            failures.push(format!("{name}: PSNR {psnr_s} dB < min {limit:.2} dB"));
+        }
+        if let Some(limit) = max_mae
+            && report.mae_255 > limit
+        {
+            failures.push(format!(
+                "{name}: MAE {:.4} > max {limit:.4}",
+                report.mae_255
+            ));
+        }
+    }
+    if !failures.is_empty() {
+        eprintln!("\nFAIL: quality threshold check failed:");
+        for msg in &failures {
+            eprintln!("  - {msg}");
+        }
+        bail!("{} candidate(s) failed quality gate", failures.len());
     }
     Ok(())
 }

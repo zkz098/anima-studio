@@ -2,11 +2,8 @@ use std::collections::HashMap;
 use std::ffi::{CString, c_void};
 use std::sync::{Mutex, OnceLock};
 
-use candle_core::cuda_backend::CudaStorageSlice;
 use candle_core::cuda_backend::cudarc::driver::{CudaStream, DevicePtr, result, sys};
-use candle_core::{
-    CpuStorage, CudaStorage, CustomOp3, Device, Layout, Result, Shape, Tensor, bail,
-};
+use candle_core::{Device, Result, Shape, Storage, Tensor, bail};
 use half::bf16;
 
 use super::bf16_ptr;
@@ -299,181 +296,83 @@ fn launch_bhsd_common(
         .map_err(|e| candle_core::Error::Msg(format!("cutile_fa_aot BHSD launch failed: {e}")))
 }
 
-struct CutileFaAotBhsdOp {
-    scale: f32,
-    is_causal: bool,
-}
-
-impl CustomOp3 for CutileFaAotBhsdOp {
-    fn name(&self) -> &'static str {
-        "cutile_fa_aot_bhsd_bf16"
-    }
-
-    fn cpu_fwd(
-        &self,
-        _s1: &CpuStorage,
-        _l1: &Layout,
-        _s2: &CpuStorage,
-        _l2: &Layout,
-        _s3: &CpuStorage,
-        _l3: &Layout,
-    ) -> Result<(CpuStorage, Shape)> {
-        bail!("cutile_fa_aot_bhsd_bf16 is CUDA-only")
-    }
-
-    fn cuda_fwd(
-        &self,
-        s_q: &CudaStorage,
-        l_q: &Layout,
-        s_k: &CudaStorage,
-        l_k: &Layout,
-        s_v: &CudaStorage,
-        l_v: &Layout,
-    ) -> Result<(CudaStorage, Shape)> {
-        let (b, h, sq, d) = l_q.shape().dims4()?;
-        let (bk, h_k, sk, dk) = l_k.shape().dims4()?;
-        let (bv, h_v, sv, dv) = l_v.shape().dims4()?;
-        if bk != b || bv != b || sv != sk || h_v != h_k || dk != d || dv != d {
-            bail!(
-                "cutile_fa_aot_bhsd shape mismatch: q={:?}, k={:?}, v={:?}",
-                l_q.shape(),
-                l_k.shape(),
-                l_v.shape()
-            );
-        }
-        if h_k == 0 || !h.is_multiple_of(h_k) || (d != 64 && d != 128) {
-            bail!("cutile_fa_aot_bhsd invalid heads/dim: h={h}, h_k={h_k}, d={d}");
-        }
-        let dev = s_q.device.clone();
-        let stream = dev.cuda_stream();
-        // SAFETY: Output buffer is fully overwritten by `fmha_bhsd_bf16_entry` before any read.
-        let out_slice = unsafe { dev.alloc::<bf16>(b * h * sq * d) }?;
-        let (qp, _gq) = bf16_ptr(s_q, l_q, &stream)?;
-        let (kp, _gk) = bf16_ptr(s_k, l_k, &stream)?;
-        let (vp, _gv) = bf16_ptr(s_v, l_v, &stream)?;
-        {
-            let (op, _go) = out_slice.device_ptr(&stream);
-            launch_bhsd_common(
-                &stream,
-                qp,
-                kp,
-                vp,
-                op,
-                b,
-                h,
-                h_k,
-                sq,
-                sk,
-                d,
-                self.scale,
-                self.is_causal,
-            )?;
-        }
-        Ok((
-            CudaStorage {
-                slice: CudaStorageSlice::BF16(out_slice),
-                device: dev,
-            },
-            Shape::from_dims(&[b, h, sq, d]),
-        ))
-    }
-}
-
-struct CutileFaAotBshdOp {
+fn cutile_fa_aot_bshd_impl(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
     scale: f32,
     is_causal: bool,
     v_strided: Option<(usize, usize)>,
-}
-
-impl CustomOp3 for CutileFaAotBshdOp {
-    fn name(&self) -> &'static str {
-        "cutile_fa_aot_bshd_bf16"
+) -> Result<Tensor> {
+    let q = q.contiguous()?;
+    let k = k.contiguous()?;
+    let v = v.contiguous()?;
+    let (b, sq, h, d) = q.dims4()?;
+    let (bk, sk, h_k, dk) = k.dims4()?;
+    if bk != b || dk != d || h_k == 0 || !h.is_multiple_of(h_k) || (d != 64 && d != 128) {
+        bail!(
+            "cutile_fa_aot_bshd invalid shapes: q={:?}, k={:?}, v={:?}",
+            q.shape(),
+            k.shape(),
+            v.shape()
+        );
     }
-
-    fn cpu_fwd(
-        &self,
-        _s1: &CpuStorage,
-        _l1: &Layout,
-        _s2: &CpuStorage,
-        _l2: &Layout,
-        _s3: &CpuStorage,
-        _l3: &Layout,
-    ) -> Result<(CpuStorage, Shape)> {
-        bail!("cutile_fa_aot_bshd_bf16 is CUDA-only")
-    }
-
-    fn cuda_fwd(
-        &self,
-        s_q: &CudaStorage,
-        l_q: &Layout,
-        s_k: &CudaStorage,
-        l_k: &Layout,
-        s_v: &CudaStorage,
-        l_v: &Layout,
-    ) -> Result<(CudaStorage, Shape)> {
-        let (b, sq, h, d) = l_q.shape().dims4()?;
-        let (bk, sk, h_k, dk) = l_k.shape().dims4()?;
-        if bk != b || dk != d || h_k == 0 || !h.is_multiple_of(h_k) || (d != 64 && d != 128) {
-            bail!(
-                "cutile_fa_aot_bshd invalid shapes: q={:?}, k={:?}, v={:?}",
-                l_q.shape(),
-                l_k.shape(),
-                l_v.shape()
-            );
-        }
-        let (v_row_stride, v_col_offset) = match self.v_strided {
-            None => {
-                let (bv, sv, h_v, dv) = l_v.shape().dims4()?;
-                if bv != b || sv != sk || h_v != h_k || dv != d {
-                    bail!("cutile_fa_aot_bshd v shape mismatch: {:?}", l_v.shape());
-                }
-                (h_k * d, 0)
+    let (v_row_stride, v_col_offset) = match v_strided {
+        None => {
+            let (bv, sv, h_v, dv) = v.dims4()?;
+            if bv != b || sv != sk || h_v != h_k || dv != d {
+                bail!("cutile_fa_aot_bshd v shape mismatch: {:?}", v.shape());
             }
-            Some((stride, offset)) => {
-                if !offset.is_multiple_of(8) || !stride.is_multiple_of(8) {
-                    bail!(
-                        "cutile_fa_aot_bshd_strided_v requires 16-byte aligned V (offset={offset}, stride={stride})"
-                    );
-                }
-                (stride, offset)
-            }
-        };
-
-        let dev = s_q.device.clone();
-        let stream = dev.cuda_stream();
-        // SAFETY: Output buffer is fully overwritten by `fmha_bshd_bf16_entry` before any read.
-        let out_slice = unsafe { dev.alloc::<bf16>(b * sq * h * d) }?;
-        let (qp, _gq) = bf16_ptr(s_q, l_q, &stream)?;
-        let (kp, _gk) = bf16_ptr(s_k, l_k, &stream)?;
-        let (vp_base, _gv) = bf16_ptr(s_v, l_v, &stream)?;
-        let vp = vp_base + (v_col_offset * 2) as u64;
-        {
-            let (op, _go) = out_slice.device_ptr(&stream);
-            launch_bshd_common(
-                &stream,
-                qp,
-                kp,
-                vp,
-                op,
-                b,
-                sq,
-                sk,
-                h,
-                h_k,
-                d,
-                v_row_stride,
-                self.scale,
-                self.is_causal,
-            )?;
+            (h_k * d, 0)
         }
-        Ok((
-            CudaStorage {
-                slice: CudaStorageSlice::BF16(out_slice),
-                device: dev,
-            },
-            Shape::from_dims(&[b, sq, h, d]),
-        ))
+        Some((stride, offset)) => {
+            if !offset.is_multiple_of(8) || !stride.is_multiple_of(8) {
+                bail!(
+                    "cutile_fa_aot_bshd_strided_v requires 16-byte aligned V (offset={offset}, stride={stride})"
+                );
+            }
+            (stride, offset)
+        }
+    };
+    let (sq_s, lq) = q.storage_and_layout();
+    let (sk_s, lk) = k.storage_and_layout();
+    let (sv_s, lv) = v.storage_and_layout();
+    let (Storage::Cuda(s_q), Storage::Cuda(s_k), Storage::Cuda(s_v)) = (&*sq_s, &*sk_s, &*sv_s)
+    else {
+        bail!("cutile_fa_aot_bshd_bf16 is CUDA-only");
+    };
+    let dev = s_q.device.clone();
+    let stream = dev.cuda_stream();
+    // SAFETY: Output buffer is fully overwritten by `fmha_bshd_bf16_entry` before any read.
+    let out_slice = unsafe { dev.alloc::<bf16>(b * sq * h * d) }?;
+    let (qp, _gq) = bf16_ptr(s_q, lq, &stream)?;
+    let (kp, _gk) = bf16_ptr(s_k, lk, &stream)?;
+    let (vp_base, _gv) = bf16_ptr(s_v, lv, &stream)?;
+    let vp = vp_base + (v_col_offset * 2) as u64;
+    {
+        let (op, _go) = out_slice.device_ptr(&stream);
+        launch_bshd_common(
+            &stream,
+            qp,
+            kp,
+            vp,
+            op,
+            b,
+            sq,
+            sk,
+            h,
+            h_k,
+            d,
+            v_row_stride,
+            scale,
+            is_causal,
+        )?;
     }
+    Ok(super::bf16_out_tensor(
+        out_slice,
+        dev,
+        Shape::from_dims(&[b, sq, h, d]),
+    ))
 }
 
 pub fn cutile_fa_aot_bhsd_bf16(
@@ -486,7 +385,45 @@ pub fn cutile_fa_aot_bhsd_bf16(
     let q = q.contiguous()?;
     let k = k.contiguous()?;
     let v = v.contiguous()?;
-    q.apply_op3_no_bwd(&k, &v, &CutileFaAotBhsdOp { scale, is_causal })
+    let (b, h, sq, d) = q.dims4()?;
+    let (bk, h_k, sk, dk) = k.dims4()?;
+    let (bv, h_v, sv, dv) = v.dims4()?;
+    if bk != b || bv != b || sv != sk || h_v != h_k || dk != d || dv != d {
+        bail!(
+            "cutile_fa_aot_bhsd shape mismatch: q={:?}, k={:?}, v={:?}",
+            q.shape(),
+            k.shape(),
+            v.shape()
+        );
+    }
+    if h_k == 0 || !h.is_multiple_of(h_k) || (d != 64 && d != 128) {
+        bail!("cutile_fa_aot_bhsd invalid heads/dim: h={h}, h_k={h_k}, d={d}");
+    }
+    let (sq_s, lq) = q.storage_and_layout();
+    let (sk_s, lk) = k.storage_and_layout();
+    let (sv_s, lv) = v.storage_and_layout();
+    let (Storage::Cuda(s_q), Storage::Cuda(s_k), Storage::Cuda(s_v)) = (&*sq_s, &*sk_s, &*sv_s)
+    else {
+        bail!("cutile_fa_aot_bhsd_bf16 is CUDA-only");
+    };
+    let dev = s_q.device.clone();
+    let stream = dev.cuda_stream();
+    // SAFETY: Output buffer is fully overwritten by `fmha_bhsd_bf16_entry` before any read.
+    let out_slice = unsafe { dev.alloc::<bf16>(b * h * sq * d) }?;
+    let (qp, _gq) = bf16_ptr(s_q, lq, &stream)?;
+    let (kp, _gk) = bf16_ptr(s_k, lk, &stream)?;
+    let (vp, _gv) = bf16_ptr(s_v, lv, &stream)?;
+    {
+        let (op, _go) = out_slice.device_ptr(&stream);
+        launch_bhsd_common(
+            &stream, qp, kp, vp, op, b, h, h_k, sq, sk, d, scale, is_causal,
+        )?;
+    }
+    Ok(super::bf16_out_tensor(
+        out_slice,
+        dev,
+        Shape::from_dims(&[b, h, sq, d]),
+    ))
 }
 
 pub fn cutile_fa_aot_bshd_bf16(
@@ -496,18 +433,7 @@ pub fn cutile_fa_aot_bshd_bf16(
     scale: f32,
     is_causal: bool,
 ) -> Result<Tensor> {
-    let q = q.contiguous()?;
-    let k = k.contiguous()?;
-    let v = v.contiguous()?;
-    q.apply_op3_no_bwd(
-        &k,
-        &v,
-        &CutileFaAotBshdOp {
-            scale,
-            is_causal,
-            v_strided: None,
-        },
-    )
+    cutile_fa_aot_bshd_impl(q, k, v, scale, is_causal, None)
 }
 
 pub fn cutile_fa_aot_bshd_strided_v_bf16(
@@ -519,16 +445,12 @@ pub fn cutile_fa_aot_bshd_strided_v_bf16(
     scale: f32,
     is_causal: bool,
 ) -> Result<Tensor> {
-    let q = q.contiguous()?;
-    let k = k.contiguous()?;
-    let v_packed = v_packed.contiguous()?;
-    q.apply_op3_no_bwd(
-        &k,
-        &v_packed,
-        &CutileFaAotBshdOp {
-            scale,
-            is_causal,
-            v_strided: Some((v_row_stride, v_col_offset)),
-        },
+    cutile_fa_aot_bshd_impl(
+        q,
+        k,
+        v_packed,
+        scale,
+        is_causal,
+        Some((v_row_stride, v_col_offset)),
     )
 }

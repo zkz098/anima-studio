@@ -2,6 +2,7 @@ baseline = "warden-baseline.json"
 
 [dag]
 roots = [
+    "crates/tensor/src",
     "crates/core/src",
     "crates/cuda-ops/src",
     "crates/weights/src",
@@ -15,29 +16,34 @@ roots = [
 forbid_deps = ["anima-desktop", "anima-launcher"]
 
 [[dag.workspace.layers]]
+name = "tensor"
+crates = ["anima-tensor"]
+allow = []
+
+[[dag.workspace.layers]]
 name = "foundation"
 crates = ["anima-core", "anima-cuda-ops"]
-allow = []
+allow = ["tensor"]
 
 [[dag.workspace.layers]]
 name = "weights"
 crates = ["anima-weights"]
-allow = ["foundation"]
+allow = ["tensor", "foundation"]
 
 [[dag.workspace.layers]]
 name = "models"
 crates = ["anima-models"]
-allow = ["foundation", "weights"]
+allow = ["tensor", "foundation", "weights"]
 
 [[dag.workspace.layers]]
 name = "graph"
 crates = ["anima-graph"]
-allow = ["foundation", "weights", "models"]
+allow = ["tensor", "foundation", "weights", "models"]
 
 [[dag.workspace.layers]]
 name = "desktop"
 crates = ["anima-desktop"]
-allow = ["foundation", "weights", "models", "graph"]
+allow = ["tensor", "foundation", "weights", "models", "graph"]
 
 [[dag.workspace.layers]]
 name = "launcher"
@@ -103,6 +109,12 @@ program = "clang-format"
 args = [
     "--dry-run",
     "--Werror",
+    "crates/tensor/csrc/tensor_rt.h",
+    "crates/tensor/csrc/tensor_rt.cu",
+    "crates/tensor/csrc/tensor_ops.h",
+    "crates/tensor/csrc/tensor_ops_common.cuh",
+    "crates/tensor/csrc/tensor_ops.cu",
+    "crates/tensor/csrc/tensor_ops_nn.cu",
     "crates/cuda-ops/csrc/anima_ops_api.h",
     "crates/cuda-ops/csrc/bw/bw_attn.cu",
     "crates/cuda-ops/csrc/bw/bw_common.cu",
@@ -122,6 +134,12 @@ args = [
 ]
 fix_args = [
     "-i",
+    "crates/tensor/csrc/tensor_rt.h",
+    "crates/tensor/csrc/tensor_rt.cu",
+    "crates/tensor/csrc/tensor_ops.h",
+    "crates/tensor/csrc/tensor_ops_common.cuh",
+    "crates/tensor/csrc/tensor_ops.cu",
+    "crates/tensor/csrc/tensor_ops_nn.cu",
     "crates/cuda-ops/csrc/anima_ops_api.h",
     "crates/cuda-ops/csrc/bw/bw_attn.cu",
     "crates/cuda-ops/csrc/bw/bw_common.cu",

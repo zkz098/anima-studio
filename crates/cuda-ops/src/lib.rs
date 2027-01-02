@@ -5,6 +5,8 @@ mod api_sampler;
 mod api_vae_nhwc;
 #[cfg(feature = "cuda")]
 mod cuda_impl;
+#[cfg(feature = "cuda")]
+pub mod native;
 
 use candle_core::{DType, Result, Tensor};
 
