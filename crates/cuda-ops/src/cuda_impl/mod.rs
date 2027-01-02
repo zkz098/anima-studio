@@ -7,6 +7,7 @@ mod cutile_fa_aot;
 mod cutile_fa_cubins;
 #[cfg(feature = "cutile")]
 mod cutile_poc;
+mod dit_fused_ops;
 mod ffi;
 mod fused_gate;
 mod fused_norm;
@@ -34,6 +35,7 @@ pub use self::cutile_ext::*;
 pub use self::cutile_fa_aot::*;
 #[cfg(feature = "cutile")]
 pub use self::cutile_poc::*;
+pub use self::dit_fused_ops::*;
 pub use self::ffi::{clear_nvfp4_delayed_amax_cache, release_cuda_scratch};
 pub use self::fused_gate::*;
 pub use self::fused_norm::*;

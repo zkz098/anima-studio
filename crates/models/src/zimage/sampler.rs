@@ -120,13 +120,19 @@ where
         .map(|n| n.embeds.to_device(device)?.to_dtype(dtype))
         .transpose()?;
     let use_cfg = neg_ctx.is_some() && (opts.cfg - 1.0).abs() > 1e-4;
+    let pos_prep = dit.prepare_cap(&pos_ctx)?;
+    let neg_prep = if use_cfg {
+        neg_ctx.as_ref().map(|c| dit.prepare_cap(c)).transpose()?
+    } else {
+        None
+    };
 
     let mut eval_v = |x_cur: &Tensor, sigma_val: f32, _step_idx: usize| -> Result<Tensor> {
         let t = Tensor::from_slice(&[sigma_val], (1,), device)?.to_dtype(DType::F32)?;
         let x_m = x_cur.to_dtype(dtype)?;
-        let v_pos = dit.forward_zimage(&x_m, &t, &pos_ctx)?;
-        if use_cfg && let Some(neg_c) = &neg_ctx {
-            let v_neg = dit.forward_zimage(&x_m, &t, neg_c)?;
+        let v_pos = dit.forward_zimage_prepared(&x_m, &t, &pos_prep)?;
+        if use_cfg && let Some(neg_p) = &neg_prep {
+            let v_neg = dit.forward_zimage_prepared(&x_m, &t, neg_p)?;
             let diff = (&v_pos - &v_neg)?;
             let guided = (&v_neg + (diff * (opts.cfg as f64))?)?;
             return Ok(guided.to_dtype(DType::F32)?);

@@ -31,8 +31,10 @@ __global__ void fused_modulated_rmsnorm_vec_bf16_kernel(const __nv_bfloat16* __r
     sum_sq = block_reduce_sum_256(sum_sq, smem);
     float inv_rms = rsqrtf(sum_sq / static_cast<float>(D) + eps);
 
-    const uint4* scv = (scale != nullptr) ? reinterpret_cast<const uint4*>(scale + static_cast<size_t>(b) * D) : nullptr;
-    const uint4* shv = (shift != nullptr) ? reinterpret_cast<const uint4*>(shift + static_cast<size_t>(b) * D) : nullptr;
+    const uint4* scv =
+        (scale != nullptr) ? reinterpret_cast<const uint4*>(scale + static_cast<size_t>(b) * D) : nullptr;
+    const uint4* shv =
+        (shift != nullptr) ? reinterpret_cast<const uint4*>(shift + static_cast<size_t>(b) * D) : nullptr;
 
     for (int v = threadIdx.x; v < n_vec; v += blockDim.x) {
         uint4 xp = xv[v];
@@ -43,18 +45,30 @@ __global__ void fused_modulated_rmsnorm_vec_bf16_kernel(const __nv_bfloat16* __r
         __nv_bfloat162* o2 = reinterpret_cast<__nv_bfloat162*>(&op);
         if (scv != nullptr) {
             uint4 scp = scv[v];
-            uint4 shp = shv[v];
             const __nv_bfloat162* sc2 = reinterpret_cast<const __nv_bfloat162*>(&scp);
-            const __nv_bfloat162* sh2 = reinterpret_cast<const __nv_bfloat162*>(&shp);
+            if (shv != nullptr) {
+                uint4 shp = shv[v];
+                const __nv_bfloat162* sh2 = reinterpret_cast<const __nv_bfloat162*>(&shp);
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                float2 xf = __bfloat1622float2(x2[i]);
-                float2 wf = __bfloat1622float2(w2[i]);
-                float2 scf = __bfloat1622float2(sc2[i]);
-                float2 shf = __bfloat1622float2(sh2[i]);
-                float y0 = (xf.x * inv_rms * wf.x) * (1.0f + scf.x) + shf.x;
-                float y1 = (xf.y * inv_rms * wf.y) * (1.0f + scf.y) + shf.y;
-                o2[i] = __floats2bfloat162_rn(y0, y1);
+                for (int i = 0; i < 4; ++i) {
+                    float2 xf = __bfloat1622float2(x2[i]);
+                    float2 wf = __bfloat1622float2(w2[i]);
+                    float2 scf = __bfloat1622float2(sc2[i]);
+                    float2 shf = __bfloat1622float2(sh2[i]);
+                    float y0 = (xf.x * inv_rms * wf.x) * (1.0f + scf.x) + shf.x;
+                    float y1 = (xf.y * inv_rms * wf.y) * (1.0f + scf.y) + shf.y;
+                    o2[i] = __floats2bfloat162_rn(y0, y1);
+                }
+            } else {
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    float2 xf = __bfloat1622float2(x2[i]);
+                    float2 wf = __bfloat1622float2(w2[i]);
+                    float2 scf = __bfloat1622float2(sc2[i]);
+                    float y0 = (xf.x * inv_rms * wf.x) * (1.0f + scf.x);
+                    float y1 = (xf.y * inv_rms * wf.y) * (1.0f + scf.y);
+                    o2[i] = __floats2bfloat162_rn(y0, y1);
+                }
             }
         } else {
 #pragma unroll
@@ -93,7 +107,8 @@ __global__ void fused_modulated_rmsnorm_scalar_bf16_kernel(const __nv_bfloat16* 
     for (int c = threadIdx.x; c < D; c += blockDim.x) {
         float v = __bfloat162float(xr[c]) * inv_rms * __bfloat162float(weight[c]);
         if (scr != nullptr) {
-            v = v * (1.0f + __bfloat162float(scr[c])) + __bfloat162float(shr[c]);
+            float sh = (shr != nullptr) ? __bfloat162float(shr[c]) : 0.0f;
+            v = v * (1.0f + __bfloat162float(scr[c])) + sh;
         }
         orow[c] = __float2bfloat16(v);
     }
@@ -101,10 +116,12 @@ __global__ void fused_modulated_rmsnorm_scalar_bf16_kernel(const __nv_bfloat16* 
 
 // 2. Fused RMSNorm + split-half RoPE in BSHD layout (cos/sin are F32 [S, D/2]).
 // Fast path for D == 128: 4 warps/block, 1 warp per (b, s, h).
-__global__ void fused_rmsnorm_rope_split_half_d128_bf16_kernel(
-    const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ weight, const float* __restrict__ cos_ptr,
-    const float* __restrict__ sin_ptr, __nv_bfloat16* __restrict__ out, int total_heads, int S, int H,
-    int x_row_stride, int x_col_offset, float eps) {
+__global__ void fused_rmsnorm_rope_split_half_d128_bf16_kernel(const __nv_bfloat16* __restrict__ x,
+                                                               const __nv_bfloat16* __restrict__ weight,
+                                                               const float* __restrict__ cos_ptr,
+                                                               const float* __restrict__ sin_ptr,
+                                                               __nv_bfloat16* __restrict__ out, int total_heads, int S,
+                                                               int H, int x_row_stride, int x_col_offset, float eps) {
     int warp_id = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
     int idx = blockIdx.x * 4 + warp_id;
@@ -311,8 +328,8 @@ __global__ void quant_i8_rowwise_kernel(const __nv_bfloat16* __restrict__ src, i
     __shared__ float red_smem[8];
     int row = blockIdx.x;
     int tid = threadIdx.x;
-    const __nv_bfloat16* x_row =
-        FuseSitu ? (src + static_cast<size_t>(row) * (static_cast<size_t>(K) * 2)) : (src + static_cast<size_t>(row) * K);
+    const __nv_bfloat16* x_row = FuseSitu ? (src + static_cast<size_t>(row) * (static_cast<size_t>(K) * 2))
+                                          : (src + static_cast<size_t>(row) * K);
 
     float local_amax = 0.0f;
     for (int c = tid; c < K; c += blockDim.x) {
@@ -376,9 +393,8 @@ __global__ void int32_dual_scale_to_bf16_vec_kernel(const int4* __restrict__ acc
 
 __global__ void int32_dual_scale_to_bf16_scalar_kernel(const int32_t* __restrict__ acc,
                                                        const float* __restrict__ x_scale,
-                                                       const float* __restrict__ w_scale,
-                                                       __nv_bfloat16* __restrict__ y, size_t total, int N,
-                                                       int w_scale_len) {
+                                                       const float* __restrict__ w_scale, __nv_bfloat16* __restrict__ y,
+                                                       size_t total, int N, int w_scale_len) {
     size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (idx >= total) return;
     int m = static_cast<int>(idx / N);
@@ -447,10 +463,8 @@ int create_int8_rowwise_plan(DeviceState& st, int M, int N, int K, const void* w
     }
     cublasOperation_t op_a = CUBLAS_OP_T;
     cublasOperation_t op_b = CUBLAS_OP_N;
-    cublasStatus_t sa =
-        cublasLtMatmulDescSetAttribute(plan.op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &op_a, sizeof(op_a));
-    cublasStatus_t sb =
-        cublasLtMatmulDescSetAttribute(plan.op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &op_b, sizeof(op_b));
+    cublasStatus_t sa = cublasLtMatmulDescSetAttribute(plan.op_desc, CUBLASLT_MATMUL_DESC_TRANSA, &op_a, sizeof(op_a));
+    cublasStatus_t sb = cublasLtMatmulDescSetAttribute(plan.op_desc, CUBLASLT_MATMUL_DESC_TRANSB, &op_b, sizeof(op_b));
     if (sa != CUBLAS_STATUS_SUCCESS || sb != CUBLAS_STATUS_SUCCESS) {
         destroy_cached_plan(plan);
         return -21;
@@ -471,7 +485,7 @@ int create_int8_rowwise_plan(DeviceState& st, int M, int N, int K, const void* w
     cublasLtMatmulHeuristicResult_t heuristics[16];
     int returned = 0;
     cublasStatus_t hstat = cublasLtMatmulAlgoGetHeuristic(st.handle, plan.op_desc, plan.a_desc, plan.b_desc,
-                                                         plan.c_desc, plan.c_desc, pref, 16, heuristics, &returned);
+                                                          plan.c_desc, plan.c_desc, pref, 16, heuristics, &returned);
     cublasLtMatmulPreferenceDestroy(pref);
     if (hstat != CUBLAS_STATUS_SUCCESS || returned == 0) {
         destroy_cached_plan(plan);
@@ -542,18 +556,17 @@ int anima_bw_run_int8_rowwise_gemm_only(DeviceState& st, const void* w_i8, int M
     return (st_mm == CUBLAS_STATUS_SUCCESS) ? 0 : -25;
 }
 
-int anima_bw_launch_int32_dual_scale_epilogue(const int32_t* y_i32, const float* x_scale_f32,
-                                              const float* w_scale_ptr, void* y_bf16, int M, int N, int w_scale_len,
-                                              cudaStream_t stream) {
+int anima_bw_launch_int32_dual_scale_epilogue(const int32_t* y_i32, const float* x_scale_f32, const float* w_scale_ptr,
+                                              void* y_bf16, int M, int N, int w_scale_len, cudaStream_t stream) {
     size_t total = static_cast<size_t>(M) * N;
     bool aligned = ((N & 3) == 0) && ((reinterpret_cast<uintptr_t>(y_bf16) & 7) == 0) &&
                    (((reinterpret_cast<uintptr_t>(w_scale_ptr) & 15) == 0) || w_scale_len == 1);
     if (aligned) {
         size_t total_vec = total >> 2;
         int grid = static_cast<int>((total_vec + 255) / 256);
-        int32_dual_scale_to_bf16_vec_kernel<<<grid, 256, 0, stream>>>(
-            reinterpret_cast<const int4*>(y_i32), x_scale_f32, w_scale_ptr, reinterpret_cast<uint2*>(y_bf16),
-            total_vec, N >> 2, w_scale_len);
+        int32_dual_scale_to_bf16_vec_kernel<<<grid, 256, 0, stream>>>(reinterpret_cast<const int4*>(y_i32), x_scale_f32,
+                                                                      w_scale_ptr, reinterpret_cast<uint2*>(y_bf16),
+                                                                      total_vec, N >> 2, w_scale_len);
     } else {
         int grid = static_cast<int>((total + 255) / 256);
         int32_dual_scale_to_bf16_scalar_kernel<<<grid, 256, 0, stream>>>(
@@ -568,15 +581,14 @@ int anima_fused_modulated_rmsnorm_bf16(const void* x_ptr, const void* weight_ptr
                                        const void* shift_ptr, void* out_ptr, int B, int S, int D, float eps,
                                        void* stream_ptr) {
     if (B <= 0 || S <= 0 || D <= 0) return 0;
-    if ((scale_ptr == nullptr) != (shift_ptr == nullptr)) return -1;
+    if (scale_ptr == nullptr && shift_ptr != nullptr) return -1;
     cudaStream_t stream = static_cast<cudaStream_t>(stream_ptr);
     int rows = B * S;
     bool vec = ((D & 7) == 0) && ((reinterpret_cast<uintptr_t>(x_ptr) & 15) == 0) &&
                ((reinterpret_cast<uintptr_t>(weight_ptr) & 15) == 0) &&
                ((reinterpret_cast<uintptr_t>(out_ptr) & 15) == 0) &&
-               (scale_ptr == nullptr ||
-                (((reinterpret_cast<uintptr_t>(scale_ptr) & 15) == 0) &&
-                 ((reinterpret_cast<uintptr_t>(shift_ptr) & 15) == 0)));
+               (scale_ptr == nullptr || (reinterpret_cast<uintptr_t>(scale_ptr) & 15) == 0) &&
+               (shift_ptr == nullptr || (reinterpret_cast<uintptr_t>(shift_ptr) & 15) == 0);
     if (vec) {
         fused_modulated_rmsnorm_vec_bf16_kernel<<<rows, 256, 0, stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(x_ptr), reinterpret_cast<const __nv_bfloat16*>(weight_ptr),

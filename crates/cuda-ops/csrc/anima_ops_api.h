@@ -247,6 +247,22 @@ int anima_moss_ffn_int8_res_gate_bf16(const void* x_bf16, const void* norm_w_bf1
                                       int down_convrot_groupsize, void* out_bf16, int B, int S, int D, int ffn_dim,
                                       float eps, void* stream_ptr);
 
+/* bw_dit_fused.cu */
+int anima_fused_rmsnorm_rope_interleaved_bshd_bf16(const void* x_ptr, const void* weight_ptr, const void* cos_ptr,
+                                                   const void* sin_ptr, void* out_ptr, int B, int S, int H, int D,
+                                                   int x_row_stride, int x_col_offset, float eps, void* stream_ptr);
+int anima_fused_rmsnorm_tanh_gate_res_bf16(const void* x_ptr, const void* y_ptr, const void* norm_w_ptr,
+                                           const void* gate_ptr, void* out_ptr, int B, int S, int D, float eps,
+                                           void* stream_ptr);
+int anima_fused_swiglu_bf16(const void* up_gate_ptr, void* out_ptr, int M, int K, void* stream_ptr);
+int anima_fused_swiglu_split_bf16(const void* x1_ptr, const void* x3_ptr, void* out_ptr, size_t n_elems,
+                                  void* stream_ptr);
+int anima_swiglu_nvfp4_linear_bf16(const void* up_gate_bf16, const void* w_fp4, const void* w_scale_blocked,
+                                   float w_scale_2, void* y_bf16, int M, int N, int K, void* stream_ptr);
+int anima_swiglu_split_nvfp4_linear_bf16(const void* x1_bf16, const void* x3_bf16, const void* w_fp4,
+                                         const void* w_scale_blocked, float w_scale_2, void* y_bf16, int M, int N,
+                                         int K, void* stream_ptr);
+
 #ifdef __cplusplus
 }
 #endif

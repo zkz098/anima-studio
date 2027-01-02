@@ -1741,3 +1741,185 @@ fn bf16_pingpong_slot_sync_with_empty_u8_slab() -> Result<()> {
     drop(pins);
     Ok(())
 }
+
+#[test]
+fn dit_fused_rmsnorm_rope_interleaved_and_gates_match_ref() -> Result<()> {
+    let dev = Device::new_cuda(0)?;
+    let (b, s, h, d) = (1usize, 37usize, 6usize, 128usize);
+    let q_dim = h * d;
+    let qkv = Tensor::randn(0.0f32, 0.5, (b, s, 3 * q_dim), &dev)?.to_dtype(DType::BF16)?;
+    let w = Tensor::randn(1.0f32, 0.2, (d,), &dev)?.to_dtype(DType::BF16)?;
+    let cos = Tensor::randn(0.0f32, 0.5, (s, d / 2), &dev)?.to_dtype(DType::F32)?;
+    let sin = Tensor::randn(0.0f32, 0.5, (s, d / 2), &dev)?.to_dtype(DType::F32)?;
+    let eps = 1e-5f32;
+
+    // Test Q offset 0 and K offset q_dim.
+    for col_off in [0usize, q_dim] {
+        let got = fused_rmsnorm_rope_interleaved_bshd_bf16(
+            &qkv,
+            &w,
+            &cos,
+            &sin,
+            h,
+            d,
+            3 * q_dim,
+            col_off,
+            eps,
+        )?
+        .to_dtype(DType::F32)?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+
+        let x = qkv
+            .narrow(2, col_off, q_dim)?
+            .reshape((b, s, h, d))?
+            .to_dtype(DType::F32)?;
+        let mean_sq = x.sqr()?.mean_keepdim(3)?;
+        let inv_rms = (mean_sq + eps as f64)?.sqrt()?.recip()?;
+        let xn = x
+            .broadcast_mul(&inv_rms)?
+            .broadcast_mul(&w.to_dtype(DType::F32)?)?;
+        let xp = xn.reshape((b, s, h, d / 2, 2))?;
+        let x0 = xp.narrow(4, 0, 1)?.squeeze(4)?;
+        let x1 = xp.narrow(4, 1, 1)?.squeeze(4)?;
+        let c = cos.reshape((1, s, 1, d / 2))?;
+        let sn = sin.reshape((1, s, 1, d / 2))?;
+        let o0 = (x0.broadcast_mul(&c)? - x1.broadcast_mul(&sn)?)?;
+        let o1 = (x0.broadcast_mul(&sn)? + x1.broadcast_mul(&c)?)?;
+        let expected = Tensor::stack(&[&o0, &o1], 4)?
+            .reshape((b, s, h, d))?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+
+        let max_err = got
+            .iter()
+            .zip(expected.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            max_err < 2e-2,
+            "rmsnorm_rope_interleaved off={col_off} max_err={max_err}"
+        );
+    }
+
+    // Scale-only modulated RMSNorm.
+    let dim = 256usize;
+    let x = Tensor::randn(0.0f32, 0.5, (1, 19, dim), &dev)?.to_dtype(DType::BF16)?;
+    let nw = Tensor::randn(1.0f32, 0.2, (dim,), &dev)?.to_dtype(DType::BF16)?;
+    let sc = Tensor::randn(0.0f32, 0.3, (1, 1, dim), &dev)?.to_dtype(DType::BF16)?;
+    let got_m = fused_modulated_rmsnorm_bf16(&x, &nw, Some(&sc), None, eps)?
+        .to_dtype(DType::F32)?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+    let xf = x.to_dtype(DType::F32)?;
+    let inv_rms = (xf.sqr()?.mean_keepdim(2)? + eps as f64)?.sqrt()?.recip()?;
+    let ref_m = xf
+        .broadcast_mul(&inv_rms)?
+        .broadcast_mul(&nw.to_dtype(DType::F32)?)?
+        .broadcast_mul(&(sc.to_dtype(DType::F32)? + 1.0)?)?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+    let err_m = got_m
+        .iter()
+        .zip(ref_m.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(err_m < 2e-2, "scale-only modulated rmsnorm err={err_m}");
+
+    // RMSNorm + tanh(gate) residual.
+    let y = Tensor::randn(0.0f32, 0.5, (1, 19, dim), &dev)?.to_dtype(DType::BF16)?;
+    let gate = Tensor::randn(0.0f32, 0.8, (1, 1, dim), &dev)?.to_dtype(DType::BF16)?;
+    let got_g = fused_rmsnorm_tanh_gate_res_bf16(&x, &y, &nw, &gate, eps)?
+        .to_dtype(DType::F32)?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+    let yf = y.to_dtype(DType::F32)?;
+    let inv_y = (yf.sqr()?.mean_keepdim(2)? + eps as f64)?.sqrt()?.recip()?;
+    let yn = yf
+        .broadcast_mul(&inv_y)?
+        .broadcast_mul(&nw.to_dtype(DType::F32)?)?;
+    let ref_g = (xf + yn.broadcast_mul(&gate.to_dtype(DType::F32)?.tanh()?)?)?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+    let err_g = got_g
+        .iter()
+        .zip(ref_g.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(err_g < 2e-2, "rmsnorm_tanh_gate_res err={err_g}");
+    Ok(())
+}
+
+#[test]
+fn dit_fused_swiglu_and_nvfp4_linear_match_ref() -> Result<()> {
+    let _guard = lock_nvfp4_test();
+    let dev = Device::new_cuda(0)?;
+    let (m, k, n) = (33usize, 128usize, 64usize);
+    let x1 = Tensor::randn(0.0f32, 0.5, (1, m, k), &dev)?.to_dtype(DType::BF16)?;
+    let x3 = Tensor::randn(0.0f32, 0.5, (1, m, k), &dev)?.to_dtype(DType::BF16)?;
+    let packed = Tensor::cat(&[&x1, &x3], 2)?;
+
+    let ref_h =
+        (x1.to_dtype(DType::F32)?.silu()? * x3.to_dtype(DType::F32)?)?.to_dtype(DType::BF16)?;
+    let ref_h_v = ref_h
+        .to_dtype(DType::F32)?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+
+    let got_p = fused_swiglu_bf16(&packed)?
+        .to_dtype(DType::F32)?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+    let got_s = fused_swiglu_split_bf16(&x1, &x3)?
+        .to_dtype(DType::F32)?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+    let err_p = got_p
+        .iter()
+        .zip(ref_h_v.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    let err_s = got_s
+        .iter()
+        .zip(ref_h_v.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(err_p < 2e-2, "fused_swiglu err={err_p}");
+    assert!(err_s < 2e-2, "fused_swiglu_split err={err_s}");
+
+    // Fused SwiGLU + NVFP4 linear (packed & split).
+    let w_fp4 = Tensor::full(0x11u8, (n, k / 2), &dev)?;
+    let w_scale_rows = n.div_ceil(128) * 128;
+    let w_scale_cols = (k / 16).div_ceil(4) * 4;
+    let w_scale = Tensor::full(0x38u8, (w_scale_rows, w_scale_cols), &dev)?;
+    let s2 = 0.05f32;
+
+    let ref_y = nvfp4_linear(&ref_h, &w_fp4, &w_scale, s2)?
+        .to_dtype(DType::F32)?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+    clear_nvfp4_delayed_amax_cache();
+    let got_np = swiglu_nvfp4_linear(&packed, &w_fp4, &w_scale, s2)?
+        .to_dtype(DType::F32)?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+    clear_nvfp4_delayed_amax_cache();
+    let got_ns = swiglu_split_nvfp4_linear(&x1, &x3, &w_fp4, &w_scale, s2)?
+        .to_dtype(DType::F32)?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+
+    let err_np = got_np
+        .iter()
+        .zip(ref_y.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    let err_ns = got_ns
+        .iter()
+        .zip(ref_y.iter())
+        .map(|(a, b)| (a - b).abs())
+        .fold(0.0f32, f32::max);
+    assert!(err_np < 2e-2, "swiglu_nvfp4_linear err={err_np}");
+    assert!(err_ns < 2e-2, "swiglu_split_nvfp4_linear err={err_ns}");
+    Ok(())
+}

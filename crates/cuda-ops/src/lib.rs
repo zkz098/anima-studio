@@ -1,3 +1,4 @@
+mod api_dit_fused;
 mod api_fused;
 mod api_quantize;
 mod api_sampler;
@@ -6,6 +7,7 @@ mod cuda_impl;
 
 use candle_core::{DType, Result, Tensor};
 
+pub use self::api_dit_fused::*;
 pub use self::api_fused::*;
 pub use self::api_quantize::*;
 pub use self::api_sampler::*;

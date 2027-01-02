@@ -58,6 +58,15 @@ impl ZImageConfig {
     }
 }
 
+/// Cached caption embedding, RoPE tables, and `context_refiner` output reused across steps.
+#[derive(Debug, Clone)]
+pub struct ZImagePreparedCap {
+    pub cap: Tensor,
+    pub cap_cos: Tensor,
+    pub cap_sin: Tensor,
+    pub cap_len: usize,
+}
+
 /// Z-Image / Z-Image-Turbo DiT (`NextDiT` with `z_image_modulation = true`).
 pub struct ZImageDiT {
     pub config: ZImageConfig,
@@ -274,10 +283,52 @@ impl ZImageDiT {
         self.on_gpu && self.resident_blocks >= self.layers.len()
     }
 
+    /// Precompute caption embedding, padding, RoPE tables, and `context_refiner` hidden states.
+    pub fn prepare_cap(&self, cap_feats: &Tensor) -> Result<ZImagePreparedCap> {
+        let dtype = self.compute_dtype;
+        let device = cap_feats.device();
+        let cap_in = cap_feats.to_dtype(dtype)?;
+        let cap_n = if anima_cuda_ops::cuda_available() && device.is_cuda() && dtype == DType::BF16
+        {
+            anima_cuda_ops::fused_rmsnorm_bf16(&cap_in, self.cap_norm.weight(), NORM_EPS as f32)?
+        } else {
+            self.cap_norm.forward(&cap_in)?
+        };
+        let mut cap = self.cap_linear.forward(&cap_n)?;
+        if let (Some(mult), Some(ptok)) = (self.config.pad_tokens_multiple, &self.cap_pad_token) {
+            cap = pad_to_multiple(&cap, ptok, mult)?.0;
+        }
+        let cap_len = cap.dims()[1];
+        let cap_ids = build_cap_pos_ids(cap_len, device)?;
+        let (cap_cos, cap_sin) = embed_nd_rope(&cap_ids, &AXES_DIMS, ROPE_THETA)?;
+        let cap_cos_c = cap_cos.contiguous()?;
+        let cap_sin_c = cap_sin.contiguous()?;
+        for blk in &self.context_refiner {
+            cap = blk.forward(&cap, &cap_cos_c, &cap_sin_c, None)?;
+        }
+        Ok(ZImagePreparedCap {
+            cap,
+            cap_cos: cap_cos_c,
+            cap_sin: cap_sin_c,
+            cap_len,
+        })
+    }
+
     /// Forward pass matching ComfyUI `NextDiT._forward` with `z_image_modulation = true`:
     /// - Inverts timestep: `t = (1.0 - sigma) * 1000.0`
     /// - Negates predicted velocity output: returns `-img`.
     pub fn forward_zimage(&self, x: &Tensor, sigma: &Tensor, cap_feats: &Tensor) -> Result<Tensor> {
+        let prepared = self.prepare_cap(cap_feats)?;
+        self.forward_zimage_prepared(x, sigma, &prepared)
+    }
+
+    /// Forward pass reusing a precomputed [`ZImagePreparedCap`] across denoising steps.
+    pub fn forward_zimage_prepared(
+        &self,
+        x: &Tensor,
+        sigma: &Tensor,
+        prepared: &ZImagePreparedCap,
+    ) -> Result<Tensor> {
         let (b, c, orig_h, orig_w) = x.dims4()?;
         let p = self.config.patch_size;
         let device = x.device();
@@ -303,19 +354,8 @@ impl ZImageDiT {
             .t_mlp2
             .forward(&self.t_mlp0.forward(&t_freq)?.silu()?)?;
 
-        // Caption embed + optional pad to multiple of 32
-        let mut cap = self
-            .cap_linear
-            .forward(&self.cap_norm.forward(&cap_feats.to_dtype(dtype)?)?)?;
-        if let (Some(mult), Some(ptok)) = (self.config.pad_tokens_multiple, &self.cap_pad_token) {
-            cap = pad_to_multiple(&cap, ptok, mult)?.0;
-        }
-        let cap_len = cap.dims()[1];
-        let cap_ids = build_cap_pos_ids(cap_len, device)?;
-        let (cap_cos, cap_sin) = embed_nd_rope(&cap_ids, &AXES_DIMS, ROPE_THETA)?;
-        for blk in &self.context_refiner {
-            cap = blk.forward(&cap, &cap_cos, &cap_sin, None)?;
-        }
+        let cap = &prepared.cap;
+        let cap_len = prepared.cap_len;
 
         // Patchify [B, C, hp, p, wp, p] -> permute(0, 2, 4, 3, 5, 1) -> [B, hp*wp, p*p*C]
         let x_tok = x_p
@@ -332,13 +372,15 @@ impl ZImageDiT {
         }
         let img_ids = build_img_pos_ids(cap_len + 1, hp, wp, img_pad_extra, device)?;
         let (img_cos, img_sin) = embed_nd_rope(&img_ids, &AXES_DIMS, ROPE_THETA)?;
+        let img_cos_c = img_cos.contiguous()?;
+        let img_sin_c = img_sin.contiguous()?;
         for blk in &self.noise_refiner {
-            img = blk.forward(&img, &img_cos, &img_sin, Some(&t_emb))?;
+            img = blk.forward(&img, &img_cos_c, &img_sin_c, Some(&t_emb))?;
         }
 
-        let mut joint = Tensor::cat(&[&cap, &img], 1)?;
-        let joint_cos = Tensor::cat(&[&cap_cos, &img_cos], 2)?;
-        let joint_sin = Tensor::cat(&[&cap_sin, &img_sin], 2)?;
+        let mut joint = Tensor::cat(&[cap, &img], 1)?;
+        let joint_cos = Tensor::cat(&[&prepared.cap_cos, &img_cos_c], 2)?.contiguous()?;
+        let joint_sin = Tensor::cat(&[&prepared.cap_sin, &img_sin_c], 2)?.contiguous()?;
         for (i, blk) in self.layers.iter().enumerate() {
             let streaming = i >= self.resident_blocks && device.is_cuda();
             joint = if streaming {

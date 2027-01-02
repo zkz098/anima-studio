@@ -187,6 +187,58 @@ impl ZImageBlock {
         let q_dim = self.n_heads * self.head_dim;
         let kv_dim = self.n_kv_heads * self.head_dim;
         let qkv = self.qkv.forward(x)?;
+        let scale = 1.0f64 / (self.head_dim as f64).sqrt();
+
+        let use_bshd_fused = anima_cuda_ops::cuda_available()
+            && x.device().is_cuda()
+            && x.dtype() == DType::BF16
+            && self.n_heads == self.n_kv_heads
+            && matches!(self.head_dim, 64 | 128)
+            && (b == 1 || cos.dims()[0] == 1)
+            && matches!(
+                anima_cuda_ops::selected_attn_backend(),
+                anima_cuda_ops::AttnBackend::Sage
+                    | anima_cuda_ops::AttnBackend::Fa2
+                    | anima_cuda_ops::AttnBackend::CutileAot
+            );
+        if use_bshd_fused {
+            let qkv_stride = q_dim + 2 * kv_dim;
+            let eps = NORM_EPS as f32;
+            let q_b = anima_cuda_ops::fused_rmsnorm_rope_interleaved_bshd_bf16(
+                &qkv,
+                self.q_norm.weight(),
+                cos,
+                sin,
+                self.n_heads,
+                self.head_dim,
+                qkv_stride,
+                0,
+                eps,
+            )?;
+            let k_b = anima_cuda_ops::fused_rmsnorm_rope_interleaved_bshd_bf16(
+                &qkv,
+                self.k_norm.weight(),
+                cos,
+                sin,
+                self.n_kv_heads,
+                self.head_dim,
+                qkv_stride,
+                q_dim,
+                eps,
+            )?;
+            let attn_out = anima_cuda_ops::attn_bshd_strided_v_auto(
+                &q_b,
+                &k_b,
+                &qkv,
+                qkv_stride,
+                q_dim + kv_dim,
+                scale as f32,
+                false,
+            )?;
+            let ctx = attn_out.reshape((b, seq, q_dim))?;
+            return Ok(self.out.forward(&ctx)?);
+        }
+
         let q = qkv
             .narrow(2, 0, q_dim)?
             .reshape((b, seq, self.n_heads, self.head_dim))?;
@@ -223,7 +275,6 @@ impl ZImageBlock {
             (k, v)
         };
 
-        let scale = 1.0f64 / (self.head_dim as f64).sqrt();
         let ctx = if anima_cuda_ops::supports_flash_attn(&q) {
             let q_b = q.transpose(1, 2)?.contiguous()?;
             let k_b = k.transpose(1, 2)?.contiguous()?;
@@ -252,7 +303,23 @@ impl ZImageBlock {
     }
 
     fn run_ffn(&self, x: &Tensor) -> Result<Tensor> {
-        let h = (self.w1.forward(x)?.silu()? * self.w3.forward(x)?)?;
+        let x1 = self.w1.forward(x)?;
+        let x3 = self.w3.forward(x)?;
+        if anima_cuda_ops::cuda_available() && x.device().is_cuda() && x.dtype() == DType::BF16 {
+            if let LinearLayer::Nvfp4 {
+                weight,
+                scale,
+                scale_2,
+            } = &self.w2
+            {
+                return Ok(anima_cuda_ops::swiglu_split_nvfp4_linear(
+                    &x1, &x3, weight, scale, *scale_2,
+                )?);
+            }
+            let h = anima_cuda_ops::fused_swiglu_split_bf16(&x1, &x3)?;
+            return Ok(self.w2.forward(&h)?);
+        }
+        let h = (x1.silu()? * x3)?;
         Ok(self.w2.forward(&h)?)
     }
 
@@ -263,17 +330,52 @@ impl ZImageBlock {
         sin: &Tensor,
         adaln_input: Option<&Tensor>,
     ) -> Result<Tensor> {
+        let use_cuda_bf16 =
+            anima_cuda_ops::cuda_available() && x.device().is_cuda() && x.dtype() == DType::BF16;
+        let eps = NORM_EPS as f32;
         if let Some(ada) = &self.ada_ln {
             let t_in = adaln_input.context("ZImage modulated block missing adaln_input")?;
             let mods = ada.forward(t_in)?;
             let scale_msa = mods.narrow(1, 0, self.dim)?.unsqueeze(1)?;
-            let gate_msa = mods.narrow(1, self.dim, self.dim)?.unsqueeze(1)?.tanh()?;
+            let gate_msa = mods.narrow(1, self.dim, self.dim)?.unsqueeze(1)?;
             let scale_mlp = mods.narrow(1, 2 * self.dim, self.dim)?.unsqueeze(1)?;
-            let gate_mlp = mods
-                .narrow(1, 3 * self.dim, self.dim)?
-                .unsqueeze(1)?
-                .tanh()?;
+            let gate_mlp = mods.narrow(1, 3 * self.dim, self.dim)?.unsqueeze(1)?;
 
+            if use_cuda_bf16 {
+                let a_in = anima_cuda_ops::fused_modulated_rmsnorm_bf16(
+                    x,
+                    self.attn_norm1.weight(),
+                    Some(&scale_msa),
+                    None,
+                    eps,
+                )?;
+                let a_out = self.run_attention(&a_in, cos, sin)?;
+                let x = anima_cuda_ops::fused_rmsnorm_tanh_gate_res_bf16(
+                    x,
+                    &a_out,
+                    self.attn_norm2.weight(),
+                    &gate_msa,
+                    eps,
+                )?;
+                let f_in = anima_cuda_ops::fused_modulated_rmsnorm_bf16(
+                    &x,
+                    self.ffn_norm1.weight(),
+                    Some(&scale_mlp),
+                    None,
+                    eps,
+                )?;
+                let f_out = self.run_ffn(&f_in)?;
+                return Ok(anima_cuda_ops::fused_rmsnorm_tanh_gate_res_bf16(
+                    &x,
+                    &f_out,
+                    self.ffn_norm2.weight(),
+                    &gate_mlp,
+                    eps,
+                )?);
+            }
+
+            let gate_msa = gate_msa.tanh()?;
+            let gate_mlp = gate_mlp.tanh()?;
             let a_in = self
                 .attn_norm1
                 .forward(x)?
@@ -289,6 +391,15 @@ impl ZImageBlock {
                 .broadcast_mul(&(&scale_mlp + 1.0)?)?;
             let f_out = self.ffn_norm2.forward(&self.run_ffn(&f_in)?)?;
             Ok((x + f_out.broadcast_mul(&gate_mlp)?)?)
+        } else if use_cuda_bf16 {
+            let a_in = anima_cuda_ops::fused_rmsnorm_bf16(x, self.attn_norm1.weight(), eps)?;
+            let a_raw = self.run_attention(&a_in, cos, sin)?;
+            let a_out = anima_cuda_ops::fused_rmsnorm_bf16(&a_raw, self.attn_norm2.weight(), eps)?;
+            let x = (x + a_out)?;
+            let f_in = anima_cuda_ops::fused_rmsnorm_bf16(&x, self.ffn_norm1.weight(), eps)?;
+            let f_raw = self.run_ffn(&f_in)?;
+            let f_out = anima_cuda_ops::fused_rmsnorm_bf16(&f_raw, self.ffn_norm2.weight(), eps)?;
+            Ok((x + f_out)?)
         } else {
             let a_out = self.attn_norm2.forward(&self.run_attention(
                 &self.attn_norm1.forward(x)?,

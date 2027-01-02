@@ -62,8 +62,10 @@ fn main() -> Result<()> {
     anima_models::release_gpu_scratch();
     let _ = anima_models::cuda_mempool_trim(0);
 
-    let vae = Flux1Vae::load(&vae_path, &device, DType::F32)?;
-    let rgb = vae.decode(&latent.to_dtype(DType::F32)?, None)?;
+    let vae = Flux1Vae::load(&vae_path, &device, dtype)?;
+    let rgb = vae
+        .decode(&latent.to_dtype(dtype)?, None)?
+        .to_dtype(DType::F32)?;
     let (_b, h, w, _c) = rgb.dims4()?;
     let data = rgb.flatten_all()?.to_vec1::<f32>()?;
     let bytes: Vec<u8> = data

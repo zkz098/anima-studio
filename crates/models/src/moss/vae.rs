@@ -68,20 +68,14 @@ fn load_linear_bias(vb: VarBuilder, out_dim: usize, in_dim: usize) -> Result<Lin
 
 fn conv2d_to_device(c: &mut Conv2d, dev: &Device) -> Result<()> {
     let w = c.weight().to_device(dev)?;
-    let b = match c.bias() {
-        Some(b) => Some(b.to_device(dev)?),
-        None => None,
-    };
+    let b = c.bias().map(|b| b.to_device(dev)).transpose()?;
     *c = Conv2d::new(w, b, *c.config());
     Ok(())
 }
 
 fn linear_to_device(l: &mut Linear, dev: &Device) -> Result<()> {
     let w = l.weight().to_device(dev)?;
-    let b = match l.bias() {
-        Some(b) => Some(b.to_device(dev)?),
-        None => None,
-    };
+    let b = l.bias().map(|b| b.to_device(dev)).transpose()?;
     *l = Linear::new(w, b);
     Ok(())
 }
@@ -539,10 +533,13 @@ impl Flux2Vae {
                 crate::common::view_to_tensor(&view, device, dt)?,
             );
         }
+        let bn_mean_raw = tensors
+            .remove("bn.running_mean")
+            .context("missing bn.running_mean")?;
+        let bn_var_raw = tensors
+            .remove("bn.running_var")
+            .context("missing bn.running_var")?;
         let vb = VarBuilder::from_tensors(tensors, dtype, device);
-
-        let bn_mean_raw = vb.get(z_channels * 4, "bn.running_mean")?;
-        let bn_var_raw = vb.get(z_channels * 4, "bn.running_var")?;
         let bn_mean = bn_mean_raw.reshape((1, z_channels * 4, 1, 1))?;
         let bn_std = (bn_var_raw + BN_EPS)?
             .sqrt()?

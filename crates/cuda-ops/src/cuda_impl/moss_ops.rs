@@ -77,6 +77,77 @@ impl CustomOp2 for FusedRmsNormPlainOp {
     }
 }
 
+struct FusedScaleOnlyRmsNormOp {
+    b: usize,
+    s: usize,
+    d: usize,
+    eps: f32,
+}
+
+impl CustomOp3 for FusedScaleOnlyRmsNormOp {
+    fn name(&self) -> &'static str {
+        "anima_fused_scale_rmsnorm_bf16"
+    }
+
+    fn cpu_fwd(
+        &self,
+        _s1: &CpuStorage,
+        _l1: &Layout,
+        _s2: &CpuStorage,
+        _l2: &Layout,
+        _s3: &CpuStorage,
+        _l3: &Layout,
+    ) -> Result<(CpuStorage, Shape)> {
+        bail!("anima_fused_scale_rmsnorm_bf16 is CUDA-only")
+    }
+
+    fn cuda_fwd(
+        &self,
+        s_x: &CudaStorage,
+        l_x: &Layout,
+        s_w: &CudaStorage,
+        l_w: &Layout,
+        s_sc: &CudaStorage,
+        l_sc: &Layout,
+    ) -> Result<(CudaStorage, Shape)> {
+        let dev = s_x.device.clone();
+        let stream = dev.cuda_stream();
+        // SAFETY: Output buffer is fully written by the immediately following CUDA kernel before any read.
+        let out_slice = unsafe { dev.alloc::<bf16>(self.b * self.s * self.d) }?;
+        let (xp, _gx) = bf16_ptr(s_x, l_x, &stream)?;
+        let (wp, _gw) = bf16_ptr(s_w, l_w, &stream)?;
+        let (scp, _gsc) = bf16_ptr(s_sc, l_sc, &stream)?;
+        let rc = {
+            let (op, _go) = out_slice.device_ptr(&stream);
+            // SAFETY: All device pointers come from live `CudaStorage` allocations with validated shapes/dtypes on the active stream.
+            unsafe {
+                anima_fused_modulated_rmsnorm_bf16(
+                    xp as *const c_void,
+                    wp as *const c_void,
+                    scp as *const c_void,
+                    std::ptr::null(),
+                    op as *mut c_void,
+                    self.b as i32,
+                    self.s as i32,
+                    self.d as i32,
+                    self.eps,
+                    stream.cu_stream() as *mut c_void,
+                )
+            }
+        };
+        if rc != 0 {
+            bail!("anima_fused_modulated_rmsnorm_bf16 (scale-only) failed with error code {rc}");
+        }
+        Ok((
+            CudaStorage {
+                slice: CudaStorageSlice::BF16(out_slice),
+                device: dev,
+            },
+            l_x.shape().clone(),
+        ))
+    }
+}
+
 struct FusedModulatedRmsNormOp<'a> {
     weight: &'a Tensor,
     b: usize,
@@ -197,7 +268,11 @@ pub fn fused_modulated_rmsnorm_bf16(
                 },
             )
         }
-        _ => bail!("fused_modulated_rmsnorm_bf16 requires both scale and shift or neither"),
+        (Some(sc), None) => {
+            let sc_c = sc.reshape((b, d))?.contiguous()?;
+            x.apply_op3_no_bwd(&w, &sc_c, &FusedScaleOnlyRmsNormOp { b, s, d, eps })
+        }
+        _ => bail!("fused_modulated_rmsnorm_bf16 requires scale when shift is provided"),
     }
 }
 

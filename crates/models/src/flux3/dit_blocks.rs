@@ -184,24 +184,6 @@ enum Flux3Qkv {
 }
 
 impl Flux3Qkv {
-    fn forward(&self, x: &Tensor, hidden: usize) -> Result<(Tensor, Tensor, Tensor)> {
-        match self {
-            Flux3Qkv::Fused(lin) => {
-                let qkv = lin.forward(x)?;
-                Ok((
-                    qkv.narrow(2, 0, hidden)?,
-                    qkv.narrow(2, hidden, hidden)?,
-                    qkv.narrow(2, 2 * hidden, hidden)?,
-                ))
-            }
-            Flux3Qkv::Split {
-                q_proj,
-                k_proj,
-                v_proj,
-            } => Ok((q_proj.forward(x)?, k_proj.forward(x)?, v_proj.forward(x)?)),
-        }
-    }
-
     fn move_to_device(&mut self, dev: &Device) -> Result<()> {
         match self {
             Flux3Qkv::Fused(l) => l.move_to_device(dev)?,
@@ -243,6 +225,11 @@ pub(super) struct Flux3Block {
     mlp_hidden_dim: usize,
     num_heads: usize,
     head_dim: usize,
+}
+
+enum QkvOut {
+    Fused(Tensor),
+    Split(Tensor, Tensor, Tensor),
 }
 
 impl Flux3Block {
@@ -321,33 +308,183 @@ impl Flux3Block {
     }
 
     fn modulate_span(&self, x: &Tensor, m: &ModOut) -> Result<Tensor> {
+        if anima_cuda_ops::cuda_available() && x.device().is_cuda() && x.dtype() == DType::BF16 {
+            let b = m.scale.dims()[0];
+            let scale_2d = m.scale.reshape((b, self.hidden_size))?;
+            let shift_2d = m.shift.reshape((b, self.hidden_size))?;
+            return Ok(anima_cuda_ops::fused_adaln_layernorm_bf16(
+                x, &scale_2d, &shift_2d, EPS as f32,
+            )?);
+        }
         let n = self.pre_norm.forward(x)?;
         let scale_p1 = (&m.scale + 1.0)?;
         Ok(n.broadcast_mul(&scale_p1)?.broadcast_add(&m.shift)?)
     }
 
-    pub(super) fn forward(
+    fn try_prequant_qkv_mlp(
         &self,
         x: &Tensor,
-        spans: &[(usize, usize, &ModOut)],
+        m: &ModOut,
+        b: usize,
+        n: usize,
+    ) -> Result<Option<(QkvOut, Tensor)>> {
+        if !anima_cuda_ops::cuda_available()
+            || !x.device().is_cuda()
+            || x.dtype() != DType::BF16
+            || !self.hidden_size.is_multiple_of(16)
+        {
+            return Ok(None);
+        }
+        let LinearLayer::Nvfp4 {
+            weight: mw,
+            scale: ms,
+            scale_2: ms2,
+        } = &self.mlp_in
+        else {
+            return Ok(None);
+        };
+        let scale_2d = m.scale.reshape((b, self.hidden_size))?;
+        let shift_2d = m.shift.reshape((b, self.hidden_size))?;
+        match &self.qkv {
+            Flux3Qkv::Fused(LinearLayer::Nvfp4 {
+                weight: qw,
+                scale: qs,
+                scale_2: qs2,
+            }) => {
+                let xq =
+                    anima_cuda_ops::adaln_quantize_nvfp4_bf16(x, &scale_2d, &shift_2d, EPS as f32)?;
+                let qkv = anima_cuda_ops::nvfp4_linear_prequant(&xq, qw, qs, *qs2, &[b, n])?;
+                let mlp = anima_cuda_ops::nvfp4_linear_prequant(&xq, mw, ms, *ms2, &[b, n])?;
+                Ok(Some((QkvOut::Fused(qkv), mlp)))
+            }
+            Flux3Qkv::Split {
+                q_proj:
+                    LinearLayer::Nvfp4 {
+                        weight: qw,
+                        scale: qs,
+                        scale_2: qs2,
+                    },
+                k_proj:
+                    LinearLayer::Nvfp4 {
+                        weight: kw,
+                        scale: ks,
+                        scale_2: ks2,
+                    },
+                v_proj:
+                    LinearLayer::Nvfp4 {
+                        weight: vw,
+                        scale: vs,
+                        scale_2: vs2,
+                    },
+            } => {
+                let xq =
+                    anima_cuda_ops::adaln_quantize_nvfp4_bf16(x, &scale_2d, &shift_2d, EPS as f32)?;
+                let q = anima_cuda_ops::nvfp4_linear_prequant(&xq, qw, qs, *qs2, &[b, n])?;
+                let k = anima_cuda_ops::nvfp4_linear_prequant(&xq, kw, ks, *ks2, &[b, n])?;
+                let v = anima_cuda_ops::nvfp4_linear_prequant(&xq, vw, vs, *vs2, &[b, n])?;
+                let mlp = anima_cuda_ops::nvfp4_linear_prequant(&xq, mw, ms, *ms2, &[b, n])?;
+                Ok(Some((QkvOut::Split(q, k, v), mlp)))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn run_attention(
+        &self,
+        qkv: QkvOut,
         cos: &Tensor,
         sin: &Tensor,
+        b: usize,
+        n: usize,
+        use_cuda_bf16: bool,
     ) -> Result<Tensor> {
-        let (b, n, _) = x.dims3()?;
-        let x_mod = if spans.len() == 1 {
-            self.modulate_span(x, spans[0].2)?
-        } else {
-            let mut segs = Vec::with_capacity(spans.len());
-            for &(start, end, m) in spans {
-                segs.push(self.modulate_span(&x.narrow(1, start, end - start)?, m)?);
-            }
-            let refs: Vec<&Tensor> = segs.iter().collect();
-            Tensor::cat(&refs, 1)?
+        let scale = 1.0f64 / (self.head_dim as f64).sqrt();
+        let can_bshd_fused = use_cuda_bf16
+            && matches!(self.head_dim, 64 | 128)
+            && (b == 1 || cos.dims()[0] == 1)
+            && matches!(
+                anima_cuda_ops::selected_attn_backend(),
+                anima_cuda_ops::AttnBackend::Sage
+                    | anima_cuda_ops::AttnBackend::Fa2
+                    | anima_cuda_ops::AttnBackend::CutileAot
+            );
+        if can_bshd_fused {
+            let eps = EPS as f32;
+            let attn_out = match qkv {
+                QkvOut::Fused(qkv) => {
+                    let stride = 3 * self.hidden_size;
+                    let q_b = anima_cuda_ops::fused_rmsnorm_rope_interleaved_bshd_bf16(
+                        &qkv,
+                        self.q_norm.weight(),
+                        cos,
+                        sin,
+                        self.num_heads,
+                        self.head_dim,
+                        stride,
+                        0,
+                        eps,
+                    )?;
+                    let k_b = anima_cuda_ops::fused_rmsnorm_rope_interleaved_bshd_bf16(
+                        &qkv,
+                        self.k_norm.weight(),
+                        cos,
+                        sin,
+                        self.num_heads,
+                        self.head_dim,
+                        stride,
+                        self.hidden_size,
+                        eps,
+                    )?;
+                    anima_cuda_ops::attn_bshd_strided_v_auto(
+                        &q_b,
+                        &k_b,
+                        &qkv,
+                        stride,
+                        2 * self.hidden_size,
+                        scale as f32,
+                        false,
+                    )?
+                }
+                QkvOut::Split(q, k, v) => {
+                    let q_b = anima_cuda_ops::fused_rmsnorm_rope_interleaved_bshd_bf16(
+                        &q,
+                        self.q_norm.weight(),
+                        cos,
+                        sin,
+                        self.num_heads,
+                        self.head_dim,
+                        self.hidden_size,
+                        0,
+                        eps,
+                    )?;
+                    let k_b = anima_cuda_ops::fused_rmsnorm_rope_interleaved_bshd_bf16(
+                        &k,
+                        self.k_norm.weight(),
+                        cos,
+                        sin,
+                        self.num_heads,
+                        self.head_dim,
+                        self.hidden_size,
+                        0,
+                        eps,
+                    )?;
+                    let v_b = v.reshape((b, n, self.num_heads, self.head_dim))?;
+                    anima_cuda_ops::attn_bshd_auto(&q_b, &k_b, &v_b, scale as f32, false)?
+                }
+            };
+            return Ok(self
+                .attn_out
+                .forward(&attn_out.reshape((b, n, self.hidden_size))?)?);
+        }
+
+        let (q, k, v) = match qkv {
+            QkvOut::Fused(qkv) => (
+                qkv.narrow(2, 0, self.hidden_size)?,
+                qkv.narrow(2, self.hidden_size, self.hidden_size)?,
+                qkv.narrow(2, 2 * self.hidden_size, self.hidden_size)?,
+            ),
+            QkvOut::Split(q, k, v) => (q, k, v),
         };
-
-        let (q, k, v) = self.qkv.forward(&x_mod, self.hidden_size)?;
-        let mlp = self.mlp_in.forward(&x_mod)?;
-
         let q = self
             .q_norm
             .forward(&q.reshape((b, n, self.num_heads, self.head_dim))?)?
@@ -362,10 +499,8 @@ impl Flux3Block {
             .reshape((b, n, self.num_heads, self.head_dim))?
             .transpose(1, 2)?
             .contiguous()?;
-
         let q = apply_rope_interleaved(&q, cos, sin)?;
         let k = apply_rope_interleaved(&k, cos, sin)?;
-        let scale = 1.0f64 / (self.head_dim as f64).sqrt();
         let attn_ctx = if anima_cuda_ops::supports_flash_attn(&q) {
             let q_b = q.transpose(1, 2)?.contiguous()?;
             let k_b = k.transpose(1, 2)?.contiguous()?;
@@ -390,14 +525,79 @@ impl Flux3Block {
                 .contiguous()?
                 .reshape((b, n, self.hidden_size))?
         };
-        let attn_o = self.attn_out.forward(&attn_ctx)?;
+        Ok(self.attn_out.forward(&attn_ctx)?)
+    }
 
-        let g = mlp.narrow(2, 0, self.mlp_hidden_dim)?.silu()?;
-        let u = mlp.narrow(2, self.mlp_hidden_dim, self.mlp_hidden_dim)?;
-        let mlp_o = self.mlp_out.forward(&(g * u)?)?;
+    pub(super) fn forward(
+        &self,
+        x: &Tensor,
+        spans: &[(usize, usize, &ModOut)],
+        cos: &Tensor,
+        sin: &Tensor,
+    ) -> Result<Tensor> {
+        let (b, n, _) = x.dims3()?;
+        let use_cuda_bf16 =
+            anima_cuda_ops::cuda_available() && x.device().is_cuda() && x.dtype() == DType::BF16;
+
+        let (qkv, mlp) = if spans.len() == 1
+            && let Some(pre) = self.try_prequant_qkv_mlp(x, spans[0].2, b, n)?
+        {
+            pre
+        } else {
+            let x_mod = if spans.len() == 1 {
+                self.modulate_span(x, spans[0].2)?
+            } else {
+                let mut segs = Vec::with_capacity(spans.len());
+                for &(start, end, m) in spans {
+                    segs.push(self.modulate_span(&x.narrow(1, start, end - start)?, m)?);
+                }
+                let refs: Vec<&Tensor> = segs.iter().collect();
+                Tensor::cat(&refs, 1)?
+            };
+            let mlp = self.mlp_in.forward(&x_mod)?;
+            let qkv = match &self.qkv {
+                Flux3Qkv::Fused(lin) => QkvOut::Fused(lin.forward(&x_mod)?),
+                Flux3Qkv::Split {
+                    q_proj,
+                    k_proj,
+                    v_proj,
+                } => QkvOut::Split(
+                    q_proj.forward(&x_mod)?,
+                    k_proj.forward(&x_mod)?,
+                    v_proj.forward(&x_mod)?,
+                ),
+            };
+            (qkv, mlp)
+        };
+
+        let attn_o = self.run_attention(qkv, cos, sin, b, n, use_cuda_bf16)?;
+
+        let mlp_o = if use_cuda_bf16 {
+            if let LinearLayer::Nvfp4 {
+                weight,
+                scale,
+                scale_2,
+            } = &self.mlp_out
+            {
+                anima_cuda_ops::swiglu_nvfp4_linear(&mlp, weight, scale, *scale_2)?
+            } else {
+                let h = anima_cuda_ops::fused_swiglu_bf16(&mlp)?;
+                self.mlp_out.forward(&h)?
+            }
+        } else {
+            let g = mlp.narrow(2, 0, self.mlp_hidden_dim)?.silu()?;
+            let u = mlp.narrow(2, self.mlp_hidden_dim, self.mlp_hidden_dim)?;
+            self.mlp_out.forward(&(g * u)?)?
+        };
         let combined = (attn_o + mlp_o)?;
 
         if spans.len() == 1 {
+            if use_cuda_bf16 {
+                let gate_2d = spans[0].2.gate.reshape((b, self.hidden_size))?;
+                return Ok(anima_cuda_ops::fused_residual_gate_bf16(
+                    x, &combined, &gate_2d,
+                )?);
+            }
             return Ok((x + combined.broadcast_mul(&spans[0].2.gate)?)?);
         }
         let mut out_segs = Vec::with_capacity(spans.len());
@@ -405,7 +605,14 @@ impl Flux3Block {
             let len = end - start;
             let xs = x.narrow(1, start, len)?;
             let cs = combined.narrow(1, start, len)?;
-            out_segs.push((xs + cs.broadcast_mul(&m.gate)?)?);
+            if use_cuda_bf16 {
+                let gate_2d = m.gate.reshape((b, self.hidden_size))?;
+                out_segs.push(anima_cuda_ops::fused_residual_gate_bf16(
+                    &xs, &cs, &gate_2d,
+                )?);
+            } else {
+                out_segs.push((xs + cs.broadcast_mul(&m.gate)?)?);
+            }
         }
         let refs: Vec<&Tensor> = out_segs.iter().collect();
         Ok(Tensor::cat(&refs, 1)?)
@@ -477,11 +684,19 @@ impl FinalLayer {
         // Verified against ComfyUI comfy/ldm/flux/layers.py::LastLayer: (shift, scale).
         let shift = mod_out.narrow(2, 0, self.hidden)?;
         let scale = mod_out.narrow(2, self.hidden, self.hidden)?;
-        let h = self
-            .norm_final
-            .forward(x)?
-            .broadcast_mul(&(&scale + 1.0)?)?
-            .broadcast_add(&shift)?;
+        let h =
+            if anima_cuda_ops::cuda_available() && x.device().is_cuda() && x.dtype() == DType::BF16
+            {
+                let b = scale.dims()[0];
+                let s_2d = scale.reshape((b, self.hidden))?;
+                let sh_2d = shift.reshape((b, self.hidden))?;
+                anima_cuda_ops::fused_adaln_layernorm_bf16(x, &s_2d, &sh_2d, EPS as f32)?
+            } else {
+                self.norm_final
+                    .forward(x)?
+                    .broadcast_mul(&(&scale + 1.0)?)?
+                    .broadcast_add(&shift)?
+            };
         Ok(self.linear.forward(&h)?)
     }
 
