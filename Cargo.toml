@@ -50,6 +50,7 @@ egui-snarl = "0.14"
 wuff = { version = "0.2", default-features = false, features = ["brotli"] }
 sigilup = { version = "0.1.5", features = ["blocking"] }
 toml = "1.2"
+redb = "5.0.1"
 rfd = { version = "0.15", default-features = false, features = ["xdg-portal", "tokio"] }
 ureq = { version = "3.6", default-features = false, features = ["rustls"] }
 sha2 = "0.11"

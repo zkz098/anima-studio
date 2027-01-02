@@ -30,6 +30,8 @@ mod viewer;
 mod widgets;
 mod worker;
 mod workflow_io;
+mod workflow_panel;
+mod workflow_store;
 
 use crate::app::AnimaDesktopApp;
 

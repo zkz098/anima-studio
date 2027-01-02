@@ -292,8 +292,8 @@ msgstr "采样 {}/{}（{} it/s）"
 msgid "Save / Load"
 msgstr "保存 / 加载"
 
-msgid "Save JSON"
-msgstr "保存 JSON"
+msgid "Save File"
+msgstr "保存文件"
 
 msgid "Save JSON Report"
 msgstr "保存 JSON 报告"
@@ -352,8 +352,8 @@ msgstr "文本编码器"
 msgid "Time (ms)"
 msgstr "耗时 (ms)"
 
-msgid "Tip: drop JSON/PNG onto window"
-msgstr "提示：可拖入 JSON/PNG 文件"
+msgid "Tip: drop TOML/JSON/PNG onto window"
+msgstr "提示：可拖入 TOML/JSON/PNG 文件"
 
 msgid "Tip: right-click canvas to add nodes"
 msgstr "提示：右键画布可添加节点"
@@ -738,3 +738,63 @@ msgstr "保存至：{}"
 
 msgid "https://... or owner/repo:path/to/file.safetensors"
 msgstr "https://... 或 owner/repo:path/to/file.safetensors"
+
+msgid "Click to open workflow"
+msgstr "点击打开工作流"
+
+msgid "Close"
+msgstr "关闭"
+
+msgid "Confirm"
+msgstr "确认"
+
+msgid "Duplicate"
+msgstr "复制"
+
+msgid "Export File"
+msgstr "导出文件"
+
+msgid "Export TOML / JSON"
+msgstr "导出 TOML / JSON"
+
+msgid "Import File"
+msgstr "导入文件"
+
+msgid "No saved workflows yet"
+msgstr "暂无已保存的工作流"
+
+msgid "Notes (optional)"
+msgstr "备注（可选）"
+
+msgid "Open"
+msgstr "打开"
+
+msgid "Pin / Unpin"
+msgstr "置顶 / 取消置顶"
+
+msgid "Save as New"
+msgstr "另存为新工作流"
+
+msgid "Save to Library"
+msgstr "保存到库"
+
+msgid "Search saved workflows..."
+msgstr "搜索已保存的工作流..."
+
+msgid "Tags (comma-separated)"
+msgstr "标签（逗号分隔）"
+
+msgid "Update"
+msgstr "更新"
+
+msgid "Workflow Library"
+msgstr "工作流库"
+
+msgid "Workflow deleted"
+msgstr "工作流已删除"
+
+msgid "Workflow name..."
+msgstr "工作流名称..."
+
+msgid "{} nodes"
+msgstr "{} 个节点"

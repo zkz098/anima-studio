@@ -7,17 +7,19 @@ use foldhash::{HashMap, HashMapExt};
 
 use super::{AnimaDesktopApp, WorkspaceTab, sync_backend_perf};
 use crate::annotations::{self, EditorActionCtx};
-use crate::app_helpers::build_snarl_style;
+use crate::app_helpers::{build_snarl_style, render_workflow_io_contents};
 use crate::canvas_shader;
 use crate::command_palette::PaletteCommand;
 use crate::graph::{new_node_from_schema, snarl_to_workflow};
 use crate::i18n::{tr, tr_fmt};
 use crate::model_hub::{missing_starter_pack_ids, missing_summary, missing_tokenizer_ids};
-use crate::motion::ToastKind;
+use crate::motion::{self, ToastKind};
 use crate::settings::AppSettings;
 use crate::settings_panel::SettingsAction;
 use crate::theme::{self, Palette};
 use crate::viewer::AnimaSnarlViewer;
+use crate::workflow_io::{self, DroppedAction};
+use crate::workflow_panel::WorkflowPanelAction;
 
 impl AnimaDesktopApp {
     pub(super) fn editor_ctx(&mut self) -> EditorActionCtx<'_> {
@@ -278,5 +280,131 @@ impl AnimaDesktopApp {
                 }
             });
         });
+    }
+
+    pub(super) fn save_current_workflow(&mut self) {
+        let path = PathBuf::from(self.workflow_path_input.trim());
+        let wf = snarl_to_workflow(&self.snarl, &self.schema_map, &self.groups);
+        match workflow_io::save_workflow_file(&path, &wf) {
+            Ok(()) => {
+                let label = path.display().to_string();
+                let msg = tr_fmt("Saved {}", self.lang, &[&label]);
+                self.toasts.push(ToastKind::Success, msg.clone());
+                self.status_text = msg;
+                self.saved_workflows =
+                    workflow_io::list_saved_workflows(std::path::Path::new("workflows"));
+            }
+            Err(err) => {
+                let msg = tr_fmt("Error: {}", self.lang, &[&err]);
+                self.toasts.push(ToastKind::Error, msg.clone());
+                self.status_text = msg;
+            }
+        }
+    }
+
+    pub(super) fn open_workflow_path(&mut self, path: &std::path::Path) {
+        match workflow_io::inspect_dropped_file(path) {
+            Ok(DroppedAction::LoadWorkflow(wf, label)) => self.load_workflow(&wf, &label),
+            Ok(DroppedAction::LoadImagePath(img)) => self.set_or_spawn_load_image(&img),
+            Err(err) => {
+                self.status_text = tr_fmt("Error: {}", self.lang, &[&err]);
+            }
+        }
+    }
+
+    pub(super) fn render_workflow_io_bar(&mut self, ui: &mut egui::Ui) {
+        let mut res = None;
+        motion::animated_drawer(ui, "workflow-io-drawer", self.show_workflow_io, |ui| {
+            res = Some(render_workflow_io_contents(
+                ui,
+                &mut self.workflow_path_input,
+                &self.saved_workflows,
+                self.lang,
+            ));
+        });
+        if let Some(r) = res {
+            if r.close_bar {
+                self.show_workflow_io = false;
+            }
+            if r.do_save {
+                self.save_current_workflow();
+            }
+            if let Some(path) = r.load_path {
+                self.open_workflow_path(&path);
+            }
+        }
+    }
+
+    pub(super) fn apply_workflow_panel_actions(&mut self, actions: Vec<WorkflowPanelAction>) {
+        for action in actions {
+            match action {
+                WorkflowPanelAction::LoadWorkflow { name, workflow } => {
+                    self.load_workflow(&workflow, &name);
+                    self.toasts
+                        .push(ToastKind::Info, tr_fmt("Loaded {}", self.lang, &[&name]));
+                }
+                WorkflowPanelAction::SaveCurrent {
+                    update_id,
+                    name,
+                    description,
+                    tags,
+                } => {
+                    let wf = snarl_to_workflow(&self.snarl, &self.schema_map, &self.groups);
+                    match self.workflow_panel.save_workflow(
+                        update_id.as_deref(),
+                        &name,
+                        &description,
+                        tags,
+                        &wf,
+                    ) {
+                        Ok(saved) => {
+                            let msg = tr_fmt("Saved {}", self.lang, &[&saved.name]);
+                            self.toasts.push(ToastKind::Success, msg.clone());
+                            self.status_text = msg;
+                        }
+                        Err(err) => {
+                            let msg = tr_fmt("Error: {}", self.lang, &[&err]);
+                            self.toasts.push(ToastKind::Error, msg.clone());
+                            self.status_text = msg;
+                        }
+                    }
+                }
+                WorkflowPanelAction::ExportCurrentToFile(path) => {
+                    let wf = snarl_to_workflow(&self.snarl, &self.schema_map, &self.groups);
+                    match workflow_io::save_workflow_file(&path, &wf) {
+                        Ok(()) => {
+                            let label = path.display().to_string();
+                            let msg = tr_fmt("Saved {}", self.lang, &[&label]);
+                            self.toasts.push(ToastKind::Success, msg.clone());
+                            self.status_text = msg;
+                            self.saved_workflows = workflow_io::list_saved_workflows(
+                                std::path::Path::new("workflows"),
+                            );
+                        }
+                        Err(err) => {
+                            let msg = tr_fmt("Error: {}", self.lang, &[&err]);
+                            self.toasts.push(ToastKind::Error, msg.clone());
+                            self.status_text = msg;
+                        }
+                    }
+                }
+                WorkflowPanelAction::ImportFile(path) => {
+                    self.open_workflow_path(&path);
+                }
+                WorkflowPanelAction::ToastInfo(msg) => {
+                    self.toasts.push(ToastKind::Info, msg.clone());
+                    self.status_text = msg;
+                }
+                WorkflowPanelAction::ToastSuccess(msg) => {
+                    self.toasts.push(ToastKind::Success, msg.clone());
+                    self.status_text = msg;
+                }
+                WorkflowPanelAction::ToastError(err) => {
+                    let msg = tr_fmt("Error: {}", self.lang, &[&err]);
+                    self.toasts.push(ToastKind::Error, msg.clone());
+                    self.status_text = msg;
+                }
+            }
+        }
     }
 }

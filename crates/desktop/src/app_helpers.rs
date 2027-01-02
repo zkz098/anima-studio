@@ -119,12 +119,12 @@ pub(crate) fn render_workflow_io_contents(
                 && let Some(p) = crate::file_dialog::pick_file(
                     workflow_path_input,
                     "Workflow / Image",
-                    &["json", "png", "webp"],
+                    &["toml", "json", "png", "webp"],
                 )
             {
                 *workflow_path_input = p;
             }
-            if ui.button(tr("Save JSON", lang)).clicked() {
+            if ui.button(tr("Save File", lang)).clicked() {
                 out.do_save = true;
             }
             if ui.button(tr("Load File", lang)).clicked() {
@@ -299,7 +299,7 @@ pub(crate) fn render_sidebar_panel(
                 ui.add_space(6.0);
                 ui.separator();
                 ui.small(tr("Tip: right-click canvas to add nodes", lang));
-                ui.small(tr("Tip: drop JSON/PNG onto window", lang));
+                ui.small(tr("Tip: drop TOML/JSON/PNG onto window", lang));
             });
         });
     res

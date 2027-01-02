@@ -14,7 +14,7 @@ use foldhash::{HashMap, HashMapExt};
 
 use crate::app_helpers::{
     apply_preview_event, apply_seed_policy_to_snarl, icon_pill_button, render_sidebar_panel,
-    render_workflow_io_contents, set_or_spawn_load_image_node, theme_icon, topbar_tab_labels,
+    set_or_spawn_load_image_node, theme_icon, topbar_tab_labels,
 };
 use crate::canvas_shader;
 use crate::command_palette::CommandPaletteState;
@@ -39,6 +39,7 @@ use crate::ui_kit::{self, TabItem};
 use crate::updater::UpdaterPanelState;
 use crate::worker::DesktopBackend;
 use crate::workflow_io::{self, DroppedAction};
+use crate::workflow_panel::WorkflowLibraryPanelState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum WorkspaceTab {
@@ -90,6 +91,7 @@ pub struct AnimaDesktopApp {
     workflow_path_input: String,
     show_workflow_io: bool,
     saved_workflows: Vec<PathBuf>,
+    workflow_panel: WorkflowLibraryPanelState,
     last_vram_poll: Instant,
     cached_vram_mb: Option<(usize, usize)>,
     gallery_panel: GalleryPanelState,
@@ -159,9 +161,10 @@ impl AnimaDesktopApp {
             active_tab: WorkspaceTab::Workflow,
             seed_mode: SeedMode::Increment,
             queue_count: 1,
-            workflow_path_input: "workflows/default.json".to_string(),
+            workflow_path_input: "workflows/default.toml".to_string(),
             show_workflow_io: false,
             saved_workflows,
+            workflow_panel: WorkflowLibraryPanelState::new(),
             last_vram_poll: Instant::now(),
             cached_vram_mb,
             gallery_panel: GalleryPanelState::new(),
@@ -312,6 +315,7 @@ impl AnimaDesktopApp {
         self.progress.clear();
         self.previews.clear();
         self.node_sizes.clear();
+        self.workflow_panel.clear_active();
         self.status_text = tr("Workflow reset", self.lang).to_string();
     }
 
@@ -489,6 +493,17 @@ impl AnimaDesktopApp {
                     ui.selectable_value(&mut self.seed_mode, mode, mode.label(self.lang));
                 }
             });
+        if icon_pill_button(
+            ui,
+            icons::FOLDER_OPEN_LINE,
+            None,
+            tr("Workflow Library", self.lang),
+        )
+        .clicked()
+        {
+            self.active_tab = WorkspaceTab::Workflow;
+            self.workflow_panel.toggle();
+        }
         if icon_pill_button(ui, icons::SAVE_3_LINE, None, tr("Save / Load", self.lang)).clicked() {
             self.show_workflow_io = !self.show_workflow_io;
             if self.show_workflow_io {
@@ -607,59 +622,6 @@ impl AnimaDesktopApp {
         });
     }
 
-    fn save_current_workflow(&mut self) {
-        let path = PathBuf::from(self.workflow_path_input.trim());
-        let wf = snarl_to_workflow(&self.snarl, &self.schema_map, &self.groups);
-        match workflow_io::save_workflow_json(&path, &wf) {
-            Ok(()) => {
-                let label = path.display().to_string();
-                let msg = tr_fmt("Saved {}", self.lang, &[&label]);
-                self.toasts.push(ToastKind::Success, msg.clone());
-                self.status_text = msg;
-                self.saved_workflows =
-                    workflow_io::list_saved_workflows(std::path::Path::new("workflows"));
-            }
-            Err(err) => {
-                let msg = tr_fmt("Error: {}", self.lang, &[&err]);
-                self.toasts.push(ToastKind::Error, msg.clone());
-                self.status_text = msg;
-            }
-        }
-    }
-
-    fn open_workflow_path(&mut self, path: &std::path::Path) {
-        match workflow_io::inspect_dropped_file(path) {
-            Ok(DroppedAction::LoadWorkflow(wf, label)) => self.load_workflow(&wf, &label),
-            Ok(DroppedAction::LoadImagePath(img)) => self.set_or_spawn_load_image(&img),
-            Err(err) => {
-                self.status_text = tr_fmt("Error: {}", self.lang, &[&err]);
-            }
-        }
-    }
-
-    fn render_workflow_io_bar(&mut self, ui: &mut egui::Ui) {
-        let mut res = None;
-        motion::animated_drawer(ui, "workflow-io-drawer", self.show_workflow_io, |ui| {
-            res = Some(render_workflow_io_contents(
-                ui,
-                &mut self.workflow_path_input,
-                &self.saved_workflows,
-                self.lang,
-            ));
-        });
-        if let Some(r) = res {
-            if r.close_bar {
-                self.show_workflow_io = false;
-            }
-            if r.do_save {
-                self.save_current_workflow();
-            }
-            if let Some(path) = r.load_path {
-                self.open_workflow_path(&path);
-            }
-        }
-    }
-
     fn render_sidebar(&mut self, ui: &mut egui::Ui) {
         let prev_strategy = self.backend.vram_strategy();
         let prev_budget = self.backend.vram_budget_percent();
@@ -710,6 +672,11 @@ impl eframe::App for AnimaDesktopApp {
         self.command_palette.handle_shortcut(ui.ctx());
         self.render_topbar(ui);
         self.render_sidebar(ui);
+        let wf_panel_actions = if self.active_tab == WorkspaceTab::Workflow {
+            self.workflow_panel.ui(ui, self.lang)
+        } else {
+            Vec::new()
+        };
 
         let mut refresh_from_quant = false;
         let mut start_teacache_calib = false;
@@ -784,6 +751,7 @@ impl eframe::App for AnimaDesktopApp {
         if let Some(action) = settings_action {
             self.apply_settings_action(ui.ctx(), action);
         }
+        self.apply_workflow_panel_actions(wf_panel_actions);
         if refresh_from_quant {
             self.refresh_models();
         }

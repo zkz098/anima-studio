@@ -292,8 +292,8 @@ msgstr "Sampling {}/{} ({} it/s)"
 msgid "Save / Load"
 msgstr "Save / Load"
 
-msgid "Save JSON"
-msgstr "Save JSON"
+msgid "Save File"
+msgstr "Save File"
 
 msgid "Save JSON Report"
 msgstr "Save JSON Report"
@@ -352,8 +352,8 @@ msgstr "Text Encoders"
 msgid "Time (ms)"
 msgstr "Time (ms)"
 
-msgid "Tip: drop JSON/PNG onto window"
-msgstr "Tip: drop JSON/PNG onto window"
+msgid "Tip: drop TOML/JSON/PNG onto window"
+msgstr "Tip: drop TOML/JSON/PNG onto window"
 
 msgid "Tip: right-click canvas to add nodes"
 msgstr "Tip: right-click canvas to add nodes"
@@ -738,3 +738,63 @@ msgstr "Save to: {}"
 
 msgid "https://... or owner/repo:path/to/file.safetensors"
 msgstr "https://... or owner/repo:path/to/file.safetensors"
+
+msgid "Click to open workflow"
+msgstr "Click to open workflow"
+
+msgid "Close"
+msgstr "Close"
+
+msgid "Confirm"
+msgstr "Confirm"
+
+msgid "Duplicate"
+msgstr "Duplicate"
+
+msgid "Export File"
+msgstr "Export File"
+
+msgid "Export TOML / JSON"
+msgstr "Export TOML / JSON"
+
+msgid "Import File"
+msgstr "Import File"
+
+msgid "No saved workflows yet"
+msgstr "No saved workflows yet"
+
+msgid "Notes (optional)"
+msgstr "Notes (optional)"
+
+msgid "Open"
+msgstr "Open"
+
+msgid "Pin / Unpin"
+msgstr "Pin / Unpin"
+
+msgid "Save as New"
+msgstr "Save as New"
+
+msgid "Save to Library"
+msgstr "Save to Library"
+
+msgid "Search saved workflows..."
+msgstr "Search saved workflows..."
+
+msgid "Tags (comma-separated)"
+msgstr "Tags (comma-separated)"
+
+msgid "Update"
+msgstr "Update"
+
+msgid "Workflow Library"
+msgstr "Workflow Library"
+
+msgid "Workflow deleted"
+msgstr "Workflow deleted"
+
+msgid "Workflow name..."
+msgstr "Workflow name..."
+
+msgid "{} nodes"
+msgstr "{} nodes"
