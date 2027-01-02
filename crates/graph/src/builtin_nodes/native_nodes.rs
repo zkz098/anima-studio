@@ -299,13 +299,13 @@ impl super::ModelPool {
         Ok(dit)
     }
 
-    /// Load (or fetch from 1-slot cache) a zero-Candle FLUX.1/Z-Image VAE decoder.
+    /// Load (or fetch from 1-slot cache) a zero-Candle VAE decoder (FLUX.1/Z-Image or FLUX.2/MOSS).
     pub fn get_or_load_native_vae(
         &self,
         path: &Path,
         device: &Device,
         dtype: DType,
-    ) -> Result<Arc<NativeFlux1VaeDecoder>> {
+    ) -> Result<Arc<dyn NativeAutoEncoder>> {
         let mut slot = self.native_vae.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((cached_path, cached)) = slot.as_ref()
             && cached_path == path
@@ -313,7 +313,15 @@ impl super::ModelPool {
             return Ok(Arc::clone(cached));
         }
         *slot = None;
-        let vae = Arc::new(NativeFlux1VaeDecoder::load(path, device, dtype)?);
+        let arch = inspect_safetensors(path, "vae")
+            .map(|i| i.architecture)
+            .unwrap_or(ModelArchitecture::Flux1Vae);
+        let vae: Arc<dyn NativeAutoEncoder> = match arch {
+            ModelArchitecture::Flux2Vae => Arc::new(
+                anima_models::moss::NativeFlux2VaeDecoder::load(path, device, dtype)?,
+            ),
+            _ => Arc::new(NativeFlux1VaeDecoder::load(path, device, dtype)?),
+        };
         *slot = Some((path.to_path_buf(), Arc::clone(&vae)));
         Ok(vae)
     }

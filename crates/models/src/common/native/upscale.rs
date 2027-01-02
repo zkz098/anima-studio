@@ -2,6 +2,7 @@ use anima_tensor::{DType, Tensor, VarPrefix};
 use anyhow::{Result, bail};
 
 use super::NativeVaeConv2d;
+use super::upscale_span::{NativeSpanNet, is_native_span};
 use super::vae::native_upsample_2x_nhwc;
 
 /// Nearest-neighbor integer upsample on NHWC `[B, H, W, C]` -> `[B, H*scale, W*scale, C]`.
@@ -241,15 +242,18 @@ impl NativeRrdbNet {
     }
 }
 
-/// Zero-Candle NHWC BF16 neural super-resolution model (`SRVGGNetCompact` / `RRDBNet`).
+/// Zero-Candle NHWC BF16 neural super-resolution model (`SRVGGNetCompact` / `RRDBNet` / `SPAN`).
 pub enum NativeUpscaler {
     Srvgg(NativeSrvggNet),
     Rrdb(Box<NativeRrdbNet>),
+    Span(Box<NativeSpanNet>),
 }
 
 impl NativeUpscaler {
     pub fn from_var_prefix(vb: &VarPrefix) -> Result<Self> {
-        if vb.pp("conv_first").contains_tensor("weight")
+        if is_native_span(vb) {
+            Ok(Self::Span(Box::new(NativeSpanNet::from_var_prefix(vb)?)))
+        } else if vb.pp("conv_first").contains_tensor("weight")
             && vb.pp("body.0.rdb1.conv1").contains_tensor("weight")
         {
             Ok(Self::Rrdb(Box::new(NativeRrdbNet::from_var_prefix(vb)?)))
@@ -262,6 +266,7 @@ impl NativeUpscaler {
         match self {
             Self::Srvgg(n) => n.scale,
             Self::Rrdb(n) => n.scale,
+            Self::Span(n) => n.scale,
         }
     }
 
@@ -274,6 +279,7 @@ impl NativeUpscaler {
         let out_nhwc = match self {
             Self::Srvgg(n) => n.forward_nhwc(&x_nhwc)?,
             Self::Rrdb(n) => n.forward_nhwc(&x_nhwc)?,
+            Self::Span(n) => n.forward_nhwc(&x_nhwc)?,
         };
         Ok(out_nhwc
             .clamp(0.0, 1.0)?

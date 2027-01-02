@@ -6,6 +6,8 @@ mod dit_text;
 pub mod native_block;
 #[cfg(feature = "cuda")]
 pub mod native_dit;
+#[cfg(feature = "cuda")]
+pub mod native_vae;
 mod qwen35_attn;
 pub mod sampler;
 pub mod text_encoder;
@@ -14,6 +16,8 @@ mod vae_blocks;
 
 pub use dit::*;
 pub use dit_ops::clear_moss_rope_cache;
+#[cfg(feature = "cuda")]
+pub use native_vae::NativeFlux2VaeDecoder;
 pub use sampler::*;
 pub use text_encoder::*;
 pub use vae::*;

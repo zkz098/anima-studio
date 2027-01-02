@@ -41,12 +41,7 @@ pub struct ModelPool {
     #[cfg(feature = "cuda")]
     pub(super) native_dit: Mutex<Option<(PathBuf, super::native_nodes::LoadedNativeDit)>>,
     #[cfg(feature = "cuda")]
-    pub(super) native_vae: Mutex<
-        Option<(
-            PathBuf,
-            Arc<anima_models::common::native::NativeFlux1VaeDecoder>,
-        )>,
-    >,
+    pub(super) native_vae: Mutex<Option<(PathBuf, Arc<dyn anima_core::native::NativeAutoEncoder>)>>,
     #[cfg(feature = "cuda")]
     pub(super) native_te: Mutex<
         Option<(
