@@ -1297,6 +1297,62 @@ fn parallel_upload_and_mempool() -> Result<()> {
 }
 
 #[test]
+fn release_cuda_scratch_is_idempotent_and_preserves_outputs() -> Result<()> {
+    let dev = Device::new_cuda(0)?;
+
+    // Exercise SageAttention2++ BSHD, cuDNN conv2d NHWC, and NVFP4/cuBLASLt scratch paths.
+    let q = Tensor::randn(0.0f32, 0.5, (1, 2048, 4, 128), &dev)?.to_dtype(DType::BF16)?;
+    let k = Tensor::randn(0.0f32, 0.5, (1, 2048, 4, 128), &dev)?.to_dtype(DType::BF16)?;
+    let v = Tensor::randn(0.0f32, 0.5, (1, 2048, 4, 128), &dev)?.to_dtype(DType::BF16)?;
+    let scale = (128.0f64).powf(-0.5) as f32;
+    let sage_ref = sage2pp_bshd_bf16(&q, &k, &v, scale, false)?
+        .to_dtype(DType::F32)?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+
+    let has_cudnn = cudnn_available();
+    let conv_inputs = if has_cudnn {
+        let x_nhwc = Tensor::randn(0.0f32, 0.5, (1, 32, 32, 64), &dev)?.to_dtype(DType::BF16)?;
+        let w_nhwc = Tensor::randn(0.0f32, 0.2, (64, 3, 3, 64), &dev)?.to_dtype(DType::BF16)?;
+        let bias = Tensor::zeros((64,), DType::BF16, &dev)?;
+        let conv_ref = cudnn_conv2d_nhwc_bf16(&x_nhwc, &w_nhwc, &bias, None, 1)?
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        Some((x_nhwc, w_nhwc, bias, conv_ref))
+    } else {
+        None
+    };
+
+    // Call release twice to verify idempotency.
+    release_cuda_scratch();
+    release_cuda_scratch();
+    cuda_mempool_trim(0)?;
+
+    let sage_after = sage2pp_bshd_bf16(&q, &k, &v, scale, false)?
+        .to_dtype(DType::F32)?
+        .flatten_all()?
+        .to_vec1::<f32>()?;
+    assert_eq!(
+        sage_ref, sage_after,
+        "Sage output changed after release_cuda_scratch"
+    );
+
+    if let Some((x_nhwc, w_nhwc, bias, conv_ref)) = conv_inputs {
+        let conv_after = cudnn_conv2d_nhwc_bf16(&x_nhwc, &w_nhwc, &bias, None, 1)?
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        assert_eq!(
+            conv_ref, conv_after,
+            "cuDNN output changed after release_cuda_scratch"
+        );
+    }
+    release_cuda_scratch();
+    Ok(())
+}
+
+#[test]
 fn vae_attn_d384_qkv_bf16_accuracy() -> Result<()> {
     let dev = Device::new_cuda(0)?;
     let scale = (384.0f64).powf(-0.5) as f32;

@@ -68,12 +68,35 @@ struct SageScratch {
     bool ensure_qkv_rope_extra(size_t n_km, size_t n_k) {
         return ensure_buf(&km_f32, &km_f32_cap, n_km) && ensure_buf(&k_rot, &k_rot_cap, n_k);
     }
+
+    template <typename T> static void free_buf(T** ptr, size_t* cap) {
+        if (*ptr != nullptr) {
+            cudaFree(*ptr);
+            *ptr = nullptr;
+        }
+        *cap = 0;
+    }
+
+    void release() {
+        std::lock_guard<std::mutex> lock(mu);
+        free_buf(&km, &km_cap);
+        free_buf(&km_f32, &km_f32_cap);
+        free_buf(&k_rot, &k_rot_cap);
+        free_buf(&q_int8, &q_int8_cap);
+        free_buf(&q_scale, &q_scale_cap);
+        free_buf(&k_int8, &k_int8_cap);
+        free_buf(&k_scale, &k_scale_cap);
+        free_buf(&v_fp8, &v_fp8_cap);
+        free_buf(&v_scale, &v_scale_cap);
+    }
 };
 
 SageScratch& get_sage_scratch() {
     static SageScratch s;
     return s;
 }
+
+extern "C" void anima_sage_release_scratch() { get_sage_scratch().release(); }
 
 template <uint32_t HEAD_DIM, bool IS_CAUSAL>
 void launch_sage2pp_impl(const nv_bfloat16* q_ptr, const nv_bfloat16* k_ptr, const nv_bfloat16* v_ptr,

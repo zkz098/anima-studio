@@ -149,6 +149,9 @@ extern "C" int anima_cuda_mempool_set_threshold(uint64_t threshold) {
     return static_cast<int>(e);
 }
 
+extern "C" void anima_sage_release_scratch();
+extern "C" void anima_cudnn_release_workspace();
+
 extern "C" int anima_cuda_mempool_trim(size_t min_bytes_to_keep) {
     cudaError_t e = cudaDeviceSynchronize();
     if (e != cudaSuccess) return static_cast<int>(e);
@@ -157,6 +160,17 @@ extern "C" int anima_cuda_mempool_trim(size_t min_bytes_to_keep) {
     if (e != cudaSuccess) return static_cast<int>(e);
     e = cudaMemPoolTrimTo(pool, min_bytes_to_keep);
     return static_cast<int>(e);
+}
+
+extern "C" void anima_cuda_release_scratch() {
+    (void)cudaDeviceSynchronize();
+    {
+        DeviceState& st = anima_bw_get_state();
+        std::lock_guard<std::mutex> lock(st.mu);
+        st.release_scratch();
+    }
+    anima_sage_release_scratch();
+    anima_cudnn_release_workspace();
 }
 
 extern "C" int anima_madvise_willneed(const void* ptr, size_t len) {

@@ -122,6 +122,13 @@ pub fn clear_nvfp4_delayed_amax_cache() {
     }
 }
 
+pub fn release_cuda_scratch() {
+    #[cfg(feature = "cuda")]
+    {
+        cuda_impl::release_cuda_scratch();
+    }
+}
+
 pub fn cuda_mempool_set_threshold(threshold: u64) -> Result<()> {
     #[cfg(feature = "cuda")]
     {

@@ -47,6 +47,10 @@ impl Qwen35RmsNorm {
     pub(super) fn estimated_bytes(&self) -> usize {
         self.weight.elem_count() * self.weight.dtype().size_in_bytes()
     }
+
+    pub(super) fn is_on_gpu(&self) -> bool {
+        self.weight.device().is_cuda()
+    }
 }
 
 fn softplus_f32(x: &Tensor) -> Result<Tensor> {

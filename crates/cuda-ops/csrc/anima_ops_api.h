@@ -158,6 +158,7 @@ int anima_cuda_copy_h2d_slot_async(int slot, int wait_slot_event, void* dst_dev,
 int anima_cuda_mem_info(size_t* free_bytes, size_t* total_bytes);
 int anima_cuda_mempool_set_threshold(uint64_t threshold);
 int anima_cuda_mempool_trim(size_t min_bytes_to_keep);
+void anima_cuda_release_scratch(void);
 int anima_madvise_willneed(const void* ptr, size_t len);
 void* anima_upload_pool_create(int n_workers, size_t stage_bytes);
 int anima_upload_pool_mark_allocs(void* pool_ptr, void* compute_stream_ptr);

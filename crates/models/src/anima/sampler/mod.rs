@@ -400,6 +400,9 @@ impl<'a> SamplerRunState<'a> {
         if cur_batch == 1 && self.run_cache_b1.is_none() {
             let _ = self.ensure_run_cache_b1()?;
         }
+        if switched_b2_to_b1 {
+            self.batched = None;
+        }
         if switched_b2_to_b1 && let Some(ref mut fb) = self.eager_fb {
             fb.prev_r0 = fb.prev_r0.narrow(0, 0, 1)?.contiguous()?;
             fb.cached_body = fb.cached_body.narrow(0, 0, 1)?.contiguous()?;

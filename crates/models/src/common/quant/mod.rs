@@ -26,7 +26,8 @@ pub use self::gptq::{quantize_mxfp8_f32_calibrated, quantize_nvfp4_f32_calibrate
 pub use self::linear::{LinearLayer, NativeQuantWeights};
 pub use self::loader::{
     load_native_blackwell_weights, load_native_blackwell_weights_ex,
-    load_native_blackwell_weights_filtered, tensor_block_index,
+    load_native_blackwell_weights_filtered, load_native_blackwell_weights_filtered_ex,
+    tensor_block_index,
 };
 pub use self::lora::{
     apply_lora_patches, apply_text_encoder_lora_patches, load_native_blackwell_weights_with_lora,

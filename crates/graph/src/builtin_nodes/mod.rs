@@ -3,6 +3,7 @@ mod image_schemas;
 mod moss_node;
 mod nodes;
 mod pool;
+mod pool_budget;
 mod pool_handles;
 mod upscale_node;
 mod vram_budget;

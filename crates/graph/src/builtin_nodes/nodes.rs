@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use anima_core::{
     AutoEncoder, ConditioningEntry, LatentTensor, NodeSchema, ParsedPrompt, ServerEvent,
-    TextEncoder, TilingConfig, Value, VramStrategy,
+    TextEncoder, Value,
 };
 use anima_models::anima::{
     AnimaTokenizer, FBCacheConfig, SamplerKind, SamplerOptions, TeaCacheConfig,
@@ -18,9 +18,7 @@ use image::{Rgb, RgbImage};
 
 use super::image_nodes::{PendingImageSave, SaveImageFormat, enqueue_image_save};
 use super::pool::{LoadedDit, ManagedTe, ManagedVae, ModelPool};
-use super::vram_budget::{
-    estimate_sampler_peak_bytes, estimate_vae_decode_peak_bytes, plan_auto_sampler_options,
-};
+use super::vram_budget::{prepare_sampler_vram_options, resolve_vae_tiling};
 use crate::registry::{ExecutionContext, NodeExecutor};
 
 pub(super) fn tensor_to_rgb_image(img: &Tensor) -> Result<RgbImage> {
@@ -370,57 +368,7 @@ impl KSamplerNode {
         lh: usize,
         base_opts: &mut SamplerOptions,
     ) -> Result<()> {
-        if self.device.is_cuda() && self.pool.vram_strategy() == VramStrategy::AutoBudget {
-            let has_step_cache = base_opts.fbcache.is_some() || base_opts.teacache.is_some();
-            let initial_peak = estimate_sampler_peak_bytes(
-                lw * 8,
-                lh * 8,
-                base_opts.batched_cfg,
-                base_opts.use_cuda_graph,
-                has_step_cache,
-            );
-            self.pool
-                .ensure_dit_ready_with_peak(dit_lock, &self.device, initial_peak)?;
-            if let Some(budget_free) = self.pool.budget_free_vram_bytes() {
-                let plan = plan_auto_sampler_options(
-                    budget_free,
-                    lw * 8,
-                    lh * 8,
-                    base_opts.use_cuda_graph,
-                    base_opts.batched_cfg,
-                    has_step_cache,
-                );
-                if plan.use_cuda_graph != base_opts.use_cuda_graph
-                    || plan.batched_cfg != base_opts.batched_cfg
-                {
-                    tracing::info!(
-                        budget_free_mb = budget_free / (1024 * 1024),
-                        est_peak_mb = plan.estimated_peak_bytes / (1024 * 1024),
-                        use_cuda_graph = plan.use_cuda_graph,
-                        batched_cfg = plan.batched_cfg,
-                        "AutoBudget: adjusted KSampler options to fit VRAM budget"
-                    );
-                    base_opts.use_cuda_graph = plan.use_cuda_graph;
-                    base_opts.batched_cfg = plan.batched_cfg;
-                }
-            }
-            return Ok(());
-        }
-        self.pool.ensure_dit_ready(dit_lock, &self.device)?;
-        if base_opts.use_cuda_graph
-            && self.device.is_cuda()
-            && let Ok((free, total)) = anima_models::cuda_mem_info()
-            && total > 0
-            && free < 512 * 1024 * 1024
-        {
-            tracing::warn!(
-                free_mb = free / (1024 * 1024),
-                total_mb = total / (1024 * 1024),
-                "low free VRAM (< 512 MiB) before KSampler; disabling CUDA Graph for this run"
-            );
-            base_opts.use_cuda_graph = false;
-        }
-        Ok(())
+        prepare_sampler_vram_options(&self.pool, dit_lock, &self.device, lw, lh, base_opts)
     }
 }
 
@@ -730,27 +678,7 @@ impl NodeExecutor for VaeDecodeNode {
             .get("tiled")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
-        let mut tiling = if tiled || lh * 8 > 1536 || lw * 8 > 1536 {
-            Some(TilingConfig::default())
-        } else {
-            None
-        };
-        if tiling.is_none()
-            && self.pool.vram_strategy() == VramStrategy::AutoBudget
-            && let Some(budget_free) = self.pool.budget_free_vram_bytes()
-        {
-            let peak = estimate_vae_decode_peak_bytes(lw * 8, lh * 8);
-            if budget_free < peak {
-                tracing::info!(
-                    budget_free_mb = budget_free / (1024 * 1024),
-                    est_peak_mb = peak / (1024 * 1024),
-                    width = lw * 8,
-                    height = lh * 8,
-                    "AutoBudget: enabling tiled VAE decode to fit VRAM budget"
-                );
-                tiling = Some(TilingConfig::default());
-            }
-        }
+        let tiling = resolve_vae_tiling(&self.pool, lw, lh, tiled);
 
         let latent_fmt = anima_models::common::Wan21LatentFormat::default();
         let unscaled = latent_fmt.process_out(&latent.tensor)?;

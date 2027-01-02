@@ -300,6 +300,17 @@ impl CudaGraphSlots {
         }
     }
 
+    pub(super) fn drop_b2(&mut self, device: &Device) -> usize {
+        let mut hits = 0usize;
+        if let Some(b2) = self.slot_b2.take() {
+            if let Some(ref fb) = b2.fbcache {
+                hits += fb.collect_cond_hits(device);
+            }
+            drop(b2);
+        }
+        hits
+    }
+
     fn collect_cond_stats(&self, device: &Device) -> usize {
         let mut hits = 0usize;
         for slot in [self.slot_b2.as_ref(), self.slot_b1.as_ref()]
@@ -483,6 +494,10 @@ fn run_fused_graph_step(
             state.device,
             state.dtype,
         )?;
+        if switched_b2_to_b1 {
+            state.fbcache_hits += state.cuda_slots.drop_b2(state.device);
+            state.batched = None;
+        }
     }
     let Some(slot) = state.cuda_slots.slot_mut(cur_batch) else {
         return Ok(false);
@@ -543,6 +558,10 @@ pub(super) fn try_eval_cuda_graph_step(
             state.device,
             state.dtype,
         )?;
+        if switched_b2_to_b1 {
+            state.fbcache_hits += state.cuda_slots.drop_b2(state.device);
+            state.batched = None;
+        }
     }
     let Some(slot) = state.cuda_slots.slot_mut(cur_batch) else {
         return Ok(None);

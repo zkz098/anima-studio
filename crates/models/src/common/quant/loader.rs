@@ -137,6 +137,30 @@ pub fn load_native_blackwell_weights_filtered<F>(
 where
     F: Fn(&str) -> bool,
 {
+    load_native_blackwell_weights_filtered_ex(
+        path,
+        device,
+        dtype,
+        resident_blocks,
+        keep_key,
+        |_| false,
+    )
+}
+
+/// Same as `load_native_blackwell_weights_filtered`, with an extra `force_cpu(name)` predicate
+/// to keep specific tensors (e.g. large embedding tables) directly on CPU RAM.
+pub fn load_native_blackwell_weights_filtered_ex<FK, FC>(
+    path: &Path,
+    device: &Device,
+    dtype: DType,
+    resident_blocks: Option<usize>,
+    keep_key: FK,
+    force_cpu: FC,
+) -> Result<LoadedBlackwellWeights>
+where
+    FK: Fn(&str) -> bool,
+    FC: Fn(&str) -> bool,
+{
     let file = File::open(path)
         .with_context(|| format!("failed to open checkpoint {}", path.display()))?;
     // SAFETY: read-only memory mapping of local safetensors file.
@@ -167,10 +191,19 @@ where
             device,
             dtype,
             resident_blocks,
+            &force_cpu,
         );
     }
 
-    load_native_blackwell_sequential(&st, &names, &quant_bases, device, dtype, resident_blocks)
+    load_native_blackwell_sequential(
+        &st,
+        &names,
+        &quant_bases,
+        device,
+        dtype,
+        resident_blocks,
+        &force_cpu,
+    )
 }
 
 fn load_native_blackwell_sequential(
@@ -180,6 +213,7 @@ fn load_native_blackwell_sequential(
     device: &Device,
     dtype: DType,
     resident_blocks: Option<usize>,
+    force_cpu: &dyn Fn(&str) -> bool,
 ) -> Result<LoadedBlackwellWeights> {
     let mut dense_gpu: HashMap<String, Tensor> = HashMap::with_capacity(names.len());
     let mut dense_cpu: HashMap<String, Tensor> = HashMap::new();
@@ -189,7 +223,7 @@ fn load_native_blackwell_sequential(
         if is_quant_meta_key(name) {
             continue;
         }
-        let to_cpu = is_cpu_target(name, device, resident_blocks);
+        let to_cpu = is_cpu_target(name, device, resident_blocks) || force_cpu(name);
         let target_dev = if to_cpu { &Device::Cpu } else { device };
 
         if let Some(base) = name.strip_suffix(".weight")
@@ -631,6 +665,7 @@ mod cuda_loader {
         device: &Device,
         dtype: DType,
         resident_blocks: Option<usize>,
+        force_cpu: &dyn Fn(&str) -> bool,
     ) -> Result<LoadedBlackwellWeights> {
         let n_workers = std::thread::available_parallelism()
             .map(|n| n.get())
@@ -650,7 +685,7 @@ mod cuda_loader {
             if is_quant_meta_key(name) {
                 continue;
             }
-            let to_cpu = is_cpu_target(name, device, resident_blocks);
+            let to_cpu = is_cpu_target(name, device, resident_blocks) || force_cpu(name);
             if let Some(base) = name.strip_suffix(".weight")
                 && quant_bases.contains(base)
             {

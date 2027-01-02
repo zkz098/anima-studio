@@ -8,6 +8,7 @@ pub mod text_encoder;
 pub mod vae;
 
 pub use dit::*;
+pub use dit_ops::clear_moss_rope_cache;
 pub use sampler::*;
 pub use text_encoder::*;
 pub use vae::*;

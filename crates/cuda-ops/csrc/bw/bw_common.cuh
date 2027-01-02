@@ -245,6 +245,40 @@ struct DeviceState {
         adaln_stats_cap = alloc;
         return true;
     }
+
+    // Caller must hold `mu`. Frees transient scratchpads and workspace;
+    // `ensure_init()` / `ensure_*()` lazily re-allocate them on next use.
+    void release_scratch() {
+        if (workspace) {
+            cudaFree(workspace);
+            workspace = nullptr;
+        }
+        if (x_q) {
+            cudaFree(x_q);
+            x_q = nullptr;
+            x_q_cap = 0;
+        }
+        if (x_scale) {
+            cudaFree(x_scale);
+            x_scale = nullptr;
+            x_scale_cap = 0;
+        }
+        if (y_pad) {
+            cudaFree(y_pad);
+            y_pad = nullptr;
+            y_pad_cap = 0;
+        }
+        if (y_i32) {
+            cudaFree(y_i32);
+            y_i32 = nullptr;
+            y_i32_cap = 0;
+        }
+        if (adaln_stats) {
+            cudaFree(adaln_stats);
+            adaln_stats = nullptr;
+            adaln_stats_cap = 0;
+        }
+    }
 };
 
 // Singleton device state defined once in bw_common.cu.

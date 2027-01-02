@@ -229,7 +229,7 @@ struct CudnnState {
     }
 
     bool ensure_init() {
-        if (ready) return true;
+        if (ready) return ensure_workspace();
         if (attempted) return false;
         attempted = true;
         if (!try_load_cudnn_library()) return false;
@@ -252,12 +252,27 @@ struct CudnnState {
         if (!ok) return false;
 
         if (fn_create(&handle) != 0 || !handle) return false;
-        if (cudaMalloc(&workspace, ANIMA_CUDNN_WORKSPACE_BYTES) != cudaSuccess) {
-            workspace = nullptr;
+        if (!ensure_workspace()) {
             return false;
         }
         ready = true;
         return true;
+    }
+
+    bool ensure_workspace() {
+        if (workspace) return true;
+        if (cudaMalloc(&workspace, ANIMA_CUDNN_WORKSPACE_BYTES) != cudaSuccess) {
+            workspace = nullptr;
+            return false;
+        }
+        return true;
+    }
+
+    void release_workspace() {
+        if (workspace) {
+            cudaFree(workspace);
+            workspace = nullptr;
+        }
     }
 };
 
@@ -267,6 +282,12 @@ CudnnState& get_cudnn_state() {
 }
 
 } // namespace
+
+extern "C" void anima_cudnn_release_workspace() {
+    CudnnState& cs = get_cudnn_state();
+    std::lock_guard<std::mutex> lock(cs.mu);
+    cs.release_workspace();
+}
 
 extern "C" int anima_cudnn_available() {
     CudnnState& cs = get_cudnn_state();

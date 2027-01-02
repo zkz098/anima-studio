@@ -12,7 +12,7 @@ use tokenizers::pre_tokenizers::sequence::Sequence as PreTokSequence;
 use tokenizers::pre_tokenizers::split::{Split, SplitPattern};
 
 use crate::common::quant::dequant_int8_rowwise;
-use crate::common::{LinearLayer, NativeQuantWeights, load_native_blackwell_weights_filtered};
+use crate::common::{LinearLayer, NativeQuantWeights, load_native_blackwell_weights_filtered_ex};
 
 const QWEN_PRETOK_REGEX: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+";
 const MAX_QWEN35_TOKENS: usize = 4096;
@@ -213,6 +213,10 @@ impl Qwen35Block {
             + self.input_layernorm.estimated_bytes()
             + self.post_attention_layernorm.estimated_bytes()
     }
+
+    fn is_on_gpu(&self) -> bool {
+        self.input_layernorm.is_on_gpu()
+    }
 }
 
 /// Load a Qwen3.5 tokenizer from `tokenizer.json` or `vocab.json` + `merges.txt`.
@@ -332,21 +336,41 @@ enum Qwen35Embedding {
 }
 
 impl Qwen35Embedding {
-    fn forward(&self, input_ids: &Tensor, out_dtype: DType) -> Result<Tensor> {
+    fn device(&self) -> &Device {
         match self {
-            Self::Dense(e) => Ok(e.forward(input_ids)?.to_dtype(out_dtype)?),
+            Self::Dense(e) => e.embeddings().device(),
+            Self::Int8Rowwise { weight, .. } => weight.device(),
+        }
+    }
+
+    fn forward(&self, input_ids: &Tensor, out_dtype: DType) -> Result<Tensor> {
+        let target_dev = input_ids.device();
+        let emb_dev = self.device();
+        let ids_emb = if target_dev.same_device(emb_dev) {
+            input_ids.clone()
+        } else {
+            input_ids.to_device(emb_dev)?
+        };
+        match self {
+            Self::Dense(e) => Ok(e
+                .forward(&ids_emb)?
+                .to_device(target_dev)?
+                .to_dtype(out_dtype)?),
             Self::Int8Rowwise {
                 weight,
                 scale,
                 convrot_groupsize,
                 hidden_size,
             } => {
-                let (b, s) = input_ids.dims2()?;
-                let flat_ids = input_ids.flatten_all()?;
-                // Select only the rows needed for this prompt (keeps 248320x4096 table packed in INT8!).
+                let (b, s) = ids_emb.dims2()?;
+                let flat_ids = ids_emb.flatten_all()?;
+                // Select only the rows needed for this prompt (keeps 248320x4096 table packed in INT8 on CPU!).
                 let w_sel = weight.index_select(&flat_ids, 0)?; // [B*S, H] U8
                 let s_sel = scale.index_select(&flat_ids, 0)?; // [B*S, 1] F32
                 let mut rows = dequant_int8_rowwise(&w_sel, &s_sel, DType::F32)?;
+                if !target_dev.same_device(emb_dev) {
+                    rows = rows.to_device(target_dev)?;
+                }
                 if *convrot_groupsize > 0 {
                     // Since regular Hadamard H is symmetric orthogonal (H == H.T),
                     // un-rotating W_rot = W @ H.T gives W = W_rot @ H.
@@ -358,6 +382,7 @@ impl Qwen35Embedding {
         }
     }
 
+    #[allow(dead_code)]
     fn estimated_bytes(&self) -> usize {
         match self {
             Self::Dense(e) => e.embeddings().elem_count() * e.embeddings().dtype().size_in_bytes(),
@@ -368,16 +393,21 @@ impl Qwen35Embedding {
         }
     }
 
-    fn move_to_device(&mut self, device: &Device) -> Result<()> {
+    /// Always keep the 1–2 GiB embedding lookup table in CPU RAM.
+    fn move_to_cpu(&mut self) -> Result<()> {
         match self {
             Self::Dense(e) => {
-                let hidden = e.embeddings().dims()[1];
-                let ew = e.embeddings().to_device(device)?;
-                *self = Self::Dense(Embedding::new(ew, hidden));
+                if e.embeddings().device().is_cuda() {
+                    let hidden = e.embeddings().dims()[1];
+                    let ew = e.embeddings().to_device(&Device::Cpu)?;
+                    *self = Self::Dense(Embedding::new(ew, hidden));
+                }
             }
             Self::Int8Rowwise { weight, scale, .. } => {
-                *weight = weight.to_device(device)?;
-                *scale = scale.to_device(device)?;
+                if weight.device().is_cuda() {
+                    *weight = weight.to_device(&Device::Cpu)?;
+                    *scale = scale.to_device(&Device::Cpu)?;
+                }
             }
         }
         Ok(())
@@ -392,6 +422,7 @@ pub struct Qwen35TextEncoder {
     norm: Qwen35RmsNorm,
     tokenizer: Option<Tokenizer>,
     on_gpu: bool,
+    compute_device: Device,
     dtype: DType,
 }
 
@@ -405,8 +436,33 @@ impl Qwen35TextEncoder {
         device: &Device,
         dtype: DType,
     ) -> Result<Self> {
+        Self::from_varbuilder_with_cpu(
+            cfg,
+            vb,
+            None,
+            quant,
+            full_prefix,
+            tokenizer,
+            device,
+            dtype,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_varbuilder_with_cpu(
+        cfg: Qwen35Config,
+        vb_gpu: VarBuilder,
+        vb_cpu: Option<VarBuilder>,
+        quant: Option<&NativeQuantWeights>,
+        full_prefix: &str,
+        tokenizer: Option<Tokenizer>,
+        device: &Device,
+        dtype: DType,
+        resident_blocks: Option<usize>,
+    ) -> Result<Self> {
         let emb_key = format!("{full_prefix}embed_tokens");
-        let embed_tokens = if let Some(q) = quant
+        let mut embed_tokens = if let Some(q) = quant
             && let Some(LinearLayer::Int8Rowwise {
                 weight,
                 scale,
@@ -420,23 +476,34 @@ impl Qwen35TextEncoder {
                 hidden_size: cfg.hidden_size,
             }
         } else {
+            let emb_vb = vb_cpu.as_ref().unwrap_or(&vb_gpu);
             Qwen35Embedding::Dense(embedding(
                 cfg.vocab_size,
                 cfg.hidden_size,
-                vb.pp("embed_tokens"),
+                emb_vb.pp("embed_tokens"),
             )?)
         };
+        embed_tokens.move_to_cpu()?;
+
         let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
         for i in 0..cfg.num_hidden_layers {
+            let layer_vb = if device.is_cuda()
+                && resident_blocks.is_some_and(|k| i >= k)
+                && let Some(ref vc) = vb_cpu
+            {
+                vc.pp(format!("layers.{i}"))
+            } else {
+                vb_gpu.pp(format!("layers.{i}"))
+            };
             layers.push(Qwen35Block::load(
-                vb.pp(format!("layers.{i}")),
+                layer_vb,
                 &format!("{full_prefix}layers.{i}."),
                 &cfg,
                 i,
                 quant,
             )?);
         }
-        let norm_w = vb.pp("norm").get(cfg.hidden_size, "weight")?;
+        let norm_w = vb_gpu.pp("norm").get(cfg.hidden_size, "weight")?;
         let norm = Qwen35RmsNorm::new(norm_w, cfg.rms_norm_eps, true);
         Ok(Self {
             config: cfg,
@@ -445,6 +512,7 @@ impl Qwen35TextEncoder {
             norm,
             tokenizer,
             on_gpu: device.is_cuda(),
+            compute_device: device.clone(),
             dtype,
         })
     }
@@ -455,28 +523,50 @@ impl Qwen35TextEncoder {
         device: &Device,
         dtype: DType,
     ) -> Result<Self> {
+        Self::load_with_options(path, tok_dir, device, dtype, None)
+    }
+
+    pub fn load_with_options(
+        path: &Path,
+        tok_dir: Option<&Path>,
+        device: &Device,
+        dtype: DType,
+        resident_blocks: Option<usize>,
+    ) -> Result<Self> {
         // Skip vision tower, lm_head, and MTP head before GPU allocation (~1.8 GiB savings!).
-        let (dense_gpu, _dense_cpu, quant_store) =
-            load_native_blackwell_weights_filtered(path, device, dtype, None, |name| {
+        // Keep embed_tokens (1-2 GiB) directly on CPU RAM without ever touching GPU VRAM.
+        let (dense_gpu, dense_cpu, quant_store) = load_native_blackwell_weights_filtered_ex(
+            path,
+            device,
+            dtype,
+            resident_blocks,
+            |name| {
                 !name.starts_with("model.visual.")
                     && !name.starts_with("visual.")
                     && !name.starts_with("lm_head.")
                     && !name.starts_with("mtp.")
-            })?;
-        let prefix = if dense_gpu.contains_key("model.language_model.embed_tokens.weight")
+            },
+            |name| name.contains("embed_tokens."),
+        )?;
+        let has_key = |k: &str| dense_cpu.contains_key(k) || dense_gpu.contains_key(k);
+        let prefix = if has_key("model.language_model.embed_tokens.weight")
             || quant_store
                 .layers
                 .contains_key("model.language_model.embed_tokens")
         {
             "model.language_model."
-        } else if dense_gpu.contains_key("model.embed_tokens.weight")
+        } else if has_key("model.embed_tokens.weight")
             || quant_store.layers.contains_key("model.embed_tokens")
         {
             "model."
         } else {
             ""
         };
-        let embed_shape = if let Some(t) = dense_gpu.get(&format!("{prefix}embed_tokens.weight")) {
+        let emb_dense_key = format!("{prefix}embed_tokens.weight");
+        let embed_shape = if let Some(t) = dense_cpu
+            .get(&emb_dense_key)
+            .or_else(|| dense_gpu.get(&emb_dense_key))
+        {
             t.dims2()?
         } else if let Some(LinearLayer::Int8Rowwise { weight, .. }) =
             quant_store.layers.get(&format!("{prefix}embed_tokens"))
@@ -489,11 +579,21 @@ impl Qwen35TextEncoder {
         cfg.vocab_size = embed_shape.0;
         cfg.hidden_size = embed_shape.1;
 
-        let vb_all = VarBuilder::from_tensors(dense_gpu, dtype, device);
-        let root = if prefix.is_empty() {
-            vb_all
+        let vb_gpu_all = VarBuilder::from_tensors(dense_gpu, dtype, device);
+        let root_gpu = if prefix.is_empty() {
+            vb_gpu_all
         } else {
-            vb_all.pp(prefix.trim_end_matches('.'))
+            vb_gpu_all.pp(prefix.trim_end_matches('.'))
+        };
+        let vb_cpu_opt = if dense_cpu.is_empty() {
+            None
+        } else {
+            let vb_cpu_all = VarBuilder::from_tensors(dense_cpu, dtype, &Device::Cpu);
+            Some(if prefix.is_empty() {
+                vb_cpu_all
+            } else {
+                vb_cpu_all.pp(prefix.trim_end_matches('.'))
+            })
         };
 
         let tokenizer = match tok_dir {
@@ -509,15 +609,66 @@ impl Qwen35TextEncoder {
             }
         };
 
-        Self::from_varbuilder(
+        Self::from_varbuilder_with_cpu(
             cfg,
-            root,
+            root_gpu,
+            vb_cpu_opt,
             Some(&quant_store),
             prefix,
             tokenizer,
             device,
             dtype,
+            resident_blocks,
         )
+    }
+
+    pub fn total_block_count(&self) -> usize {
+        self.layers.len()
+    }
+
+    pub fn gpu_block_count(&self) -> usize {
+        self.layers.iter().filter(|l| l.is_on_gpu()).count()
+    }
+
+    pub fn all_blocks_on_gpu(&self) -> bool {
+        self.layers.iter().all(Qwen35Block::is_on_gpu)
+    }
+
+    pub fn estimated_block_bytes(&self) -> usize {
+        self.layers
+            .first()
+            .map(Qwen35Block::estimated_bytes)
+            .unwrap_or(0)
+    }
+
+    /// Re-budget GPU-resident transformer layers without spiking VRAM:
+    /// offloads `keep..N` and trims the mempool before loading missing layers in `0..keep`.
+    pub fn configure_gpu_blocks(&mut self, keep: usize, device: &Device) -> Result<()> {
+        let keep = keep.min(self.layers.len());
+        self.embed_tokens.move_to_cpu()?;
+        if device.is_cuda() && !self.norm.is_on_gpu() {
+            self.norm.move_to_device(device)?;
+        } else if !device.is_cuda() && self.norm.is_on_gpu() {
+            self.norm.move_to_device(&Device::Cpu)?;
+        }
+        let mut offloaded_any = false;
+        for layer in self.layers.iter_mut().skip(keep) {
+            if layer.is_on_gpu() {
+                layer.move_to_device(&Device::Cpu)?;
+                offloaded_any = true;
+            }
+        }
+        if offloaded_any {
+            let _ = anima_cuda_ops::cuda_mempool_trim(0);
+        }
+        for layer in self.layers.iter_mut().take(keep) {
+            if !layer.is_on_gpu() {
+                layer.move_to_device(device)?;
+            }
+        }
+        self.on_gpu = device.is_cuda();
+        self.compute_device = device.clone();
+        Ok(())
     }
 
     /// Forward pass returning last hidden state `[B, S, hidden_size]` after final `norm`.
@@ -531,10 +682,23 @@ impl Qwen35TextEncoder {
             dev,
         )?;
         let mut x = self.embed_tokens.forward(input_ids, self.dtype)?;
+        let needs_stream = !self.all_blocks_on_gpu() && dev.is_cuda();
         for layer in &self.layers {
-            x = layer.forward(&x, &cos, &sin)?;
+            if needs_stream && !layer.is_on_gpu() {
+                let mut temp = layer.clone();
+                temp.move_to_device(dev)?;
+                x = temp.forward(&x, &cos, &sin)?;
+            } else {
+                x = layer.forward(&x, &cos, &sin)?;
+            }
         }
-        self.norm.forward(&x)
+        if self.norm.is_on_gpu() || !dev.is_cuda() {
+            self.norm.forward(&x)
+        } else {
+            let mut norm_gpu = self.norm.clone();
+            norm_gpu.move_to_device(dev)?;
+            norm_gpu.forward(&x)
+        }
     }
 
     /// Tokenize with the MOSS chat template and encode, returning `(token_ids, hidden_states)`.
@@ -581,9 +745,9 @@ impl Offloadable for Qwen35TextEncoder {
     }
 
     fn estimated_bytes(&self) -> usize {
-        let eb = self.embed_tokens.estimated_bytes();
+        // Only GPU-eligible weights (embed_tokens always stays on CPU RAM).
         let lb: usize = self.layers.iter().map(Qwen35Block::estimated_bytes).sum();
-        eb + lb + self.norm.estimated_bytes()
+        lb + self.norm.estimated_bytes()
     }
 
     fn is_on_gpu(&self) -> bool {
@@ -591,12 +755,81 @@ impl Offloadable for Qwen35TextEncoder {
     }
 
     fn move_to_device(&mut self, device: &Device) -> Result<()> {
-        self.embed_tokens.move_to_device(device)?;
+        self.embed_tokens.move_to_cpu()?;
         for layer in &mut self.layers {
             layer.move_to_device(device)?;
         }
         self.norm.move_to_device(device)?;
         self.on_gpu = device.is_cuda();
+        self.compute_device = device.clone();
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn qwen35_embedding_stays_on_cpu_and_streams_layers() -> Result<()> {
+        let cfg = Qwen35Config {
+            vocab_size: 32,
+            hidden_size: 16,
+            intermediate_size: 32,
+            num_hidden_layers: 2,
+            num_attention_heads: 2,
+            num_key_value_heads: 1,
+            head_dim: 8,
+            partial_rotary_factor: 0.5,
+            linear_num_key_heads: 1,
+            linear_num_value_heads: 2,
+            linear_key_head_dim: 8,
+            linear_value_head_dim: 8,
+            conv_kernel_size: 4,
+            rms_norm_eps: 1e-6,
+            rope_theta: 10000.0,
+            is_full_attn: vec![false, true],
+        };
+        let dev = Device::new_cuda(0).unwrap_or(Device::Cpu);
+        let dtype = if dev.is_cuda() {
+            DType::BF16
+        } else {
+            DType::F32
+        };
+        let varmap = candle_nn::VarMap::new();
+        let vb_gpu = VarBuilder::from_varmap(&varmap, dtype, &dev);
+        // Materialize embedding on CPU by letting from_varbuilder_with_cpu demote it.
+        let mut enc = Qwen35TextEncoder::from_varbuilder_with_cpu(
+            cfg,
+            vb_gpu,
+            None,
+            None,
+            "",
+            None,
+            &dev,
+            dtype,
+            Some(1),
+        )?;
+        assert!(enc.embed_tokens.device().is_cpu());
+
+        let ids = Tensor::from_vec(vec![1u32, 2, 3, 4], (1, 4), &dev)?;
+        let out_full = enc.forward_ids(&ids)?;
+        assert_eq!(out_full.dims(), &[1, 4, 16]);
+        assert!(out_full.device().same_device(&dev));
+
+        enc.configure_gpu_blocks(1, &dev)?;
+        assert!(enc.embed_tokens.device().is_cpu());
+        if dev.is_cuda() {
+            assert_eq!(enc.gpu_block_count(), 1);
+            assert!(!enc.all_blocks_on_gpu());
+        }
+        let out_stream = enc.forward_ids(&ids)?;
+        assert_eq!(out_stream.dims(), &[1, 4, 16]);
+        let diff = (out_full.to_dtype(DType::F32)? - out_stream.to_dtype(DType::F32)?)?
+            .abs()?
+            .max_all()?
+            .to_scalar::<f32>()?;
+        assert!(diff < 1e-3, "stream vs full diff={diff}");
         Ok(())
     }
 }

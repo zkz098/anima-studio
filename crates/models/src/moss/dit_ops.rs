@@ -84,6 +84,14 @@ pub(super) fn residual_gate(x: &Tensor, y: &Tensor, gate: &Tensor) -> Result<Ten
 
 type RopeCacheEntry = (usize, usize, usize, usize, DeviceLocation, Tensor, Tensor);
 
+static MOSS_ROPE_CACHE: OnceLock<Mutex<Option<RopeCacheEntry>>> = OnceLock::new();
+
+pub fn clear_moss_rope_cache() {
+    if let Some(cache) = MOSS_ROPE_CACHE.get() {
+        *cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
 pub(super) fn cached_moss_rope(
     h: usize,
     w: usize,
@@ -91,8 +99,7 @@ pub(super) fn cached_moss_rope(
     head_dim: usize,
     device: &Device,
 ) -> Result<(Tensor, Tensor)> {
-    static CACHE: OnceLock<Mutex<Option<RopeCacheEntry>>> = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    let cache = MOSS_ROPE_CACHE.get_or_init(|| Mutex::new(None));
     let loc = device.location();
     if let Some((ch, cw, ct, cd, cloc, cos, sin)) =
         cache.lock().unwrap_or_else(|e| e.into_inner()).as_ref()

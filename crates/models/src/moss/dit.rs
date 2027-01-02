@@ -582,6 +582,39 @@ impl MossImageDiT {
         Ok(())
     }
 
+    /// Re-budget GPU-resident blocks without ever loading all blocks onto GPU at once:
+    /// offloads `keep..N` and trims the mempool before uploading missing blocks in `0..keep`.
+    pub fn configure_gpu_blocks(&mut self, keep: usize, device: &Device) -> Result<()> {
+        let keep = keep.min(self.layers.len());
+        if device.is_cuda() && !self.is_on_gpu() {
+            linear_to_device(&mut self.video_embedder, device)?;
+            self.text_embedder.move_to_device(device)?;
+            linear_to_device(&mut self.time_embed_0, device)?;
+            linear_to_device(&mut self.time_embed_2, device)?;
+            linear_to_device(&mut self.shared_block_modulation, device)?;
+            rms_to_device(&mut self.final_norm_video, device)?;
+            linear_to_device(&mut self.final_linear_video, device)?;
+            linear_to_device(&mut self.video_head_modulation, device)?;
+            self.compute_device = device.clone();
+        }
+        let mut offloaded_any = false;
+        for layer in self.layers.iter_mut().skip(keep) {
+            if layer.is_on_gpu() {
+                layer.move_to_device(&Device::Cpu)?;
+                offloaded_any = true;
+            }
+        }
+        if offloaded_any {
+            let _ = anima_cuda_ops::cuda_mempool_trim(0);
+        }
+        for layer in self.layers.iter_mut().take(keep) {
+            if !layer.is_on_gpu() {
+                layer.move_to_device(device)?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn prepare_forward(
         &self,
         x: &Tensor,
