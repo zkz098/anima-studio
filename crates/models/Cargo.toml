@@ -6,11 +6,22 @@ license.workspace = true
 
 [features]
 default = []
-cuda = ["anima-core/cuda", "anima-cuda-ops/cuda", "anima-weights/cuda", "candle-core/cuda", "candle-nn/cuda", "dep:tracing"]
+cuda = [
+    "anima-core/cuda",
+    "anima-cuda-ops/cuda",
+    "anima-cuda-ops/candle-interop",
+    "dep:anima-tensor",
+    "anima-tensor/candle-cuda",
+    "anima-weights/cuda",
+    "candle-core/cuda",
+    "candle-nn/cuda",
+    "dep:tracing",
+]
 
 [dependencies]
 anima-core.workspace = true
 anima-cuda-ops.workspace = true
+anima-tensor = { workspace = true, optional = true }
 anima-weights.workspace = true
 candle-core.workspace = true
 candle-nn.workspace = true
@@ -26,6 +37,7 @@ foldhash.workspace = true
 tracing = { workspace = true, optional = true }
 
 [dev-dependencies]
+half.workspace = true
 image.workspace = true
 proptest.workspace = true
 

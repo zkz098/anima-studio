@@ -162,7 +162,7 @@ fn is_moss_int8_fused_ok(k: usize, n: usize, gs: usize) -> bool {
 }
 
 #[derive(Debug, Clone)]
-struct MossBlock {
+pub(super) struct MossBlock {
     num_heads: usize,
     norm1: RmsNorm,
     norm2: RmsNorm,
@@ -175,7 +175,7 @@ struct MossBlock {
 }
 
 impl MossBlock {
-    fn load(
+    pub(super) fn load(
         vb: VarBuilder,
         full_prefix: &str,
         cfg: &MossImageConfig,
@@ -393,7 +393,7 @@ impl MossBlock {
         residual_gate(x, &ffn_out, &mods[5])
     }
 
-    fn forward(
+    pub(super) fn forward(
         &self,
         x: &Tensor,
         mods: &[Tensor; 6],

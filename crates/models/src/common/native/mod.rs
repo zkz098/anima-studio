@@ -1,0 +1,39 @@
+pub mod linear;
+pub mod vae_nhwc;
+
+use std::sync::{Arc, OnceLock};
+
+use anima_tensor::{CudaContext, Device, Tensor};
+use anyhow::{Result, anyhow};
+
+pub use self::linear::NativeLinearLayer;
+pub use self::vae_nhwc::{NativeVaeConv2d, NativeVaeGroupNorm};
+
+static DEFAULT_CUDA_CTX: OnceLock<Arc<CudaContext>> = OnceLock::new();
+
+/// Returns the process-wide shared `anima_tensor::CudaContext` on CUDA device 0.
+pub fn default_cuda_ctx() -> Result<Arc<CudaContext>> {
+    if let Some(ctx) = DEFAULT_CUDA_CTX.get() {
+        return Ok(Arc::clone(ctx));
+    }
+    let ctx =
+        CudaContext::new(0).map_err(|e| anyhow!("failed to init default CudaContext: {e}"))?;
+    let _ = DEFAULT_CUDA_CTX.set(Arc::clone(&ctx));
+    Ok(DEFAULT_CUDA_CTX.get().map(Arc::clone).unwrap_or(ctx))
+}
+
+/// Returns the process-wide shared `anima_tensor::Device::Cuda(0)`.
+pub fn default_cuda_device() -> Result<Device> {
+    Ok(Device::from_cuda_context(default_cuda_ctx()?))
+}
+
+/// Import a Candle tensor (CPU or CUDA) into `anima_tensor::Tensor`.
+/// On CUDA this is zero-copy with GPU-side event ordering.
+pub fn import_candle_tensor(t: &candle_core::Tensor, ctx: &Arc<CudaContext>) -> Result<Tensor> {
+    let opt_ctx = if t.device().is_cuda() {
+        Some(ctx)
+    } else {
+        None
+    };
+    Tensor::from_candle(t, opt_ctx).map_err(|e| anyhow!("Tensor::from_candle failed: {e}"))
+}

@@ -272,11 +272,13 @@ version = "0.0.1-alpha13"
 dependencies = [
  "anima-core",
  "anima-cuda-ops",
+ "anima-tensor",
  "anima-weights",
  "anyhow",
  "candle-core",
  "candle-nn",
  "foldhash 0.2.0",
+ "half",
  "image",
  "memmap2",
  "proptest",

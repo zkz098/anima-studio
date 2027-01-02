@@ -3,7 +3,8 @@ use anima_tensor::{DType, Error, Result, Shape, Tensor};
 use super::{alloc_uninit, check_rc, require_cuda_contig, require_same_ctx};
 use crate::cuda_impl::ffi::{
     anima_fused_adaln_layernorm_bf16, anima_fused_modulated_rmsnorm_bf16,
-    anima_fused_residual_gate_bf16, anima_fused_rmsnorm_bf16, anima_fused_rope_3d_bshd_bf16,
+    anima_fused_residual_gate_bf16, anima_fused_rmsnorm_bf16,
+    anima_fused_rmsnorm_rope_split_half_bshd_bf16, anima_fused_rope_3d_bshd_bf16,
     anima_fused_situ_bf16, anima_moss_residual_gate_bf16,
 };
 
@@ -158,12 +159,13 @@ pub fn fused_rope_3d_bshd_bf16(x: &Tensor, cos: &Tensor, sin: &Tensor) -> Result
     Ok(out)
 }
 
-/// Fused MOSS modulated RMSNorm: `rms_norm(x, weight, eps) * (1 + scale) + shift`.
+/// Fused MOSS modulated RMSNorm: `rms_norm(x, weight, eps) * (1 + scale) + shift`
+/// (with optional `scale` and `shift` pointers matching `moss_api::fused_modulated_rmsnorm_bf16`).
 pub fn fused_modulated_rmsnorm_bf16(
     x: &Tensor,
     weight: &Tensor,
-    scale: &Tensor,
-    shift: &Tensor,
+    scale: Option<&Tensor>,
+    shift: Option<&Tensor>,
     eps: f32,
 ) -> Result<Tensor> {
     let (b, s, d) = x.dims3()?;
@@ -173,13 +175,28 @@ pub fn fused_modulated_rmsnorm_bf16(
             weight.elem_count()
         )));
     }
+    if shift.is_some() && scale.is_none() {
+        return Err(Error::InvalidArg(
+            "fused_modulated_rmsnorm_bf16 requires scale when shift is provided".to_string(),
+        ));
+    }
     let ctx = require_cuda_contig(x, DType::BF16, "x")?;
     require_cuda_contig(weight, DType::BF16, "weight")?;
-    require_cuda_contig(scale, DType::BF16, "scale")?;
-    require_cuda_contig(shift, DType::BF16, "shift")?;
     require_same_ctx(ctx, weight, "weight")?;
-    require_same_ctx(ctx, scale, "scale")?;
-    require_same_ctx(ctx, shift, "shift")?;
+    let sc_ptr = if let Some(sc) = scale {
+        require_cuda_contig(sc, DType::BF16, "scale")?;
+        require_same_ctx(ctx, sc, "scale")?;
+        sc.cuda_ptr()?
+    } else {
+        std::ptr::null()
+    };
+    let sh_ptr = if let Some(sh) = shift {
+        require_cuda_contig(sh, DType::BF16, "shift")?;
+        require_same_ctx(ctx, sh, "shift")?;
+        sh.cuda_ptr()?
+    } else {
+        std::ptr::null()
+    };
 
     let out = alloc_uninit(ctx, (b, s, d), DType::BF16)?;
     // SAFETY: All device pointers come from validated contiguous CUDA tensors on `ctx.compute_stream()`.
@@ -187,8 +204,8 @@ pub fn fused_modulated_rmsnorm_bf16(
         anima_fused_modulated_rmsnorm_bf16(
             x.cuda_ptr()?,
             weight.cuda_ptr()?,
-            scale.cuda_ptr()?,
-            shift.cuda_ptr()?,
+            sc_ptr,
+            sh_ptr,
             out.cuda_mut_ptr()?,
             b as i32,
             s as i32,
@@ -198,6 +215,63 @@ pub fn fused_modulated_rmsnorm_bf16(
         )
     };
     check_rc("anima_fused_modulated_rmsnorm_bf16", rc)?;
+    Ok(out)
+}
+
+/// Fused RMSNorm + split-half RoPE on BF16 `[B, S, x_row_stride]` with F32 `cos`/`sin` `[S, D/2]`.
+#[allow(clippy::too_many_arguments)]
+pub fn fused_rmsnorm_rope_split_half_bshd_bf16(
+    x: &Tensor,
+    weight: &Tensor,
+    cos: &Tensor,
+    sin: &Tensor,
+    h: usize,
+    d: usize,
+    x_row_stride: usize,
+    x_col_offset: usize,
+    eps: f32,
+) -> Result<Tensor> {
+    let (b, s, _) = x.dims3()?;
+    if weight.elem_count() != d {
+        return Err(Error::ShapeMismatch(format!(
+            "fused_rmsnorm_rope_split_half_bshd_bf16 weight len {} != D {d}",
+            weight.elem_count()
+        )));
+    }
+    if cos.elem_count() != s * (d / 2) || sin.elem_count() != s * (d / 2) {
+        return Err(Error::ShapeMismatch(format!(
+            "cos/sin must have {} elems for S={s}, D={d}",
+            s * (d / 2)
+        )));
+    }
+    let ctx = require_cuda_contig(x, DType::BF16, "x")?;
+    require_cuda_contig(weight, DType::BF16, "weight")?;
+    require_cuda_contig(cos, DType::F32, "cos")?;
+    require_cuda_contig(sin, DType::F32, "sin")?;
+    require_same_ctx(ctx, weight, "weight")?;
+    require_same_ctx(ctx, cos, "cos")?;
+    require_same_ctx(ctx, sin, "sin")?;
+
+    let out = alloc_uninit(ctx, (b, s, h, d), DType::BF16)?;
+    // SAFETY: All device pointers come from validated contiguous CUDA tensors on `ctx.compute_stream()`.
+    let rc = unsafe {
+        anima_fused_rmsnorm_rope_split_half_bshd_bf16(
+            x.cuda_ptr()?,
+            weight.cuda_ptr()?,
+            cos.cuda_ptr()?,
+            sin.cuda_ptr()?,
+            out.cuda_mut_ptr()?,
+            b as i32,
+            s as i32,
+            h as i32,
+            d as i32,
+            x_row_stride as i32,
+            x_col_offset as i32,
+            eps,
+            ctx.compute_stream(),
+        )
+    };
+    check_rc("anima_fused_rmsnorm_rope_split_half_bshd_bf16", rc)?;
     Ok(out)
 }
 
