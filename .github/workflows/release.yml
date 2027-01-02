@@ -215,7 +215,6 @@ jobs:
         shell: pwsh
         env:
           ANIMA_CUDA_ARCH: ${{ inputs.cuda_arch || 'sm_120' }}
-          CUDARC_CUDA_VERSION: "13040"
           ANIMA_MISANS_FONT: C:\misans-font\MiSansVF.ttf
         run: |
           $ErrorActionPreference = "Stop"

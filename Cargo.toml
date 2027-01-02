@@ -12,17 +12,17 @@ members = [
 ]
 
 [workspace.package]
-version = "0.0.1-alpha13"
+version = "0.0.1-alpha14"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
-anima-tensor = { path = "crates/tensor", version = "0.0.1-alpha13" }
-anima-core = { path = "crates/core", version = "0.0.1-alpha13" }
-anima-cuda-ops = { path = "crates/cuda-ops", version = "0.0.1-alpha13" }
-anima-weights = { path = "crates/weights", version = "0.0.1-alpha13" }
-anima-models = { path = "crates/models", version = "0.0.1-alpha13" }
-anima-graph = { path = "crates/graph", version = "0.0.1-alpha13" }
+anima-tensor = { path = "crates/tensor", version = "0.0.1-alpha14" }
+anima-core = { path = "crates/core", version = "0.0.1-alpha14" }
+anima-cuda-ops = { path = "crates/cuda-ops", version = "0.0.1-alpha14" }
+anima-weights = { path = "crates/weights", version = "0.0.1-alpha14" }
+anima-models = { path = "crates/models", version = "0.0.1-alpha14" }
+anima-graph = { path = "crates/graph", version = "0.0.1-alpha14" }
 
 half = "2"
 safetensors = "0.8"
