@@ -15,7 +15,8 @@ param(
     [string]$StageDir,
 
     [Parameter(Mandatory = $true)]
-    [string]$RuntimeZipOut,
+    [Alias("RuntimeZipOut")]
+    [string]$RuntimeArchiveOut,
 
     [Parameter(Mandatory = $false)]
     [string]$DownloadUrl = "",
@@ -48,13 +49,7 @@ Copy-Item -LiteralPath $LauncherBinaryPath -Destination $destLauncher -Force
 
 $dllPatterns = @(
     "cudart64_*.dll",
-    "cublasLt64_*.dll",
-    "cublas64_*.dll",
-    "curand64_*.dll",
-    "nvrtc64_*.dll",
-    "nvrtc-builtins64_*.dll",
-    "nvJitLink_*.dll",
-    "nvfatbin_*.dll"
+    "cublasLt64_*.dll"
 )
 
 $searchDirs = @(
@@ -91,22 +86,25 @@ try {
         throw "Required CUDA runtime DLL not found (cublasLt64_*.dll) under: $($searchDirs -join ', ')"
     }
 
-    $zipParent = Split-Path -Parent $RuntimeZipOut
-    if (-not [string]::IsNullOrWhiteSpace($zipParent)) {
-        New-Item -ItemType Directory -Force -Path $zipParent | Out-Null
+    $archiveParent = Split-Path -Parent $RuntimeArchiveOut
+    if (-not [string]::IsNullOrWhiteSpace($archiveParent)) {
+        New-Item -ItemType Directory -Force -Path $archiveParent | Out-Null
     }
-    if (Test-Path -LiteralPath $RuntimeZipOut) {
-        Remove-Item -LiteralPath $RuntimeZipOut -Force
+    if (Test-Path -LiteralPath $RuntimeArchiveOut) {
+        Remove-Item -LiteralPath $RuntimeArchiveOut -Force
     }
-    Compress-Archive -Path (Join-Path $tmpRuntimeDir "*.dll") -DestinationPath $RuntimeZipOut -CompressionLevel Optimal
+    & $LauncherBinaryPath --pack-runtime $tmpRuntimeDir $RuntimeArchiveOut
+    if ($LASTEXITCODE -ne 0) {
+        throw "Failed to pack CUDA runtime archive with $LauncherBinaryPath (exit code $LASTEXITCODE)"
+    }
 } finally {
     if (Test-Path -LiteralPath $tmpRuntimeDir) {
         Remove-Item -LiteralPath $tmpRuntimeDir -Recurse -Force
     }
 }
 
-$sha256 = (Get-FileHash -LiteralPath $RuntimeZipOut -Algorithm SHA256).Hash.ToLowerInvariant()
-$archiveName = Split-Path -Leaf $RuntimeZipOut
+$sha256 = (Get-FileHash -LiteralPath $RuntimeArchiveOut -Algorithm SHA256).Hash.ToLowerInvariant()
+$archiveName = Split-Path -Leaf $RuntimeArchiveOut
 $dllArray = @($dllNames)
 
 $manifestObj = [ordered]@{
@@ -141,6 +139,6 @@ Get-ChildItem -LiteralPath $StageDir -File | Sort-Object Name | ForEach-Object {
     Write-Host ("  - {0} ({1} MB)" -f $_.Name, $sizeMb)
 }
 
-$zipSizeMb = [Math]::Round((Get-Item -LiteralPath $RuntimeZipOut).Length / 1MB, 2)
-Write-Host ("Built CUDA runtime archive: {0} ({1} MB, sha256={2})" -f $RuntimeZipOut, $zipSizeMb, $sha256)
+$archiveSizeMb = [Math]::Round((Get-Item -LiteralPath $RuntimeArchiveOut).Length / 1MB, 2)
+Write-Host ("Built CUDA runtime archive: {0} ({1} MB, sha256={2})" -f $RuntimeArchiveOut, $archiveSizeMb, $sha256)
 Write-Host ("Required DLLs ({0}): {1}" -f $dllArray.Count, ($dllArray -join ", "))

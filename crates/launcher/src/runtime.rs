@@ -1,19 +1,19 @@
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use zip::ZipArchive;
 
 pub const MANIFEST_FILENAME: &str = "cuda-runtime.json";
 pub const ALLOWED_DOWNLOAD_PREFIX: &str =
     "https://github.com/zkz098/anima-studio/releases/download/";
 pub const MAX_RUNTIME_ARCHIVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+pub const DEFAULT_ZSTD_LEVEL: i32 = 9;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 const HEADER_TIMEOUT: Duration = Duration::from_secs(60);
@@ -254,28 +254,90 @@ fn safe_dll_basename(entry_name: &str) -> Option<String> {
     if is_dll { Some(base.to_string()) } else { None }
 }
 
-pub fn extract_dlls_from_zip(
-    zip_path: &Path,
+pub fn pack_dlls_to_tar_zst(src_dir: &Path, out_path: &Path, level: i32) -> Result<usize> {
+    if !src_dir.is_dir() {
+        bail!("source directory does not exist: {}", src_dir.display());
+    }
+    let mut dll_entries: Vec<(String, PathBuf)> = Vec::new();
+    for entry in fs::read_dir(src_dir)
+        .with_context(|| format!("failed to read source directory {}", src_dir.display()))?
+    {
+        let entry = entry.context("failed reading directory entry")?;
+        let file_type = entry.file_type().context("failed reading entry metadata")?;
+        if !file_type.is_file() {
+            continue;
+        }
+        let Some(name_str) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if let Some(safe_name) = safe_dll_basename(&name_str) {
+            dll_entries.push((safe_name, entry.path()));
+        }
+    }
+    dll_entries.sort_by_key(|a| a.0.to_ascii_lowercase());
+    if dll_entries.is_empty() {
+        bail!("no .dll files found in {}", src_dir.display());
+    }
+
+    if let Some(parent) = out_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create directory {}", parent.display()))?;
+    }
+
+    let out_file = File::create(out_path)
+        .with_context(|| format!("failed to create archive {}", out_path.display()))?;
+    let mut encoder = zstd::stream::write::Encoder::new(BufWriter::new(out_file), level)
+        .with_context(|| format!("failed to initialize zstd encoder (level {level})"))?;
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get().min(u32::MAX as usize) as u32)
+        .unwrap_or(1);
+    if threads > 1 {
+        let _ = encoder.multithread(threads);
+    }
+
+    let mut builder = tar::Builder::new(encoder);
+    for (name, path) in &dll_entries {
+        builder
+            .append_path_with_name(path, name)
+            .with_context(|| format!("failed adding {name} to tar archive"))?;
+    }
+    let encoder = builder
+        .into_inner()
+        .context("failed finalizing tar archive")?;
+    let mut writer = encoder
+        .finish()
+        .context("failed finalizing zstd compression stream")?;
+    writer.flush().context("failed flushing archive output")?;
+    Ok(dll_entries.len())
+}
+
+pub fn extract_dlls_from_tar_zst(
+    archive_path: &Path,
     dest_dir: &Path,
     required_dlls: &[String],
 ) -> Result<()> {
     fs::create_dir_all(dest_dir)
         .with_context(|| format!("failed to create directory {}", dest_dir.display()))?;
-    let file = File::open(zip_path)
-        .with_context(|| format!("failed to open zip archive {}", zip_path.display()))?;
-    let mut archive = ZipArchive::new(file)
-        .with_context(|| format!("invalid zip archive {}", zip_path.display()))?;
+    let file = File::open(archive_path)
+        .with_context(|| format!("failed to open runtime archive {}", archive_path.display()))?;
+    let decoder = zstd::stream::read::Decoder::new(BufReader::new(file))
+        .with_context(|| format!("invalid zstd stream in {}", archive_path.display()))?;
+    let mut archive = tar::Archive::new(decoder);
 
-    for idx in 0..archive.len() {
-        let mut entry = archive
-            .by_index(idx)
-            .with_context(|| format!("failed reading zip entry #{idx}"))?;
-        if entry.is_dir() {
+    for entry_res in archive
+        .entries()
+        .with_context(|| format!("invalid tar archive {}", archive_path.display()))?
+    {
+        let mut entry = entry_res.context("failed reading tar entry")?;
+        if !entry.header().entry_type().is_file() {
             continue;
         }
-        let Ok(entry_name) = entry.name() else {
+        let Ok(entry_path) = entry.path() else {
             continue;
         };
+        let entry_name = entry_path.to_string_lossy();
         let Some(filename) = safe_dll_basename(&entry_name) else {
             continue;
         };
@@ -376,15 +438,15 @@ pub fn download_and_extract_runtime(
     fs::create_dir_all(parent)
         .with_context(|| format!("failed creating cache parent {}", parent.display()))?;
 
-    let temp_zip = parent.join(format!("{}.zip.part", manifest.cuda_version));
+    let temp_archive = parent.join(format!("{}.tar.zst.part", manifest.cuda_version));
     let staging_dir = parent.join(format!("{}.staging", manifest.cuda_version));
-    let _ = fs::remove_file(&temp_zip);
+    let _ = fs::remove_file(&temp_archive);
     let _ = fs::remove_dir_all(&staging_dir);
 
     let outcome = (|| -> Result<()> {
-        download_to_file(&manifest.download_url, &temp_zip, on_progress)?;
-        verify_file_sha256(&temp_zip, &manifest.sha256)?;
-        extract_dlls_from_zip(&temp_zip, &staging_dir, &manifest.required_dlls)?;
+        download_to_file(&manifest.download_url, &temp_archive, on_progress)?;
+        verify_file_sha256(&temp_archive, &manifest.sha256)?;
+        extract_dlls_from_tar_zst(&temp_archive, &staging_dir, &manifest.required_dlls)?;
         if cache_dir.exists() {
             fs::remove_dir_all(cache_dir)
                 .with_context(|| format!("failed clearing old runtime {}", cache_dir.display()))?;
@@ -399,7 +461,7 @@ pub fn download_and_extract_runtime(
         Ok(())
     })();
 
-    let _ = fs::remove_file(&temp_zip);
+    let _ = fs::remove_file(&temp_archive);
     if outcome.is_err() {
         let _ = fs::remove_dir_all(&staging_dir);
     }
@@ -424,7 +486,6 @@ pub fn build_child_path(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zip::write::SimpleFileOptions;
 
     fn temp_dir(label: &str) -> PathBuf {
         let nanos = std::time::SystemTime::now()
@@ -449,8 +510,8 @@ mod tests {
     fn sample_manifest() -> CudaRuntimeManifest {
         CudaRuntimeManifest {
             cuda_version: "13.5.1".to_string(),
-            archive_name: "AnimaStudio-cuda-runtime-13.5.1-windows-x86_64.zip".to_string(),
-            download_url: "https://github.com/zkz098/anima-studio/releases/download/v0.1.0/AnimaStudio-cuda-runtime-13.5.1-windows-x86_64.zip".to_string(),
+            archive_name: "AnimaStudio-cuda-runtime-13.5.1-windows-x86_64.tar.zst".to_string(),
+            download_url: "https://github.com/zkz098/anima-studio/releases/download/v0.1.0/AnimaStudio-cuda-runtime-13.5.1-windows-x86_64.tar.zst".to_string(),
             sha256: "a".repeat(64),
             required_dlls: vec![
                 "cudart64_13.dll".to_string(),
@@ -588,40 +649,91 @@ mod tests {
     }
 
     #[test]
-    fn extract_dlls_from_zip_filters_safely_and_checks_required() {
-        let root = temp_dir("zip");
-        let zip_path = root.join("rt.zip");
+    fn safe_dll_basename_rejects_traversal_and_non_dlls() {
+        assert_eq!(
+            safe_dll_basename("bin/cudart64_13.dll"),
+            Some("cudart64_13.dll".to_string())
+        );
+        assert_eq!(
+            safe_dll_basename(r"bin\cublasLt64_13.DLL"),
+            Some("cublasLt64_13.DLL".to_string())
+        );
+        assert_eq!(safe_dll_basename("../evil.dll"), None);
+        assert_eq!(safe_dll_basename(r"foo\..\evil.dll"), None);
+        assert_eq!(safe_dll_basename("README.txt"), None);
+        assert_eq!(safe_dll_basename("dir/"), None);
+    }
+
+    #[test]
+    fn pack_and_extract_dlls_tar_zst_roundtrip() {
+        let root = temp_dir("tar_zst_roundtrip");
+        let src = root.join("src");
+        let archive_path = root.join("rt.tar.zst");
+        let dest = root.join("dest");
+        fs::create_dir_all(&src).expect("mkdir src");
+
+        fs::write(src.join("cudart64_13.dll"), b"cudart-payload").expect("write");
+        fs::write(src.join("cublasLt64_13.dll"), b"cublaslt-payload").expect("write");
+        fs::write(src.join("README.txt"), b"ignored").expect("write");
+
+        let count = pack_dlls_to_tar_zst(&src, &archive_path, DEFAULT_ZSTD_LEVEL).expect("pack");
+        assert_eq!(count, 2);
+        assert!(archive_path.is_file());
+
+        let required = vec![
+            "cudart64_13.dll".to_string(),
+            "cublasLt64_13.dll".to_string(),
+        ];
+        extract_dlls_from_tar_zst(&archive_path, &dest, &required).expect("extract");
+        assert_eq!(
+            fs::read(dest.join("cudart64_13.dll")).expect("read"),
+            b"cudart-payload"
+        );
+        assert_eq!(
+            fs::read(dest.join("cublasLt64_13.dll")).expect("read"),
+            b"cublaslt-payload"
+        );
+        assert!(!dest.join("README.txt").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn extract_dlls_from_tar_zst_filters_safely_and_checks_required() {
+        let root = temp_dir("tar_zst");
+        let archive_path = root.join("rt.tar.zst");
         let dest_ok = root.join("out_ok");
         let dest_bad = root.join("out_bad");
 
         {
-            let f = File::create(&zip_path).expect("create zip");
-            let mut w = zip::ZipWriter::new(f);
-            let opts = SimpleFileOptions::default();
-            w.start_file("bin/cudart64_13.dll", opts).expect("start");
-            w.write_all(b"rt").expect("write");
-            w.start_file("bin/cublasLt64_13.dll", opts).expect("start");
-            w.write_all(b"blas").expect("write");
-            w.start_file("../evil.dll", opts).expect("start");
-            w.write_all(b"bad").expect("write");
-            w.start_file("README.txt", opts).expect("start");
-            w.write_all(b"ignored").expect("write");
-            w.finish().expect("finish");
+            let f = File::create(&archive_path).expect("create tar.zst");
+            let enc = zstd::stream::write::Encoder::new(f, 3).expect("encoder");
+            let mut builder = tar::Builder::new(enc);
+            let append_bytes = |b: &mut tar::Builder<_>, path: &str, data: &[u8]| {
+                let mut header = tar::Header::new_gnu();
+                header.set_size(data.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                b.append_data(&mut header, path, data).expect("append");
+            };
+            append_bytes(&mut builder, "bin/cudart64_13.dll", b"rt");
+            append_bytes(&mut builder, "bin/cublasLt64_13.dll", b"blas");
+            append_bytes(&mut builder, "README.txt", b"ignored");
+            let enc = builder.into_inner().expect("into_inner");
+            enc.finish().expect("finish");
         }
 
         let required = vec![
             "cudart64_13.dll".to_string(),
             "cublasLt64_13.dll".to_string(),
         ];
-        extract_dlls_from_zip(&zip_path, &dest_ok, &required).expect("extract ok");
+        extract_dlls_from_tar_zst(&archive_path, &dest_ok, &required).expect("extract ok");
         assert!(dest_ok.join("cudart64_13.dll").is_file());
         assert!(dest_ok.join("cublasLt64_13.dll").is_file());
-        assert!(!dest_ok.join("evil.dll").exists());
         assert!(!dest_ok.join("README.txt").exists());
-        assert!(!root.join("evil.dll").exists());
 
         let missing_req = vec!["missing64_13.dll".to_string()];
-        assert!(extract_dlls_from_zip(&zip_path, &dest_bad, &missing_req).is_err());
+        assert!(extract_dlls_from_tar_zst(&archive_path, &dest_bad, &missing_req).is_err());
 
         let _ = fs::remove_dir_all(&root);
     }

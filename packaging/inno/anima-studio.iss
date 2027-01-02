@@ -249,23 +249,18 @@ begin
   Result := PathCoversAllCudaDlls();
 end;
 
-function EscapePsSingleQuoted(const S: String): String;
-begin
-  Result := S;
-  StringChangeEx(Result, '''', '''''', True);
-end;
-
 procedure DownloadAndInstallCudaRuntime();
 var
-  ZipPath, CacheDir, PsArgs, ActualSha, ExpectedSha: String;
+  ArchivePath, CacheDir, LauncherExe, ExtractArgs, ActualSha, ExpectedSha: String;
   ResultCode: Integer;
 begin
-  ZipPath := ExpandConstant('{tmp}\cuda-runtime.zip');
+  ArchivePath := ExpandConstant('{tmp}\cuda-runtime.tar.zst');
   CacheDir := ExpandConstant('{localappdata}\anima-studio\cuda-runtime\{#CudaVersion}');
+  LauncherExe := ExpandConstant('{app}\anima-studio.exe');
   ExpectedSha := Lowercase(Trim('{#CudaRuntimeSha256}'));
 
   DownloadPage.Clear;
-  DownloadPage.Add('{#CudaRuntimeUrl}', 'cuda-runtime.zip', ExpectedSha);
+  DownloadPage.Add('{#CudaRuntimeUrl}', 'cuda-runtime.tar.zst', ExpectedSha);
   DownloadPage.Show;
   try
     try
@@ -273,7 +268,7 @@ begin
 
       if ExpectedSha <> '' then
       begin
-        ActualSha := Lowercase(GetSHA256OfFile(ZipPath));
+        ActualSha := Lowercase(GetSHA256OfFile(ArchivePath));
         if ActualSha <> ExpectedSha then
         begin
           MsgBox(
@@ -287,10 +282,8 @@ begin
       end;
 
       ForceDirectories(CacheDir);
-      PsArgs := '-NoProfile -ExecutionPolicy Bypass -Command "Expand-Archive -LiteralPath ''' +
-        EscapePsSingleQuoted(ZipPath) + ''' -DestinationPath ''' +
-        EscapePsSingleQuoted(CacheDir) + ''' -Force"';
-      if (not Exec('powershell.exe', PsArgs, '', SW_HIDE, ewWaitUntilTerminated, ResultCode)) or
+      ExtractArgs := '--extract-runtime "' + ArchivePath + '" "' + CacheDir + '" "{#CudaRequiredDlls}"';
+      if (not Exec(LauncherExe, ExtractArgs, '', SW_HIDE, ewWaitUntilTerminated, ResultCode)) or
          (ResultCode <> 0) then
       begin
         MsgBox(
@@ -310,6 +303,7 @@ begin
       );
     end;
   finally
+    DeleteFile(ArchivePath);
     DownloadPage.Hide;
   end;
 end;
@@ -324,10 +318,9 @@ begin
   );
 end;
 
-function NextButtonClick(CurPageID: Integer): Boolean;
+procedure CurStepChanged(CurStep: TSetupStep);
 begin
-  Result := True;
-  if (CurPageID = wpReady) and (not WizardSilent()) and ('{#CudaRuntimeUrl}' <> '') then
+  if (CurStep = ssPostInstall) and (not WizardSilent()) and ('{#CudaRuntimeUrl}' <> '') then
   begin
     if not HasCudaRuntimeAvailable() then
       DownloadAndInstallCudaRuntime();
