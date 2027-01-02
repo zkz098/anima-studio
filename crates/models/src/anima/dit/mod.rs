@@ -1,8 +1,5 @@
-#[cfg(feature = "cuda")]
 pub mod native_adapter;
-#[cfg(feature = "cuda")]
 pub mod native_block;
-#[cfg(feature = "cuda")]
 pub mod native_dit;
 
 use anima_weights::AnimaModelMeta;

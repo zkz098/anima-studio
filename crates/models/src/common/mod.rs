@@ -7,7 +7,6 @@ pub mod schedule;
 
 pub use latent::*;
 pub use metrics::*;
-#[cfg(feature = "cuda")]
 pub use native::NativeUpscaler;
 pub use quant::*;
 pub use qwen3::*;

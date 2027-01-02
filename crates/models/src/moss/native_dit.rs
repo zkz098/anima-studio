@@ -433,11 +433,13 @@ impl NativeMossImageDiT {
         let txt_tok = self.text_embedder.forward(&ctx_bf, &cos_txt, &sin_txt)?;
         let mut hidden = Tensor::cat(&[&img_tok, &txt_tok], 1)?;
 
+        #[cfg(feature = "cuda")]
         let ctx_opt = dev.cuda_context();
         for (i, layer) in self.layers.iter().enumerate() {
             if skip_layers.contains(&i) {
                 continue;
             }
+            #[cfg(feature = "cuda")]
             if i >= self.resident_blocks
                 && let Some(cuda_ctx) = ctx_opt
             {
@@ -445,9 +447,9 @@ impl NativeMossImageDiT {
                 cuda_ctx.copy_commit()?;
                 cuda_ctx.compute_wait_copy()?;
                 hidden = gpu_layer.forward(&hidden, &mods, &cos, &sin)?;
-            } else {
-                hidden = layer.forward(&hidden, &mods, &cos, &sin)?;
+                continue;
             }
+            hidden = layer.forward(&hidden, &mods, &cos, &sin)?;
         }
 
         let img_out = hidden.narrow(1, 0, img_len)?.contiguous()?;

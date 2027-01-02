@@ -4,6 +4,7 @@ use crate::dtype::DType;
 use crate::error::{Error, Result};
 #[cfg(feature = "cuda")]
 use crate::ops::{alloc_cuda_uninit, check_op};
+use crate::ops_cpu_nn;
 #[cfg(feature = "cuda")]
 use crate::ops_linalg::{
     anima_op_groupnorm_nchw_bf16, anima_op_groupnorm_nchw_f32, anima_op_layernorm_bf16,
@@ -48,16 +49,8 @@ impl Linear {
         })
     }
 
-    #[cfg(feature = "cuda")]
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
         x.linear(&self.weight, self.bias.as_ref())
-    }
-
-    #[cfg(not(feature = "cuda"))]
-    pub fn forward(&self, _x: &Tensor) -> Result<Tensor> {
-        Err(Error::Unsupported(
-            "anima-tensor compiled without `cuda` feature".to_string(),
-        ))
     }
 }
 
@@ -92,8 +85,14 @@ impl RmsNorm {
         })
     }
 
-    #[cfg(feature = "cuda")]
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        if !x.device().same_device(&self.weight.device()) {
+            return Err(Error::DeviceMismatch(format!(
+                "RmsNorm device mismatch: {:?} vs {:?}",
+                x.device(),
+                self.weight.device()
+            )));
+        }
         let x_c = x.contiguous()?;
         let w_c = self.weight.contiguous()?;
         let dims = x_c.dims();
@@ -110,50 +109,44 @@ impl RmsNorm {
             )));
         }
         let rows = x_c.elem_count() / d;
-        let ctx = x_c
-            .device()
-            .cuda_context()
-            .cloned()
-            .ok_or_else(|| Error::DeviceMismatch("RmsNorm requires CUDA".to_string()))?;
-        let out = alloc_cuda_uninit(&ctx, x_c.shape().clone(), x_c.dtype())?;
-        // SAFETY: Contiguous CUDA tensors validated for matching shape and dtype.
-        let rc = unsafe {
-            match x_c.dtype() {
-                DType::BF16 => anima_op_rmsnorm_bf16(
-                    x_c.cuda_ptr()?,
-                    w_c.cuda_ptr()?,
-                    out.cuda_mut_ptr()?,
-                    rows as i32,
-                    d as i32,
-                    self.eps,
-                    ctx.compute_stream(),
-                ),
-                DType::F32 => anima_op_rmsnorm_f32(
-                    x_c.cuda_ptr()?,
-                    w_c.cuda_ptr()?,
-                    out.cuda_mut_ptr()?,
-                    rows as i32,
-                    d as i32,
-                    self.eps,
-                    ctx.compute_stream(),
-                ),
-                other => {
-                    return Err(Error::Unsupported(format!(
-                        "RmsNorm unsupported for dtype {}",
-                        other.name()
-                    )));
-                }
+        match x_c.device() {
+            Device::Cpu => ops_cpu_nn::rmsnorm_cpu(&x_c, &w_c, rows, d, self.eps),
+            #[cfg(feature = "cuda")]
+            Device::Cuda(ctx) => {
+                let out = alloc_cuda_uninit(&ctx, x_c.shape().clone(), x_c.dtype())?;
+                // SAFETY: Contiguous CUDA tensors validated for matching shape and dtype.
+                let rc = unsafe {
+                    match x_c.dtype() {
+                        DType::BF16 => anima_op_rmsnorm_bf16(
+                            x_c.cuda_ptr()?,
+                            w_c.cuda_ptr()?,
+                            out.cuda_mut_ptr()?,
+                            rows as i32,
+                            d as i32,
+                            self.eps,
+                            ctx.compute_stream(),
+                        ),
+                        DType::F32 => anima_op_rmsnorm_f32(
+                            x_c.cuda_ptr()?,
+                            w_c.cuda_ptr()?,
+                            out.cuda_mut_ptr()?,
+                            rows as i32,
+                            d as i32,
+                            self.eps,
+                            ctx.compute_stream(),
+                        ),
+                        other => {
+                            return Err(Error::Unsupported(format!(
+                                "RmsNorm unsupported for dtype {}",
+                                other.name()
+                            )));
+                        }
+                    }
+                };
+                check_op("anima_op_rmsnorm", rc)?;
+                Ok(out)
             }
-        };
-        check_op("anima_op_rmsnorm", rc)?;
-        Ok(out)
-    }
-
-    #[cfg(not(feature = "cuda"))]
-    pub fn forward(&self, _x: &Tensor) -> Result<Tensor> {
-        Err(Error::Unsupported(
-            "anima-tensor compiled without `cuda` feature".to_string(),
-        ))
+        }
     }
 }
 
@@ -183,7 +176,6 @@ impl LayerNorm {
         })
     }
 
-    #[cfg(feature = "cuda")]
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
         let x_c = x.contiguous()?;
         let dims = x_c.dims();
@@ -196,60 +188,74 @@ impl LayerNorm {
         let rows = x_c.elem_count() / d;
         let w_c = self.weight.as_ref().map(Tensor::contiguous).transpose()?;
         let b_c = self.bias.as_ref().map(Tensor::contiguous).transpose()?;
-        let wp = match &w_c {
-            Some(t) => t.cuda_ptr()?,
-            None => std::ptr::null(),
-        };
-        let bp = match &b_c {
-            Some(t) => t.cuda_ptr()?,
-            None => std::ptr::null(),
-        };
-        let ctx = x_c
-            .device()
-            .cuda_context()
-            .cloned()
-            .ok_or_else(|| Error::DeviceMismatch("LayerNorm requires CUDA".to_string()))?;
-        let out = alloc_cuda_uninit(&ctx, x_c.shape().clone(), x_c.dtype())?;
-        // SAFETY: Contiguous CUDA tensors validated for matching shape and dtype.
-        let rc = unsafe {
-            match x_c.dtype() {
-                DType::BF16 => anima_op_layernorm_bf16(
-                    x_c.cuda_ptr()?,
-                    wp,
-                    bp,
-                    out.cuda_mut_ptr()?,
-                    rows as i32,
-                    d as i32,
-                    self.eps,
-                    ctx.compute_stream(),
-                ),
-                DType::F32 => anima_op_layernorm_f32(
-                    x_c.cuda_ptr()?,
-                    wp,
-                    bp,
-                    out.cuda_mut_ptr()?,
-                    rows as i32,
-                    d as i32,
-                    self.eps,
-                    ctx.compute_stream(),
-                ),
-                other => {
-                    return Err(Error::Unsupported(format!(
-                        "LayerNorm unsupported for dtype {}",
-                        other.name()
-                    )));
-                }
+        if let Some(w) = &w_c
+            && !x_c.device().same_device(&w.device())
+        {
+            return Err(Error::DeviceMismatch(format!(
+                "LayerNorm weight device mismatch: {:?} vs {:?}",
+                x_c.device(),
+                w.device()
+            )));
+        }
+        if let Some(b) = &b_c
+            && !x_c.device().same_device(&b.device())
+        {
+            return Err(Error::DeviceMismatch(format!(
+                "LayerNorm bias device mismatch: {:?} vs {:?}",
+                x_c.device(),
+                b.device()
+            )));
+        }
+        match x_c.device() {
+            Device::Cpu => {
+                ops_cpu_nn::layernorm_cpu(&x_c, w_c.as_ref(), b_c.as_ref(), rows, d, self.eps)
             }
-        };
-        check_op("anima_op_layernorm", rc)?;
-        Ok(out)
-    }
-
-    #[cfg(not(feature = "cuda"))]
-    pub fn forward(&self, _x: &Tensor) -> Result<Tensor> {
-        Err(Error::Unsupported(
-            "anima-tensor compiled without `cuda` feature".to_string(),
-        ))
+            #[cfg(feature = "cuda")]
+            Device::Cuda(ctx) => {
+                let wp = match &w_c {
+                    Some(t) => t.cuda_ptr()?,
+                    None => std::ptr::null(),
+                };
+                let bp = match &b_c {
+                    Some(t) => t.cuda_ptr()?,
+                    None => std::ptr::null(),
+                };
+                let out = alloc_cuda_uninit(&ctx, x_c.shape().clone(), x_c.dtype())?;
+                // SAFETY: Contiguous CUDA tensors validated for matching shape and dtype.
+                let rc = unsafe {
+                    match x_c.dtype() {
+                        DType::BF16 => anima_op_layernorm_bf16(
+                            x_c.cuda_ptr()?,
+                            wp,
+                            bp,
+                            out.cuda_mut_ptr()?,
+                            rows as i32,
+                            d as i32,
+                            self.eps,
+                            ctx.compute_stream(),
+                        ),
+                        DType::F32 => anima_op_layernorm_f32(
+                            x_c.cuda_ptr()?,
+                            wp,
+                            bp,
+                            out.cuda_mut_ptr()?,
+                            rows as i32,
+                            d as i32,
+                            self.eps,
+                            ctx.compute_stream(),
+                        ),
+                        other => {
+                            return Err(Error::Unsupported(format!(
+                                "LayerNorm unsupported for dtype {}",
+                                other.name()
+                            )));
+                        }
+                    }
+                };
+                check_op("anima_op_layernorm", rc)?;
+                Ok(out)
+            }
+        }
     }
 }
 
@@ -300,7 +306,6 @@ impl GroupNorm {
         })
     }
 
-    #[cfg(feature = "cuda")]
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
         let x_c = x.contiguous()?;
         let (b, c, h, w) = x_c.dims4()?;
@@ -312,64 +317,85 @@ impl GroupNorm {
         }
         let w_c = self.weight.as_ref().map(Tensor::contiguous).transpose()?;
         let b_c = self.bias.as_ref().map(Tensor::contiguous).transpose()?;
-        let wp = match &w_c {
-            Some(t) => t.cuda_ptr()?,
-            None => std::ptr::null(),
-        };
-        let bp = match &b_c {
-            Some(t) => t.cuda_ptr()?,
-            None => std::ptr::null(),
-        };
-        let ctx = x_c
-            .device()
-            .cuda_context()
-            .cloned()
-            .ok_or_else(|| Error::DeviceMismatch("GroupNorm requires CUDA".to_string()))?;
-        let out = alloc_cuda_uninit(&ctx, x_c.shape().clone(), x_c.dtype())?;
-        // SAFETY: Contiguous NCHW CUDA tensors validated for matching shape and dtype.
-        let rc = unsafe {
-            match x_c.dtype() {
-                DType::BF16 => anima_op_groupnorm_nchw_bf16(
-                    x_c.cuda_ptr()?,
-                    wp,
-                    bp,
-                    out.cuda_mut_ptr()?,
-                    b as i32,
-                    c as i32,
-                    (h * w) as i32,
-                    self.groups as i32,
-                    self.eps,
-                    ctx.compute_stream(),
-                ),
-                DType::F32 => anima_op_groupnorm_nchw_f32(
-                    x_c.cuda_ptr()?,
-                    wp,
-                    bp,
-                    out.cuda_mut_ptr()?,
-                    b as i32,
-                    c as i32,
-                    (h * w) as i32,
-                    self.groups as i32,
-                    self.eps,
-                    ctx.compute_stream(),
-                ),
-                other => {
-                    return Err(Error::Unsupported(format!(
-                        "GroupNorm unsupported for dtype {}",
-                        other.name()
-                    )));
-                }
+        if let Some(wt) = &w_c
+            && !x_c.device().same_device(&wt.device())
+        {
+            return Err(Error::DeviceMismatch(format!(
+                "GroupNorm weight device mismatch: {:?} vs {:?}",
+                x_c.device(),
+                wt.device()
+            )));
+        }
+        if let Some(bt) = &b_c
+            && !x_c.device().same_device(&bt.device())
+        {
+            return Err(Error::DeviceMismatch(format!(
+                "GroupNorm bias device mismatch: {:?} vs {:?}",
+                x_c.device(),
+                bt.device()
+            )));
+        }
+        match x_c.device() {
+            Device::Cpu => ops_cpu_nn::groupnorm_nchw_cpu(
+                &x_c,
+                w_c.as_ref(),
+                b_c.as_ref(),
+                b,
+                c,
+                h * w,
+                self.groups,
+                self.eps,
+            ),
+            #[cfg(feature = "cuda")]
+            Device::Cuda(ctx) => {
+                let wp = match &w_c {
+                    Some(t) => t.cuda_ptr()?,
+                    None => std::ptr::null(),
+                };
+                let bp = match &b_c {
+                    Some(t) => t.cuda_ptr()?,
+                    None => std::ptr::null(),
+                };
+                let out = alloc_cuda_uninit(&ctx, x_c.shape().clone(), x_c.dtype())?;
+                // SAFETY: Contiguous NCHW CUDA tensors validated for matching shape and dtype.
+                let rc = unsafe {
+                    match x_c.dtype() {
+                        DType::BF16 => anima_op_groupnorm_nchw_bf16(
+                            x_c.cuda_ptr()?,
+                            wp,
+                            bp,
+                            out.cuda_mut_ptr()?,
+                            b as i32,
+                            c as i32,
+                            (h * w) as i32,
+                            self.groups as i32,
+                            self.eps,
+                            ctx.compute_stream(),
+                        ),
+                        DType::F32 => anima_op_groupnorm_nchw_f32(
+                            x_c.cuda_ptr()?,
+                            wp,
+                            bp,
+                            out.cuda_mut_ptr()?,
+                            b as i32,
+                            c as i32,
+                            (h * w) as i32,
+                            self.groups as i32,
+                            self.eps,
+                            ctx.compute_stream(),
+                        ),
+                        other => {
+                            return Err(Error::Unsupported(format!(
+                                "GroupNorm unsupported for dtype {}",
+                                other.name()
+                            )));
+                        }
+                    }
+                };
+                check_op("anima_op_groupnorm_nchw", rc)?;
+                Ok(out)
             }
-        };
-        check_op("anima_op_groupnorm_nchw", rc)?;
-        Ok(out)
-    }
-
-    #[cfg(not(feature = "cuda"))]
-    pub fn forward(&self, _x: &Tensor) -> Result<Tensor> {
-        Err(Error::Unsupported(
-            "anima-tensor compiled without `cuda` feature".to_string(),
-        ))
+        }
     }
 }
 
@@ -398,15 +424,7 @@ impl Embedding {
         })
     }
 
-    #[cfg(feature = "cuda")]
     pub fn forward(&self, ids: &Tensor) -> Result<Tensor> {
         self.weight.index_select(ids, 0)
-    }
-
-    #[cfg(not(feature = "cuda"))]
-    pub fn forward(&self, _ids: &Tensor) -> Result<Tensor> {
-        Err(Error::Unsupported(
-            "anima-tensor compiled without `cuda` feature".to_string(),
-        ))
     }
 }

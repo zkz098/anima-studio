@@ -1,6 +1,11 @@
-use anima_tensor::{DType, Error, Result, Shape, Tensor};
+#[cfg(feature = "cuda")]
+use anima_tensor::Shape;
+use anima_tensor::{DType, Device, Error, Result, Tensor};
 
-use super::{alloc_uninit, check_rc, require_cuda_contig, require_same_ctx};
+#[cfg(feature = "cuda")]
+use super::{alloc_uninit, check_rc};
+use super::{require_contig, require_dtype, require_same_device};
+#[cfg(feature = "cuda")]
 use crate::cuda_impl::ffi::{
     anima_fused_adaln_layernorm_bf16, anima_fused_adaln_layernorm_packed_bf16,
     anima_fused_modulated_rmsnorm_bf16, anima_fused_residual_gate_bf16,
@@ -25,26 +30,35 @@ pub fn fused_rmsnorm_bf16(x: &Tensor, weight: &Tensor, eps: f32) -> Result<Tenso
             weight.elem_count()
         )));
     }
-    let rows = x.elem_count() / d;
-    let ctx = require_cuda_contig(x, DType::BF16, "x")?;
-    require_cuda_contig(weight, DType::BF16, "weight")?;
-    require_same_ctx(ctx, weight, "weight")?;
+    let dev = x.device();
+    require_dtype(x, DType::BF16, "x")?;
+    require_dtype(weight, DType::BF16, "weight")?;
+    require_contig(x, "x")?;
+    require_contig(weight, "weight")?;
+    require_same_device(&dev, weight, "weight")?;
 
-    let out = alloc_uninit(ctx, x.shape().clone(), DType::BF16)?;
-    // SAFETY: All device pointers come from validated contiguous CUDA tensors on `ctx.compute_stream()`.
-    let rc = unsafe {
-        anima_fused_rmsnorm_bf16(
-            x.cuda_ptr()?,
-            weight.cuda_ptr()?,
-            out.cuda_mut_ptr()?,
-            rows as i32,
-            d as i32,
-            eps,
-            ctx.compute_stream(),
-        )
-    };
-    check_rc("anima_fused_rmsnorm_bf16", rc)?;
-    Ok(out)
+    match dev {
+        Device::Cpu => crate::cpu_ops::norm_gate::fused_rmsnorm_bf16(x, weight, eps),
+        #[cfg(feature = "cuda")]
+        Device::Cuda(ctx) => {
+            let rows = x.elem_count() / d;
+            let out = alloc_uninit(&ctx, x.shape().clone(), DType::BF16)?;
+            // SAFETY: All device pointers come from validated contiguous CUDA tensors on `ctx.compute_stream()`.
+            let rc = unsafe {
+                anima_fused_rmsnorm_bf16(
+                    x.cuda_ptr()?,
+                    weight.cuda_ptr()?,
+                    out.cuda_mut_ptr()?,
+                    rows as i32,
+                    d as i32,
+                    eps,
+                    ctx.compute_stream(),
+                )
+            };
+            check_rc("anima_fused_rmsnorm_bf16", rc)?;
+            Ok(out)
+        }
+    }
 }
 
 /// Fused AdaLN LayerNorm on BF16 `x` with `scale`/`shift` `[G, D]`.
@@ -70,30 +84,40 @@ pub fn fused_adaln_layernorm_bf16(
             scale.dims()
         )));
     }
-    let s = total / (g * d);
-    let ctx = require_cuda_contig(x, DType::BF16, "x")?;
-    require_cuda_contig(scale, DType::BF16, "scale")?;
-    require_cuda_contig(shift, DType::BF16, "shift")?;
-    require_same_ctx(ctx, scale, "scale")?;
-    require_same_ctx(ctx, shift, "shift")?;
+    let dev = x.device();
+    require_dtype(x, DType::BF16, "x")?;
+    require_dtype(scale, DType::BF16, "scale")?;
+    require_dtype(shift, DType::BF16, "shift")?;
+    require_contig(x, "x")?;
+    require_contig(scale, "scale")?;
+    require_contig(shift, "shift")?;
+    require_same_device(&dev, scale, "scale")?;
+    require_same_device(&dev, shift, "shift")?;
 
-    let out = alloc_uninit(ctx, x.shape().clone(), DType::BF16)?;
-    // SAFETY: All device pointers come from validated contiguous CUDA tensors on `ctx.compute_stream()`.
-    let rc = unsafe {
-        anima_fused_adaln_layernorm_bf16(
-            x.cuda_ptr()?,
-            scale.cuda_ptr()?,
-            shift.cuda_ptr()?,
-            out.cuda_mut_ptr()?,
-            g as i32,
-            s as i32,
-            d as i32,
-            eps,
-            ctx.compute_stream(),
-        )
-    };
-    check_rc("anima_fused_adaln_layernorm_bf16", rc)?;
-    Ok(out)
+    match dev {
+        Device::Cpu => crate::cpu_ops::norm_gate::fused_adaln_layernorm_bf16(x, scale, shift, eps),
+        #[cfg(feature = "cuda")]
+        Device::Cuda(ctx) => {
+            let s = total / (g * d);
+            let out = alloc_uninit(&ctx, x.shape().clone(), DType::BF16)?;
+            // SAFETY: All device pointers come from validated contiguous CUDA tensors on `ctx.compute_stream()`.
+            let rc = unsafe {
+                anima_fused_adaln_layernorm_bf16(
+                    x.cuda_ptr()?,
+                    scale.cuda_ptr()?,
+                    shift.cuda_ptr()?,
+                    out.cuda_mut_ptr()?,
+                    g as i32,
+                    s as i32,
+                    d as i32,
+                    eps,
+                    ctx.compute_stream(),
+                )
+            };
+            check_rc("anima_fused_adaln_layernorm_bf16", rc)?;
+            Ok(out)
+        }
+    }
 }
 
 /// Fused `out = x + gate * y` on BF16 tensors with `gate` `[G, D]`.
@@ -108,61 +132,81 @@ pub fn fused_residual_gate_bf16(x: &Tensor, y: &Tensor, gate: &Tensor) -> Result
             gate.dims()
         )));
     }
-    let s = total / (g * d);
-    let ctx = require_cuda_contig(x, DType::BF16, "x")?;
-    require_cuda_contig(y, DType::BF16, "y")?;
-    require_cuda_contig(gate, DType::BF16, "gate")?;
-    require_same_ctx(ctx, y, "y")?;
-    require_same_ctx(ctx, gate, "gate")?;
+    let dev = x.device();
+    require_dtype(x, DType::BF16, "x")?;
+    require_dtype(y, DType::BF16, "y")?;
+    require_dtype(gate, DType::BF16, "gate")?;
+    require_contig(x, "x")?;
+    require_contig(y, "y")?;
+    require_contig(gate, "gate")?;
+    require_same_device(&dev, y, "y")?;
+    require_same_device(&dev, gate, "gate")?;
 
-    let out = alloc_uninit(ctx, x.shape().clone(), DType::BF16)?;
-    // SAFETY: All device pointers come from validated contiguous CUDA tensors on `ctx.compute_stream()`.
-    let rc = unsafe {
-        anima_fused_residual_gate_bf16(
-            x.cuda_ptr()?,
-            y.cuda_ptr()?,
-            gate.cuda_ptr()?,
-            out.cuda_mut_ptr()?,
-            g as i32,
-            s as i32,
-            d as i32,
-            ctx.compute_stream(),
-        )
-    };
-    check_rc("anima_fused_residual_gate_bf16", rc)?;
-    Ok(out)
+    match dev {
+        Device::Cpu => crate::cpu_ops::norm_gate::fused_residual_gate_bf16(x, y, gate),
+        #[cfg(feature = "cuda")]
+        Device::Cuda(ctx) => {
+            let s = total / (g * d);
+            let out = alloc_uninit(&ctx, x.shape().clone(), DType::BF16)?;
+            // SAFETY: All device pointers come from validated contiguous CUDA tensors on `ctx.compute_stream()`.
+            let rc = unsafe {
+                anima_fused_residual_gate_bf16(
+                    x.cuda_ptr()?,
+                    y.cuda_ptr()?,
+                    gate.cuda_ptr()?,
+                    out.cuda_mut_ptr()?,
+                    g as i32,
+                    s as i32,
+                    d as i32,
+                    ctx.compute_stream(),
+                )
+            };
+            check_rc("anima_fused_residual_gate_bf16", rc)?;
+            Ok(out)
+        }
+    }
 }
 
-/// Fused 3D RoPE on BF16 BSHD `[B, S, H, D]` with F32 `cos`/`sin`.
+/// Fused 3D RoPE on BF16 BSHD `[B, S, H, D]` with BF16 `cos`/`sin`.
 pub fn fused_rope_3d_bshd_bf16(x: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
-    let (b, s, h, d) = x.dims4()?;
-    let ctx = require_cuda_contig(x, DType::BF16, "x")?;
-    require_cuda_contig(cos, DType::F32, "cos")?;
-    require_cuda_contig(sin, DType::F32, "sin")?;
-    require_same_ctx(ctx, cos, "cos")?;
-    require_same_ctx(ctx, sin, "sin")?;
+    let (_b, _s, _h, _d) = x.dims4()?;
+    let dev = x.device();
+    require_dtype(x, DType::BF16, "x")?;
+    require_dtype(cos, DType::BF16, "cos")?;
+    require_dtype(sin, DType::BF16, "sin")?;
+    require_contig(x, "x")?;
+    require_contig(cos, "cos")?;
+    require_contig(sin, "sin")?;
+    require_same_device(&dev, cos, "cos")?;
+    require_same_device(&dev, sin, "sin")?;
 
-    let out = alloc_uninit(ctx, (b, s, h, d), DType::BF16)?;
-    // SAFETY: All device pointers come from validated contiguous CUDA tensors on `ctx.compute_stream()`.
-    let rc = unsafe {
-        anima_fused_rope_3d_bshd_bf16(
-            x.cuda_ptr()?,
-            cos.cuda_ptr()?,
-            sin.cuda_ptr()?,
-            out.cuda_mut_ptr()?,
-            b as i32,
-            s as i32,
-            h as i32,
-            d as i32,
-            ctx.compute_stream(),
-        )
-    };
-    check_rc("anima_fused_rope_3d_bshd_bf16", rc)?;
-    Ok(out)
+    match dev {
+        Device::Cpu => crate::cpu_ops::norm_gate::fused_rope_3d_bshd_bf16(x, cos, sin),
+        #[cfg(feature = "cuda")]
+        Device::Cuda(ctx) => {
+            let (b, s, h, d) = x.dims4()?;
+            let out = alloc_uninit(&ctx, (b, s, h, d), DType::BF16)?;
+            // SAFETY: All device pointers come from validated contiguous CUDA tensors on `ctx.compute_stream()`.
+            let rc = unsafe {
+                anima_fused_rope_3d_bshd_bf16(
+                    x.cuda_ptr()?,
+                    cos.cuda_ptr()?,
+                    sin.cuda_ptr()?,
+                    out.cuda_mut_ptr()?,
+                    b as i32,
+                    s as i32,
+                    h as i32,
+                    d as i32,
+                    ctx.compute_stream(),
+                )
+            };
+            check_rc("anima_fused_rope_3d_bshd_bf16", rc)?;
+            Ok(out)
+        }
+    }
 }
 
-/// Fused MOSS modulated RMSNorm: `rms_norm(x, weight, eps) * (1 + scale) + shift`
-/// (with optional `scale` and `shift` pointers matching `moss_api::fused_modulated_rmsnorm_bf16`).
+/// Fused MOSS modulated RMSNorm: `rms_norm(x, weight, eps) * (1 + scale) + shift`.
 pub fn fused_modulated_rmsnorm_bf16(
     x: &Tensor,
     weight: &Tensor,
@@ -170,7 +214,7 @@ pub fn fused_modulated_rmsnorm_bf16(
     shift: Option<&Tensor>,
     eps: f32,
 ) -> Result<Tensor> {
-    let (b, s, d) = x.dims3()?;
+    let (_b, _s, d) = x.dims3()?;
     if weight.elem_count() != d {
         return Err(Error::ShapeMismatch(format!(
             "fused_modulated_rmsnorm_bf16 weight len {} != D {d}",
@@ -182,42 +226,58 @@ pub fn fused_modulated_rmsnorm_bf16(
             "fused_modulated_rmsnorm_bf16 requires scale when shift is provided".to_string(),
         ));
     }
-    let ctx = require_cuda_contig(x, DType::BF16, "x")?;
-    require_cuda_contig(weight, DType::BF16, "weight")?;
-    require_same_ctx(ctx, weight, "weight")?;
-    let sc_ptr = if let Some(sc) = scale {
-        require_cuda_contig(sc, DType::BF16, "scale")?;
-        require_same_ctx(ctx, sc, "scale")?;
-        sc.cuda_ptr()?
-    } else {
-        std::ptr::null()
-    };
-    let sh_ptr = if let Some(sh) = shift {
-        require_cuda_contig(sh, DType::BF16, "shift")?;
-        require_same_ctx(ctx, sh, "shift")?;
-        sh.cuda_ptr()?
-    } else {
-        std::ptr::null()
-    };
+    let dev = x.device();
+    require_dtype(x, DType::BF16, "x")?;
+    require_dtype(weight, DType::BF16, "weight")?;
+    require_contig(x, "x")?;
+    require_contig(weight, "weight")?;
+    require_same_device(&dev, weight, "weight")?;
+    if let Some(sc) = scale {
+        require_dtype(sc, DType::BF16, "scale")?;
+        require_contig(sc, "scale")?;
+        require_same_device(&dev, sc, "scale")?;
+    }
+    if let Some(sh) = shift {
+        require_dtype(sh, DType::BF16, "shift")?;
+        require_contig(sh, "shift")?;
+        require_same_device(&dev, sh, "shift")?;
+    }
 
-    let out = alloc_uninit(ctx, (b, s, d), DType::BF16)?;
-    // SAFETY: All device pointers come from validated contiguous CUDA tensors on `ctx.compute_stream()`.
-    let rc = unsafe {
-        anima_fused_modulated_rmsnorm_bf16(
-            x.cuda_ptr()?,
-            weight.cuda_ptr()?,
-            sc_ptr,
-            sh_ptr,
-            out.cuda_mut_ptr()?,
-            b as i32,
-            s as i32,
-            d as i32,
-            eps,
-            ctx.compute_stream(),
-        )
-    };
-    check_rc("anima_fused_modulated_rmsnorm_bf16", rc)?;
-    Ok(out)
+    match dev {
+        Device::Cpu => {
+            crate::cpu_ops::norm_gate::fused_modulated_rmsnorm_bf16(x, weight, scale, shift, eps)
+        }
+        #[cfg(feature = "cuda")]
+        Device::Cuda(ctx) => {
+            let (b, s, d) = x.dims3()?;
+            let sc_ptr = match scale {
+                Some(sc) => sc.cuda_ptr()?,
+                None => std::ptr::null(),
+            };
+            let sh_ptr = match shift {
+                Some(sh) => sh.cuda_ptr()?,
+                None => std::ptr::null(),
+            };
+            let out = alloc_uninit(&ctx, (b, s, d), DType::BF16)?;
+            // SAFETY: All device pointers come from validated contiguous CUDA tensors on `ctx.compute_stream()`.
+            let rc = unsafe {
+                anima_fused_modulated_rmsnorm_bf16(
+                    x.cuda_ptr()?,
+                    weight.cuda_ptr()?,
+                    sc_ptr,
+                    sh_ptr,
+                    out.cuda_mut_ptr()?,
+                    b as i32,
+                    s as i32,
+                    d as i32,
+                    eps,
+                    ctx.compute_stream(),
+                )
+            };
+            check_rc("anima_fused_modulated_rmsnorm_bf16", rc)?;
+            Ok(out)
+        }
+    }
 }
 
 /// Fused RMSNorm + split-half RoPE on BF16 `[B, S, x_row_stride]` with F32 `cos`/`sin` `[S, D/2]`.
@@ -233,7 +293,7 @@ pub fn fused_rmsnorm_rope_split_half_bshd_bf16(
     x_col_offset: usize,
     eps: f32,
 ) -> Result<Tensor> {
-    let (b, s, _) = x.dims3()?;
+    let (_b, s, _) = x.dims3()?;
     if weight.elem_count() != d {
         return Err(Error::ShapeMismatch(format!(
             "fused_rmsnorm_rope_split_half_bshd_bf16 weight len {} != D {d}",
@@ -246,35 +306,57 @@ pub fn fused_rmsnorm_rope_split_half_bshd_bf16(
             s * (d / 2)
         )));
     }
-    let ctx = require_cuda_contig(x, DType::BF16, "x")?;
-    require_cuda_contig(weight, DType::BF16, "weight")?;
-    require_cuda_contig(cos, DType::F32, "cos")?;
-    require_cuda_contig(sin, DType::F32, "sin")?;
-    require_same_ctx(ctx, weight, "weight")?;
-    require_same_ctx(ctx, cos, "cos")?;
-    require_same_ctx(ctx, sin, "sin")?;
+    let dev = x.device();
+    require_dtype(x, DType::BF16, "x")?;
+    require_dtype(weight, DType::BF16, "weight")?;
+    require_dtype(cos, DType::F32, "cos")?;
+    require_dtype(sin, DType::F32, "sin")?;
+    require_contig(x, "x")?;
+    require_contig(weight, "weight")?;
+    require_contig(cos, "cos")?;
+    require_contig(sin, "sin")?;
+    require_same_device(&dev, weight, "weight")?;
+    require_same_device(&dev, cos, "cos")?;
+    require_same_device(&dev, sin, "sin")?;
 
-    let out = alloc_uninit(ctx, (b, s, h, d), DType::BF16)?;
-    // SAFETY: All device pointers come from validated contiguous CUDA tensors on `ctx.compute_stream()`.
-    let rc = unsafe {
-        anima_fused_rmsnorm_rope_split_half_bshd_bf16(
-            x.cuda_ptr()?,
-            weight.cuda_ptr()?,
-            cos.cuda_ptr()?,
-            sin.cuda_ptr()?,
-            out.cuda_mut_ptr()?,
-            b as i32,
-            s as i32,
-            h as i32,
-            d as i32,
-            x_row_stride as i32,
-            x_col_offset as i32,
+    match dev {
+        Device::Cpu => crate::cpu_ops::norm_gate::fused_rmsnorm_rope_split_half_bshd_bf16(
+            x,
+            weight,
+            cos,
+            sin,
+            h,
+            d,
+            x_row_stride,
+            x_col_offset,
             eps,
-            ctx.compute_stream(),
-        )
-    };
-    check_rc("anima_fused_rmsnorm_rope_split_half_bshd_bf16", rc)?;
-    Ok(out)
+        ),
+        #[cfg(feature = "cuda")]
+        Device::Cuda(ctx) => {
+            let (b, s, _) = x.dims3()?;
+            let out = alloc_uninit(&ctx, (b, s, h, d), DType::BF16)?;
+            // SAFETY: All device pointers come from validated contiguous CUDA tensors on `ctx.compute_stream()`.
+            let rc = unsafe {
+                anima_fused_rmsnorm_rope_split_half_bshd_bf16(
+                    x.cuda_ptr()?,
+                    weight.cuda_ptr()?,
+                    cos.cuda_ptr()?,
+                    sin.cuda_ptr()?,
+                    out.cuda_mut_ptr()?,
+                    b as i32,
+                    s as i32,
+                    h as i32,
+                    d as i32,
+                    x_row_stride as i32,
+                    x_col_offset as i32,
+                    eps,
+                    ctx.compute_stream(),
+                )
+            };
+            check_rc("anima_fused_rmsnorm_rope_split_half_bshd_bf16", rc)?;
+            Ok(out)
+        }
+    }
 }
 
 /// Fused MOSS SiTU activation on packed BF16 `[..., 2 * ffn_dim]` -> `[..., ffn_dim]`.
@@ -285,25 +367,32 @@ pub fn fused_situ_bf16(up_gate: &Tensor) -> Result<Tensor> {
             "fused_situ_bf16 expects even last dim, got {dims:?}"
         )));
     }
-    let ffn_dim = dims[dims.len() - 1] / 2;
-    let rows: usize = dims[..dims.len() - 1].iter().product();
-    let ctx = require_cuda_contig(up_gate, DType::BF16, "up_gate")?;
-    let mut out_dims = dims.to_vec();
-    let last = out_dims.len() - 1;
-    out_dims[last] = ffn_dim;
-    let out = alloc_uninit(ctx, Shape::from_dims(&out_dims), DType::BF16)?;
-    // SAFETY: All device pointers come from validated contiguous CUDA tensors on `ctx.compute_stream()`.
-    let rc = unsafe {
-        anima_fused_situ_bf16(
-            up_gate.cuda_ptr()?,
-            out.cuda_mut_ptr()?,
-            rows as i32,
-            ffn_dim as i32,
-            ctx.compute_stream(),
-        )
-    };
-    check_rc("anima_fused_situ_bf16", rc)?;
-    Ok(out)
+    require_dtype(up_gate, DType::BF16, "up_gate")?;
+    require_contig(up_gate, "up_gate")?;
+    match up_gate.device() {
+        Device::Cpu => crate::cpu_ops::norm_gate::fused_situ_bf16(up_gate),
+        #[cfg(feature = "cuda")]
+        Device::Cuda(ctx) => {
+            let ffn_dim = dims[dims.len() - 1] / 2;
+            let rows: usize = dims[..dims.len() - 1].iter().product();
+            let mut out_dims = dims.to_vec();
+            let last = out_dims.len() - 1;
+            out_dims[last] = ffn_dim;
+            let out = alloc_uninit(&ctx, Shape::from_dims(&out_dims), DType::BF16)?;
+            // SAFETY: All device pointers come from validated contiguous CUDA tensors on `ctx.compute_stream()`.
+            let rc = unsafe {
+                anima_fused_situ_bf16(
+                    up_gate.cuda_ptr()?,
+                    out.cuda_mut_ptr()?,
+                    rows as i32,
+                    ffn_dim as i32,
+                    ctx.compute_stream(),
+                )
+            };
+            check_rc("anima_fused_situ_bf16", rc)?;
+            Ok(out)
+        }
+    }
 }
 
 /// Fused MOSS residual gate: `out = x + gate * y` on BF16 `[B, S, D]`.
@@ -316,28 +405,39 @@ pub fn moss_residual_gate_bf16(x: &Tensor, y: &Tensor, gate: &Tensor) -> Result<
             y.dims()
         )));
     }
-    let ctx = require_cuda_contig(x, DType::BF16, "x")?;
-    require_cuda_contig(y, DType::BF16, "y")?;
-    require_cuda_contig(gate, DType::BF16, "gate")?;
-    require_same_ctx(ctx, y, "y")?;
-    require_same_ctx(ctx, gate, "gate")?;
+    let dev = x.device();
+    require_dtype(x, DType::BF16, "x")?;
+    require_dtype(y, DType::BF16, "y")?;
+    require_dtype(gate, DType::BF16, "gate")?;
+    require_contig(x, "x")?;
+    require_contig(y, "y")?;
+    require_contig(gate, "gate")?;
+    require_same_device(&dev, y, "y")?;
+    require_same_device(&dev, gate, "gate")?;
 
-    let out = alloc_uninit(ctx, (b, s, d), DType::BF16)?;
-    // SAFETY: All device pointers come from validated contiguous CUDA tensors on `ctx.compute_stream()`.
-    let rc = unsafe {
-        anima_moss_residual_gate_bf16(
-            x.cuda_ptr()?,
-            y.cuda_ptr()?,
-            gate.cuda_ptr()?,
-            out.cuda_mut_ptr()?,
-            b as i32,
-            s as i32,
-            d as i32,
-            ctx.compute_stream(),
-        )
-    };
-    check_rc("anima_moss_residual_gate_bf16", rc)?;
-    Ok(out)
+    match dev {
+        Device::Cpu => crate::cpu_ops::norm_gate::moss_residual_gate_bf16(x, y, gate),
+        #[cfg(feature = "cuda")]
+        Device::Cuda(ctx) => {
+            let (b, s, d) = x.dims3()?;
+            let out = alloc_uninit(&ctx, (b, s, d), DType::BF16)?;
+            // SAFETY: All device pointers come from validated contiguous CUDA tensors on `ctx.compute_stream()`.
+            let rc = unsafe {
+                anima_moss_residual_gate_bf16(
+                    x.cuda_ptr()?,
+                    y.cuda_ptr()?,
+                    gate.cuda_ptr()?,
+                    out.cuda_mut_ptr()?,
+                    b as i32,
+                    s as i32,
+                    d as i32,
+                    ctx.compute_stream(),
+                )
+            };
+            check_rc("anima_moss_residual_gate_bf16", rc)?;
+            Ok(out)
+        }
+    }
 }
 
 /// Fused packed AdaLN LayerNorm on BF16 `x` `[..., D]` with `mod_sum` `[G, mod_stride >= 2*D]`.
@@ -358,30 +458,39 @@ pub fn fused_adaln_layernorm_packed_bf16(x: &Tensor, mod_sum: &Tensor, eps: f32)
             mod_sum.dims()
         )));
     }
-    let s = total / (g * d);
-    let ctx = require_cuda_contig(x, DType::BF16, "x")?;
-    require_cuda_contig(mod_sum, DType::BF16, "mod_sum")?;
-    require_same_ctx(ctx, mod_sum, "mod_sum")?;
+    let dev = x.device();
+    require_dtype(x, DType::BF16, "x")?;
+    require_dtype(mod_sum, DType::BF16, "mod_sum")?;
+    require_contig(x, "x")?;
+    require_contig(mod_sum, "mod_sum")?;
+    require_same_device(&dev, mod_sum, "mod_sum")?;
 
-    let out = alloc_uninit(ctx, x.shape().clone(), DType::BF16)?;
-    let rc = {
-        // SAFETY: All device pointers come from validated contiguous CUDA tensors on `ctx.compute_stream()`.
-        unsafe {
-            anima_fused_adaln_layernorm_packed_bf16(
-                x.cuda_ptr()?,
-                mod_sum.cuda_ptr()?,
-                out.cuda_mut_ptr()?,
-                g as i32,
-                s as i32,
-                d as i32,
-                mod_stride as i32,
-                eps,
-                ctx.compute_stream(),
-            )
+    match dev {
+        Device::Cpu => {
+            crate::cpu_ops::norm_gate::fused_adaln_layernorm_packed_bf16(x, mod_sum, eps)
         }
-    };
-    check_rc("anima_fused_adaln_layernorm_packed_bf16", rc)?;
-    Ok(out)
+        #[cfg(feature = "cuda")]
+        Device::Cuda(ctx) => {
+            let s = total / (g * d);
+            let out = alloc_uninit(&ctx, x.shape().clone(), DType::BF16)?;
+            // SAFETY: All device pointers come from validated contiguous CUDA tensors on `ctx.compute_stream()`.
+            let rc = unsafe {
+                anima_fused_adaln_layernorm_packed_bf16(
+                    x.cuda_ptr()?,
+                    mod_sum.cuda_ptr()?,
+                    out.cuda_mut_ptr()?,
+                    g as i32,
+                    s as i32,
+                    d as i32,
+                    mod_stride as i32,
+                    eps,
+                    ctx.compute_stream(),
+                )
+            };
+            check_rc("anima_fused_adaln_layernorm_packed_bf16", rc)?;
+            Ok(out)
+        }
+    }
 }
 
 /// Fused packed residual gate `out = x + gate * y` on BF16 tensors with `mod_sum` `[G, mod_stride >= 3*D]`.
@@ -408,32 +517,40 @@ pub fn fused_residual_gate_packed_bf16(x: &Tensor, y: &Tensor, mod_sum: &Tensor)
             mod_sum.dims()
         )));
     }
-    let s = total / (g * d);
-    let ctx = require_cuda_contig(x, DType::BF16, "x")?;
-    require_cuda_contig(y, DType::BF16, "y")?;
-    require_cuda_contig(mod_sum, DType::BF16, "mod_sum")?;
-    require_same_ctx(ctx, y, "y")?;
-    require_same_ctx(ctx, mod_sum, "mod_sum")?;
+    let dev = x.device();
+    require_dtype(x, DType::BF16, "x")?;
+    require_dtype(y, DType::BF16, "y")?;
+    require_dtype(mod_sum, DType::BF16, "mod_sum")?;
+    require_contig(x, "x")?;
+    require_contig(y, "y")?;
+    require_contig(mod_sum, "mod_sum")?;
+    require_same_device(&dev, y, "y")?;
+    require_same_device(&dev, mod_sum, "mod_sum")?;
 
-    let out = alloc_uninit(ctx, x.shape().clone(), DType::BF16)?;
-    let rc = {
-        // SAFETY: All device pointers come from validated contiguous CUDA tensors on `ctx.compute_stream()`.
-        unsafe {
-            anima_fused_residual_gate_packed_bf16(
-                x.cuda_ptr()?,
-                y.cuda_ptr()?,
-                mod_sum.cuda_ptr()?,
-                out.cuda_mut_ptr()?,
-                g as i32,
-                s as i32,
-                d as i32,
-                mod_stride as i32,
-                ctx.compute_stream(),
-            )
+    match dev {
+        Device::Cpu => crate::cpu_ops::norm_gate::fused_residual_gate_packed_bf16(x, y, mod_sum),
+        #[cfg(feature = "cuda")]
+        Device::Cuda(ctx) => {
+            let s = total / (g * d);
+            let out = alloc_uninit(&ctx, x.shape().clone(), DType::BF16)?;
+            // SAFETY: All device pointers come from validated contiguous CUDA tensors on `ctx.compute_stream()`.
+            let rc = unsafe {
+                anima_fused_residual_gate_packed_bf16(
+                    x.cuda_ptr()?,
+                    y.cuda_ptr()?,
+                    mod_sum.cuda_ptr()?,
+                    out.cuda_mut_ptr()?,
+                    g as i32,
+                    s as i32,
+                    d as i32,
+                    mod_stride as i32,
+                    ctx.compute_stream(),
+                )
+            };
+            check_rc("anima_fused_residual_gate_packed_bf16", rc)?;
+            Ok(out)
         }
-    };
-    check_rc("anima_fused_residual_gate_packed_bf16", rc)?;
-    Ok(out)
+    }
 }
 
 /// Fused packed residual gate + next AdaLN LayerNorm on BF16 tensors.
@@ -470,39 +587,50 @@ pub fn residual_gate_adaln_layernorm_packed_bf16(
             mod_next.dims()
         )));
     }
-    let s = total / (g * d);
-    let ctx = require_cuda_contig(x, DType::BF16, "x")?;
-    require_cuda_contig(y, DType::BF16, "y")?;
-    require_cuda_contig(mod_prev, DType::BF16, "mod_prev")?;
-    require_cuda_contig(mod_next, DType::BF16, "mod_next")?;
-    require_same_ctx(ctx, y, "y")?;
-    require_same_ctx(ctx, mod_prev, "mod_prev")?;
-    require_same_ctx(ctx, mod_next, "mod_next")?;
+    let dev = x.device();
+    require_dtype(x, DType::BF16, "x")?;
+    require_dtype(y, DType::BF16, "y")?;
+    require_dtype(mod_prev, DType::BF16, "mod_prev")?;
+    require_dtype(mod_next, DType::BF16, "mod_next")?;
+    require_contig(x, "x")?;
+    require_contig(y, "y")?;
+    require_contig(mod_prev, "mod_prev")?;
+    require_contig(mod_next, "mod_next")?;
+    require_same_device(&dev, y, "y")?;
+    require_same_device(&dev, mod_prev, "mod_prev")?;
+    require_same_device(&dev, mod_next, "mod_next")?;
 
-    let out_x = alloc_uninit(ctx, x.shape().clone(), DType::BF16)?;
-    let out_norm = alloc_uninit(ctx, x.shape().clone(), DType::BF16)?;
-    let rc = {
-        // SAFETY: All device pointers come from validated contiguous CUDA tensors on `ctx.compute_stream()`.
-        unsafe {
-            anima_residual_gate_adaln_layernorm_packed_bf16(
-                x.cuda_ptr()?,
-                y.cuda_ptr()?,
-                mod_prev.cuda_ptr()?,
-                mod_next.cuda_ptr()?,
-                out_x.cuda_mut_ptr()?,
-                out_norm.cuda_mut_ptr()?,
-                g as i32,
-                s as i32,
-                d as i32,
-                mod_prev_stride as i32,
-                mod_next_stride as i32,
-                eps,
-                ctx.compute_stream(),
-            )
+    match dev {
+        Device::Cpu => crate::cpu_ops::norm_gate::residual_gate_adaln_layernorm_packed_bf16(
+            x, y, mod_prev, mod_next, eps,
+        ),
+        #[cfg(feature = "cuda")]
+        Device::Cuda(ctx) => {
+            let s = total / (g * d);
+            let out_x = alloc_uninit(&ctx, x.shape().clone(), DType::BF16)?;
+            let out_norm = alloc_uninit(&ctx, x.shape().clone(), DType::BF16)?;
+            // SAFETY: All device pointers come from validated contiguous CUDA tensors on `ctx.compute_stream()`.
+            let rc = unsafe {
+                anima_residual_gate_adaln_layernorm_packed_bf16(
+                    x.cuda_ptr()?,
+                    y.cuda_ptr()?,
+                    mod_prev.cuda_ptr()?,
+                    mod_next.cuda_ptr()?,
+                    out_x.cuda_mut_ptr()?,
+                    out_norm.cuda_mut_ptr()?,
+                    g as i32,
+                    s as i32,
+                    d as i32,
+                    mod_prev_stride as i32,
+                    mod_next_stride as i32,
+                    eps,
+                    ctx.compute_stream(),
+                )
+            };
+            check_rc("anima_residual_gate_adaln_layernorm_packed_bf16", rc)?;
+            Ok((out_x, out_norm))
         }
-    };
-    check_rc("anima_residual_gate_adaln_layernorm_packed_bf16", rc)?;
-    Ok((out_x, out_norm))
+    }
 }
 
 /// Fused RMSNorm + 3D RoPE on BF16 `[B, S, x_row_stride]` with BF16 `cos`/`sin` (`S * D` elements).
@@ -524,7 +652,7 @@ pub fn fused_rmsnorm_rope_3d_bshd_bf16(
             "fused_rmsnorm_rope_3d_bshd_bf16 expects rank >= 2, got {x_dims:?}"
         )));
     }
-    let (b, s) = (x_dims[0], x_dims[1]);
+    let (_b, s) = (x_dims[0], x_dims[1]);
     if weight.elem_count() != d {
         return Err(Error::ShapeMismatch(format!(
             "fused_rmsnorm_rope_3d_bshd_bf16 weight len {} != D {d}",
@@ -537,35 +665,55 @@ pub fn fused_rmsnorm_rope_3d_bshd_bf16(
             s * d
         )));
     }
-    let ctx = require_cuda_contig(x, DType::BF16, "x")?;
-    require_cuda_contig(weight, DType::BF16, "weight")?;
-    require_cuda_contig(cos, DType::BF16, "cos")?;
-    require_cuda_contig(sin, DType::BF16, "sin")?;
-    require_same_ctx(ctx, weight, "weight")?;
-    require_same_ctx(ctx, cos, "cos")?;
-    require_same_ctx(ctx, sin, "sin")?;
+    let dev = x.device();
+    require_dtype(x, DType::BF16, "x")?;
+    require_dtype(weight, DType::BF16, "weight")?;
+    require_dtype(cos, DType::BF16, "cos")?;
+    require_dtype(sin, DType::BF16, "sin")?;
+    require_contig(x, "x")?;
+    require_contig(weight, "weight")?;
+    require_contig(cos, "cos")?;
+    require_contig(sin, "sin")?;
+    require_same_device(&dev, weight, "weight")?;
+    require_same_device(&dev, cos, "cos")?;
+    require_same_device(&dev, sin, "sin")?;
 
-    let out = alloc_uninit(ctx, (b, s, h, d), DType::BF16)?;
-    let rc = {
-        // SAFETY: All device pointers come from validated contiguous CUDA tensors on `ctx.compute_stream()`.
-        unsafe {
-            anima_fused_rmsnorm_rope_3d_bshd_bf16(
-                x.cuda_ptr()?,
-                weight.cuda_ptr()?,
-                cos.cuda_ptr()?,
-                sin.cuda_ptr()?,
-                out.cuda_mut_ptr()?,
-                b as i32,
-                s as i32,
-                h as i32,
-                d as i32,
-                x_row_stride as i32,
-                x_col_offset as i32,
-                eps,
-                ctx.compute_stream(),
-            )
+    match dev {
+        Device::Cpu => crate::cpu_ops::norm_gate::fused_rmsnorm_rope_3d_bshd_bf16(
+            x,
+            weight,
+            cos,
+            sin,
+            h,
+            d,
+            x_row_stride,
+            x_col_offset,
+            eps,
+        ),
+        #[cfg(feature = "cuda")]
+        Device::Cuda(ctx) => {
+            let (b, s) = (x_dims[0], x_dims[1]);
+            let out = alloc_uninit(&ctx, (b, s, h, d), DType::BF16)?;
+            // SAFETY: All device pointers come from validated contiguous CUDA tensors on `ctx.compute_stream()`.
+            let rc = unsafe {
+                anima_fused_rmsnorm_rope_3d_bshd_bf16(
+                    x.cuda_ptr()?,
+                    weight.cuda_ptr()?,
+                    cos.cuda_ptr()?,
+                    sin.cuda_ptr()?,
+                    out.cuda_mut_ptr()?,
+                    b as i32,
+                    s as i32,
+                    h as i32,
+                    d as i32,
+                    x_row_stride as i32,
+                    x_col_offset as i32,
+                    eps,
+                    ctx.compute_stream(),
+                )
+            };
+            check_rc("anima_fused_rmsnorm_rope_3d_bshd_bf16", rc)?;
+            Ok(out)
         }
-    };
-    check_rc("anima_fused_rmsnorm_rope_3d_bshd_bf16", rc)?;
-    Ok(out)
+    }
 }

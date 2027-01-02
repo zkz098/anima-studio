@@ -386,7 +386,7 @@ impl super::ModelPool {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "cuda"))]
 mod tests {
     use anima_models::common::SchedulerKind;
     use anima_models::common::native::{

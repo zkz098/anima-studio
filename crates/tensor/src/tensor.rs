@@ -45,7 +45,7 @@ impl Tensor {
         let layout = Layout::contiguous(shape);
         match device {
             Device::Cpu => Ok(Self {
-                storage: Storage::Cpu(Arc::new(CpuBuffer::Owned(vec![0u8; nbytes]))),
+                storage: Storage::Cpu(Arc::new(CpuBuffer::from_vec(vec![0u8; nbytes]))),
                 layout,
                 dtype,
             }),
@@ -95,7 +95,7 @@ impl Tensor {
             )));
         }
         let cpu = Self {
-            storage: Storage::Cpu(Arc::new(CpuBuffer::Owned(data))),
+            storage: Storage::Cpu(Arc::new(CpuBuffer::from_vec(data))),
             layout: Layout::contiguous(shape),
             dtype,
         };
@@ -400,6 +400,51 @@ impl Tensor {
         Ok(&all[off..off + len])
     }
 
+    pub fn host_ptr(&self) -> Result<*const u8> {
+        Ok(self.host_bytes()?.as_ptr())
+    }
+
+    /// Returns a mutable byte slice over a contiguous owned CPU tensor view.
+    ///
+    /// # Safety
+    /// Caller must ensure no other reference or thread concurrently reads or writes the
+    /// underlying storage bytes for the lifetime of the returned slice.
+    // SAFETY: Enforced by caller preconditions documented in `# Safety`.
+    #[allow(clippy::mut_from_ref)]
+    pub unsafe fn host_bytes_mut(&self) -> Result<&mut [u8]> {
+        #[cfg(feature = "cuda")]
+        let Storage::Cpu(buf) = &self.storage else {
+            return Err(Error::DeviceMismatch("tensor is not on CPU".to_string()));
+        };
+        #[cfg(not(feature = "cuda"))]
+        let Storage::Cpu(buf) = &self.storage;
+        if !self.is_contiguous() {
+            return Err(Error::InvalidArg(
+                "host_bytes_mut requires a contiguous tensor".to_string(),
+            ));
+        }
+        let off = if self.layout.offset_elems() == 0 {
+            0
+        } else {
+            self.offset_bytes()?
+        };
+        let len = self.nbytes();
+        let all_len = buf.len();
+        if off.saturating_add(len) > all_len {
+            return Err(Error::InvalidArg(format!(
+                "view [{off}..{}] exceeds CPU storage len {all_len}",
+                off.saturating_add(len),
+            )));
+        }
+        let base = buf.as_mut_ptr()?;
+        if len == 0 {
+            return Ok(&mut []);
+        }
+        // SAFETY: Bounds `[off..off + len]` are validated against `all_len`, `base` points to
+        // an owned writable heap allocation, and caller guarantees exclusive access.
+        Ok(unsafe { std::slice::from_raw_parts_mut(base.add(off), len) })
+    }
+
     pub fn cpu_contiguous_bytes(&self) -> Result<Vec<u8>> {
         #[cfg(feature = "cuda")]
         let Storage::Cpu(buf) = &self.storage else {
@@ -544,7 +589,7 @@ impl Tensor {
                     ctx.sync_compute()?;
                 }
                 Ok(Self {
-                    storage: Storage::Cpu(Arc::new(CpuBuffer::Owned(host))),
+                    storage: Storage::Cpu(Arc::new(CpuBuffer::from_vec(host))),
                     layout: Layout::contiguous(self.shape().clone()),
                     dtype: self.dtype,
                 })
@@ -575,44 +620,50 @@ impl Tensor {
         }
     }
 
-    #[cfg(feature = "cuda")]
     pub fn to_device_async(&self, target: &Device) -> Result<Self> {
-        let Device::Cuda(ctx) = target else {
-            return self.to_device(target);
-        };
-        let Storage::Cpu(cpu_buf) = &self.storage else {
-            return self.to_device(target);
-        };
-        if !self.is_contiguous() {
-            return Err(Error::InvalidArg(
-                "to_device_async requires a contiguous tensor".to_string(),
-            ));
+        #[cfg(not(feature = "cuda"))]
+        {
+            self.to_device(target)
         }
-        if !cpu_buf.is_pinned() {
-            return Err(Error::InvalidArg(
-                "to_device_async requires pinned CPU storage (use to_pinned first)".to_string(),
-            ));
-        }
-        let src_bytes = self.host_bytes()?;
-        let nbytes = src_bytes.len();
-        let dst = CudaBuffer::alloc(ctx, nbytes)?;
-        if nbytes > 0 {
-            // SAFETY: `src_bytes` is pinned and `dst` is allocated for `nbytes`.
-            // Wait for caller to call `ctx.copy_commit()` and `ctx.compute_wait_copy()`.
-            unsafe {
-                ctx.memcpy_h2d_async(
-                    dst.as_mut_ptr()?,
-                    src_bytes.as_ptr() as *const c_void,
-                    nbytes,
-                    true,
-                )?;
+        #[cfg(feature = "cuda")]
+        {
+            let Device::Cuda(ctx) = target else {
+                return self.to_device(target);
+            };
+            let Storage::Cpu(cpu_buf) = &self.storage else {
+                return self.to_device(target);
+            };
+            if !self.is_contiguous() {
+                return Err(Error::InvalidArg(
+                    "to_device_async requires a contiguous tensor".to_string(),
+                ));
             }
+            if !cpu_buf.is_pinned() {
+                return Err(Error::InvalidArg(
+                    "to_device_async requires pinned CPU storage (use to_pinned first)".to_string(),
+                ));
+            }
+            let src_bytes = self.host_bytes()?;
+            let nbytes = src_bytes.len();
+            let dst = CudaBuffer::alloc(ctx, nbytes)?;
+            if nbytes > 0 {
+                // SAFETY: `src_bytes` is pinned and `dst` is allocated for `nbytes`.
+                // Wait for caller to call `ctx.copy_commit()` and `ctx.compute_wait_copy()`.
+                unsafe {
+                    ctx.memcpy_h2d_async(
+                        dst.as_mut_ptr()?,
+                        src_bytes.as_ptr() as *const c_void,
+                        nbytes,
+                        true,
+                    )?;
+                }
+            }
+            Ok(Self {
+                storage: Storage::Cuda(Arc::new(dst)),
+                layout: Layout::contiguous(self.shape().clone()),
+                dtype: self.dtype,
+            })
         }
-        Ok(Self {
-            storage: Storage::Cuda(Arc::new(dst)),
-            layout: Layout::contiguous(self.shape().clone()),
-            dtype: self.dtype,
-        })
     }
 
     pub fn to_vec1<T: PodElement>(&self) -> Result<Vec<T>> {

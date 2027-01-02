@@ -1,31 +1,18 @@
-#[cfg(feature = "cuda")]
 pub mod embed;
-#[cfg(feature = "cuda")]
 pub mod linear;
-#[cfg(feature = "cuda")]
 pub mod lora;
-#[cfg(feature = "cuda")]
 pub mod lpips;
 pub mod metrics;
-#[cfg(feature = "cuda")]
 pub mod quant_loader;
 #[cfg(feature = "cuda")]
 pub mod quantize_gpu;
-#[cfg(feature = "cuda")]
 pub mod qwen3;
-#[cfg(feature = "cuda")]
 pub mod sampler;
-#[cfg(feature = "cuda")]
 pub mod upscale;
-#[cfg(feature = "cuda")]
 pub mod upscale_plksr;
-#[cfg(feature = "cuda")]
 pub mod upscale_span;
-#[cfg(feature = "cuda")]
 pub mod upscale_swinir;
-#[cfg(feature = "cuda")]
 pub mod vae;
-#[cfg(feature = "cuda")]
 pub mod vae_nhwc;
 
 #[cfg(feature = "cuda")]
@@ -36,51 +23,38 @@ use anima_tensor::{CudaContext, Device};
 #[cfg(feature = "cuda")]
 use anyhow::{Result, anyhow};
 
-#[cfg(feature = "cuda")]
 pub use self::embed::{native_embed_nd_rope, native_timestep_embedding};
-#[cfg(feature = "cuda")]
 pub use self::linear::NativeLinearLayer;
-#[cfg(feature = "cuda")]
 pub use self::lora::{NativeLoraAdapterEntry, NativeLoraBypass};
-#[cfg(feature = "cuda")]
 pub use self::lpips::NativeLpipsAlexNet;
 pub use self::metrics::{
     native_compute_mae, native_compute_mse, native_compute_psnr, native_compute_ssim,
     native_evaluate_rgb_u8, native_rgb_u8_to_nchw_f32,
 };
-#[cfg(feature = "cuda")]
 pub use self::quant_loader::{NativeCheckpoint, load_native_checkpoint};
 #[cfg(feature = "cuda")]
 pub use self::quantize_gpu::{
     native_decompose_svd_alternating_nvfp4_gpu, native_quantize_mxfp8_f32_gpu,
     native_quantize_nvfp4_f32_gpu,
 };
-#[cfg(feature = "cuda")]
 pub use self::qwen3::{
     NativeQwen3Attn, NativeQwen3Backbone, NativeQwen3Block, NativeQwen3TextEncoder,
 };
-#[cfg(feature = "cuda")]
 pub use self::sampler::{
     NativeMaskedBlend, NativeSamplerKind, NativeSamplerOptions, native_cfg_blend,
     native_integrate_flow_matching, native_seeded_latent, prepare_native_flow_init,
 };
-#[cfg(feature = "cuda")]
 pub use self::upscale::{
     NativeRrdbNet, NativeSrvggNet, NativeUpscaler, native_leaky_relu, native_pixel_shuffle_nhwc,
     native_prelu_nhwc, native_upsample_nearest_nhwc,
 };
-#[cfg(feature = "cuda")]
 pub use self::upscale_plksr::NativePlksrNet;
-#[cfg(feature = "cuda")]
 pub use self::upscale_span::NativeSpanNet;
-#[cfg(feature = "cuda")]
 pub use self::upscale_swinir::NativeSwinIrNet;
-#[cfg(feature = "cuda")]
 pub use self::vae::{
     NativeFlux1VaeDecoder, NativeVaeAttnBlock, NativeVaeMidBlock, NativeVaeResnetBlock,
     NativeVaeUpStage,
 };
-#[cfg(feature = "cuda")]
 pub use self::vae_nhwc::{NativeVaeConv2d, NativeVaeGroupNorm};
 
 #[cfg(feature = "cuda")]

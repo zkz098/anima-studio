@@ -9,6 +9,7 @@ use crate::cuda_rt::CudaContext;
 use crate::device::Device;
 use crate::dtype::DType;
 use crate::error::{Error, Result};
+use crate::ops_cpu;
 use crate::shape::Layout;
 #[cfg(feature = "cuda")]
 use crate::shape::Shape;
@@ -215,7 +216,6 @@ fn cpu_cast_bytes(src: &[u8], src_dt: DType, dst_dt: DType) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-#[cfg(feature = "cuda")]
 fn broadcast_layout(a: &[usize], b: &[usize]) -> Result<(Vec<usize>, Vec<i64>, Vec<i64>)> {
     let rank = a.len().max(b.len());
     if rank > 8 {
@@ -265,7 +265,7 @@ impl Tensor {
             Storage::Cpu(_) => {
                 let bytes = self.cpu_contiguous_bytes()?;
                 Ok(Tensor::from_parts(
-                    Storage::Cpu(Arc::new(CpuBuffer::Owned(bytes))),
+                    Storage::Cpu(Arc::new(CpuBuffer::from_vec(bytes))),
                     Layout::contiguous(self.shape().clone()),
                     self.dtype,
                 ))
@@ -314,7 +314,7 @@ impl Tensor {
             Storage::Cpu(_) => {
                 let out_bytes = cpu_cast_bytes(src.host_bytes()?, src.dtype, target)?;
                 Ok(Tensor::from_parts(
-                    Storage::Cpu(Arc::new(CpuBuffer::Owned(out_bytes))),
+                    Storage::Cpu(Arc::new(CpuBuffer::from_vec(out_bytes))),
                     Layout::contiguous(src.shape().clone()),
                     target,
                 ))
@@ -340,12 +340,12 @@ impl Tensor {
         }
     }
 
-    #[cfg(feature = "cuda")]
     pub fn cat(tensors: &[&Tensor], dim: usize) -> Result<Tensor> {
         if tensors.is_empty() {
             return Err(Error::InvalidArg("cat expects non-empty slice".to_string()));
         }
         let first = tensors[0];
+        let device = first.device();
         let dtype = first.dtype();
         let rank = first.rank();
         if dim >= rank {
@@ -361,6 +361,13 @@ impl Tensor {
         let contigs: Vec<Tensor> = tensors
             .iter()
             .map(|t| {
+                if !t.device().same_device(&device) {
+                    return Err(Error::DeviceMismatch(format!(
+                        "cat device mismatch: {:?} vs {:?}",
+                        t.device(),
+                        device
+                    )));
+                }
                 if t.dtype() != dtype {
                     return Err(Error::DTypeMismatch {
                         expected: dtype,
@@ -388,91 +395,98 @@ impl Tensor {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        let ctx = first
-            .device()
-            .cuda_context()
-            .cloned()
-            .ok_or_else(|| Error::DeviceMismatch("cat requires CUDA tensors".to_string()))?;
-        let out = alloc_cuda_uninit(&ctx, Shape::from_dims(&out_dims), dtype)?;
-        let outer: i64 = out_dims[..dim].iter().product::<usize>() as i64;
-        let trailing: usize = out_dims[dim + 1..].iter().product();
-        let dst_inner_bytes = (out_dims[dim] * trailing * elem_bytes) as i64;
-        let mut offset_bytes = 0i64;
-        for t in &contigs {
-            let src_inner_bytes = (t.dims()[dim] * trailing * elem_bytes) as i64;
-            // SAFETY: Source and destination slices are contiguous CUDA buffers with validated offsets.
-            let rc = unsafe {
-                anima_op_cat_copy(
-                    t.cuda_ptr()?,
-                    out.cuda_mut_ptr()?,
-                    outer,
-                    src_inner_bytes,
-                    dst_inner_bytes,
-                    offset_bytes,
-                    ctx.compute_stream(),
-                )
-            };
-            check_op("anima_op_cat_copy", rc)?;
-            offset_bytes += src_inner_bytes;
+        match device {
+            Device::Cpu => ops_cpu::cat_cpu(&contigs, dim, &out_dims, dtype, elem_bytes),
+            #[cfg(feature = "cuda")]
+            Device::Cuda(ctx) => {
+                let out = alloc_cuda_uninit(&ctx, Shape::from_dims(&out_dims), dtype)?;
+                let outer: i64 = out_dims[..dim].iter().product::<usize>() as i64;
+                let trailing: usize = out_dims[dim + 1..].iter().product();
+                let dst_inner_bytes = (out_dims[dim] * trailing * elem_bytes) as i64;
+                let mut offset_bytes = 0i64;
+                for t in &contigs {
+                    let src_inner_bytes = (t.dims()[dim] * trailing * elem_bytes) as i64;
+                    // SAFETY: Source and destination slices are contiguous CUDA buffers with validated offsets.
+                    let rc = unsafe {
+                        anima_op_cat_copy(
+                            t.cuda_ptr()?,
+                            out.cuda_mut_ptr()?,
+                            outer,
+                            src_inner_bytes,
+                            dst_inner_bytes,
+                            offset_bytes,
+                            ctx.compute_stream(),
+                        )
+                    };
+                    check_op("anima_op_cat_copy", rc)?;
+                    offset_bytes += src_inner_bytes;
+                }
+                Ok(out)
+            }
         }
-        Ok(out)
     }
 
-    #[cfg(feature = "cuda")]
     pub fn index_select(&self, ids: &Tensor, dim: usize) -> Result<Tensor> {
         if dim != 0 {
             return Err(Error::Unsupported(format!(
                 "index_select currently only supports dim=0, got {dim}"
             )));
         }
+        if !self.device().same_device(&ids.device()) {
+            return Err(Error::DeviceMismatch(format!(
+                "index_select device mismatch: {:?} vs {:?}",
+                self.device(),
+                ids.device()
+            )));
+        }
         let table = self.contiguous()?;
         let indices = ids.contiguous()?;
-        let ctx = table
-            .device()
-            .cuda_context()
-            .cloned()
-            .ok_or_else(|| Error::DeviceMismatch("index_select requires CUDA".to_string()))?;
-        let idx_code = match indices.dtype() {
-            DType::I32 => 0,
-            DType::U32 => 1,
-            DType::I64 => 2,
-            other => {
-                return Err(Error::InvalidArg(format!(
-                    "index_select unsupported index dtype {}",
-                    other.name()
-                )));
-            }
-        };
         let elem_bytes = table.dtype().size_in_bytes().ok_or_else(|| {
             Error::Unsupported(format!(
                 "index_select unsupported dtype {}",
                 table.dtype().name()
             ))
         })?;
-        let vocab = table.dims()[0] as i64;
-        let row_elems = (table.elem_count() / table.dims()[0]) as i64;
         let mut out_dims = indices.dims().to_vec();
         out_dims.extend_from_slice(&table.dims()[1..]);
-        let out = alloc_cuda_uninit(&ctx, Shape::from_dims(&out_dims), table.dtype())?;
-        // SAFETY: All tensors are contiguous CUDA allocations with validated sizes.
-        let rc = unsafe {
-            anima_op_index_select(
-                table.cuda_ptr()?,
-                indices.cuda_ptr()?,
-                out.cuda_mut_ptr()?,
-                idx_code,
-                elem_bytes as i32,
-                indices.elem_count() as i64,
-                row_elems,
-                vocab,
-                ctx.compute_stream(),
-            )
-        };
-        check_op("anima_op_index_select", rc)?;
-        Ok(out)
+        match table.device() {
+            Device::Cpu => ops_cpu::index_select_cpu(&table, &indices, &out_dims, elem_bytes),
+            #[cfg(feature = "cuda")]
+            Device::Cuda(ctx) => {
+                let idx_code = match indices.dtype() {
+                    DType::I32 => 0,
+                    DType::U32 => 1,
+                    DType::I64 => 2,
+                    other => {
+                        return Err(Error::InvalidArg(format!(
+                            "index_select unsupported index dtype {}",
+                            other.name()
+                        )));
+                    }
+                };
+                let vocab = table.dims()[0] as i64;
+                let row_elems = (table.elem_count() / table.dims()[0]) as i64;
+                let out = alloc_cuda_uninit(&ctx, Shape::from_dims(&out_dims), table.dtype())?;
+                // SAFETY: All tensors are contiguous CUDA allocations with validated sizes.
+                let rc = unsafe {
+                    anima_op_index_select(
+                        table.cuda_ptr()?,
+                        indices.cuda_ptr()?,
+                        out.cuda_mut_ptr()?,
+                        idx_code,
+                        elem_bytes as i32,
+                        indices.elem_count() as i64,
+                        row_elems,
+                        vocab,
+                        ctx.compute_stream(),
+                    )
+                };
+                check_op("anima_op_index_select", rc)?;
+                Ok(out)
+            }
+        }
     }
 
-    #[cfg(feature = "cuda")]
     fn binary_op(&self, rhs: &Tensor, opcode: i32) -> Result<Tensor> {
         if self.dtype != rhs.dtype {
             return Err(Error::DTypeMismatch {
@@ -480,244 +494,232 @@ impl Tensor {
                 actual: rhs.dtype,
             });
         }
+        if !self.device().same_device(&rhs.device()) {
+            return Err(Error::DeviceMismatch(format!(
+                "binary op device mismatch: {:?} vs {:?}",
+                self.device(),
+                rhs.device()
+            )));
+        }
         let a = self.contiguous()?;
         let b = rhs.contiguous()?;
-        let ctx = a
-            .device()
-            .cuda_context()
-            .cloned()
-            .ok_or_else(|| Error::DeviceMismatch("binary op requires CUDA".to_string()))?;
         let (out_dims, sa, sb) = broadcast_layout(a.dims(), b.dims())?;
-        let dims_i64: Vec<i64> = out_dims.iter().map(|&d| d as i64).collect();
-        let out = alloc_cuda_uninit(&ctx, Shape::from_dims(&out_dims), a.dtype)?;
-        let total = out.elem_count();
-        // SAFETY: Contiguous CUDA pointers match the validated broadcast descriptors.
-        let rc = unsafe {
-            match a.dtype {
-                DType::BF16 => anima_op_binary_bf16(
-                    a.cuda_ptr()?,
-                    b.cuda_ptr()?,
-                    out.cuda_mut_ptr()?,
-                    opcode,
-                    dims_i64.len() as i32,
-                    dims_i64.as_ptr(),
-                    sa.as_ptr(),
-                    sb.as_ptr(),
-                    total,
-                    ctx.compute_stream(),
-                ),
-                DType::F32 => anima_op_binary_f32(
-                    a.cuda_ptr()?,
-                    b.cuda_ptr()?,
-                    out.cuda_mut_ptr()?,
-                    opcode,
-                    dims_i64.len() as i32,
-                    dims_i64.as_ptr(),
-                    sa.as_ptr(),
-                    sb.as_ptr(),
-                    total,
-                    ctx.compute_stream(),
-                ),
-                other => {
-                    return Err(Error::Unsupported(format!(
-                        "binary op unsupported for dtype {}",
-                        other.name()
-                    )));
-                }
+        match a.device() {
+            Device::Cpu => ops_cpu::binary_op_cpu(&a, &b, &out_dims, &sa, &sb, opcode),
+            #[cfg(feature = "cuda")]
+            Device::Cuda(ctx) => {
+                let dims_i64: Vec<i64> = out_dims.iter().map(|&d| d as i64).collect();
+                let out = alloc_cuda_uninit(&ctx, Shape::from_dims(&out_dims), a.dtype)?;
+                let total = out.elem_count();
+                // SAFETY: Contiguous CUDA pointers match the validated broadcast descriptors.
+                let rc = unsafe {
+                    match a.dtype {
+                        DType::BF16 => anima_op_binary_bf16(
+                            a.cuda_ptr()?,
+                            b.cuda_ptr()?,
+                            out.cuda_mut_ptr()?,
+                            opcode,
+                            dims_i64.len() as i32,
+                            dims_i64.as_ptr(),
+                            sa.as_ptr(),
+                            sb.as_ptr(),
+                            total,
+                            ctx.compute_stream(),
+                        ),
+                        DType::F32 => anima_op_binary_f32(
+                            a.cuda_ptr()?,
+                            b.cuda_ptr()?,
+                            out.cuda_mut_ptr()?,
+                            opcode,
+                            dims_i64.len() as i32,
+                            dims_i64.as_ptr(),
+                            sa.as_ptr(),
+                            sb.as_ptr(),
+                            total,
+                            ctx.compute_stream(),
+                        ),
+                        other => {
+                            return Err(Error::Unsupported(format!(
+                                "binary op unsupported for dtype {}",
+                                other.name()
+                            )));
+                        }
+                    }
+                };
+                check_op("anima_op_binary", rc)?;
+                Ok(out)
             }
-        };
-        check_op("anima_op_binary", rc)?;
-        Ok(out)
+        }
     }
 
-    #[cfg(feature = "cuda")]
     pub fn broadcast_add(&self, rhs: &Tensor) -> Result<Tensor> {
         self.binary_op(rhs, 0)
     }
-    #[cfg(feature = "cuda")]
     pub fn broadcast_sub(&self, rhs: &Tensor) -> Result<Tensor> {
         self.binary_op(rhs, 1)
     }
-    #[cfg(feature = "cuda")]
     pub fn broadcast_mul(&self, rhs: &Tensor) -> Result<Tensor> {
         self.binary_op(rhs, 2)
     }
-    #[cfg(feature = "cuda")]
     pub fn broadcast_div(&self, rhs: &Tensor) -> Result<Tensor> {
         self.binary_op(rhs, 3)
     }
-    #[cfg(feature = "cuda")]
     pub fn add(&self, rhs: &Tensor) -> Result<Tensor> {
         self.broadcast_add(rhs)
     }
-    #[cfg(feature = "cuda")]
     pub fn sub(&self, rhs: &Tensor) -> Result<Tensor> {
         self.broadcast_sub(rhs)
     }
-    #[cfg(feature = "cuda")]
     pub fn mul(&self, rhs: &Tensor) -> Result<Tensor> {
         self.broadcast_mul(rhs)
     }
-    #[cfg(feature = "cuda")]
     pub fn div(&self, rhs: &Tensor) -> Result<Tensor> {
         self.broadcast_div(rhs)
     }
 
-    #[cfg(feature = "cuda")]
     pub fn affine(&self, scale: f32, bias: f32) -> Result<Tensor> {
         let x = self.contiguous()?;
-        let ctx = x
-            .device()
-            .cuda_context()
-            .cloned()
-            .ok_or_else(|| Error::DeviceMismatch("affine requires CUDA".to_string()))?;
-        let out = alloc_cuda_uninit(&ctx, x.shape().clone(), x.dtype)?;
-        // SAFETY: `x` and `out` are contiguous CUDA tensors of matching shape/dtype.
-        let rc = unsafe {
-            match x.dtype {
-                DType::BF16 => anima_op_affine_bf16(
-                    x.cuda_ptr()?,
-                    out.cuda_mut_ptr()?,
-                    scale,
-                    bias,
-                    x.elem_count(),
-                    ctx.compute_stream(),
-                ),
-                DType::F32 => anima_op_affine_f32(
-                    x.cuda_ptr()?,
-                    out.cuda_mut_ptr()?,
-                    scale,
-                    bias,
-                    x.elem_count(),
-                    ctx.compute_stream(),
-                ),
-                other => {
-                    return Err(Error::Unsupported(format!(
-                        "affine unsupported for dtype {}",
-                        other.name()
-                    )));
-                }
+        match x.device() {
+            Device::Cpu => ops_cpu::affine_cpu(&x, scale, bias),
+            #[cfg(feature = "cuda")]
+            Device::Cuda(ctx) => {
+                let out = alloc_cuda_uninit(&ctx, x.shape().clone(), x.dtype)?;
+                // SAFETY: `x` and `out` are contiguous CUDA tensors of matching shape/dtype.
+                let rc = unsafe {
+                    match x.dtype {
+                        DType::BF16 => anima_op_affine_bf16(
+                            x.cuda_ptr()?,
+                            out.cuda_mut_ptr()?,
+                            scale,
+                            bias,
+                            x.elem_count(),
+                            ctx.compute_stream(),
+                        ),
+                        DType::F32 => anima_op_affine_f32(
+                            x.cuda_ptr()?,
+                            out.cuda_mut_ptr()?,
+                            scale,
+                            bias,
+                            x.elem_count(),
+                            ctx.compute_stream(),
+                        ),
+                        other => {
+                            return Err(Error::Unsupported(format!(
+                                "affine unsupported for dtype {}",
+                                other.name()
+                            )));
+                        }
+                    }
+                };
+                check_op("anima_op_affine", rc)?;
+                Ok(out)
             }
-        };
-        check_op("anima_op_affine", rc)?;
-        Ok(out)
+        }
     }
 
-    #[cfg(feature = "cuda")]
     fn unary_op(&self, opcode: i32) -> Result<Tensor> {
         let x = self.contiguous()?;
-        let ctx = x
-            .device()
-            .cuda_context()
-            .cloned()
-            .ok_or_else(|| Error::DeviceMismatch("unary op requires CUDA".to_string()))?;
-        let out = alloc_cuda_uninit(&ctx, x.shape().clone(), x.dtype)?;
-        // SAFETY: `x` and `out` are contiguous CUDA tensors of matching shape/dtype.
-        let rc = unsafe {
-            match x.dtype {
-                DType::BF16 => anima_op_unary_bf16(
-                    x.cuda_ptr()?,
-                    out.cuda_mut_ptr()?,
-                    opcode,
-                    x.elem_count(),
-                    ctx.compute_stream(),
-                ),
-                DType::F32 => anima_op_unary_f32(
-                    x.cuda_ptr()?,
-                    out.cuda_mut_ptr()?,
-                    opcode,
-                    x.elem_count(),
-                    ctx.compute_stream(),
-                ),
-                other => {
-                    return Err(Error::Unsupported(format!(
-                        "unary op unsupported for dtype {}",
-                        other.name()
-                    )));
-                }
+        match x.device() {
+            Device::Cpu => ops_cpu::unary_op_cpu(&x, opcode),
+            #[cfg(feature = "cuda")]
+            Device::Cuda(ctx) => {
+                let out = alloc_cuda_uninit(&ctx, x.shape().clone(), x.dtype)?;
+                // SAFETY: `x` and `out` are contiguous CUDA tensors of matching shape/dtype.
+                let rc = unsafe {
+                    match x.dtype {
+                        DType::BF16 => anima_op_unary_bf16(
+                            x.cuda_ptr()?,
+                            out.cuda_mut_ptr()?,
+                            opcode,
+                            x.elem_count(),
+                            ctx.compute_stream(),
+                        ),
+                        DType::F32 => anima_op_unary_f32(
+                            x.cuda_ptr()?,
+                            out.cuda_mut_ptr()?,
+                            opcode,
+                            x.elem_count(),
+                            ctx.compute_stream(),
+                        ),
+                        other => {
+                            return Err(Error::Unsupported(format!(
+                                "unary op unsupported for dtype {}",
+                                other.name()
+                            )));
+                        }
+                    }
+                };
+                check_op("anima_op_unary", rc)?;
+                Ok(out)
             }
-        };
-        check_op("anima_op_unary", rc)?;
-        Ok(out)
+        }
     }
 
-    #[cfg(feature = "cuda")]
     pub fn silu(&self) -> Result<Tensor> {
         self.unary_op(0)
     }
-    #[cfg(feature = "cuda")]
     pub fn sigmoid(&self) -> Result<Tensor> {
         self.unary_op(1)
     }
-    #[cfg(feature = "cuda")]
     pub fn gelu(&self) -> Result<Tensor> {
         self.unary_op(2)
     }
-    #[cfg(feature = "cuda")]
     pub fn tanh(&self) -> Result<Tensor> {
         self.unary_op(3)
     }
-    #[cfg(feature = "cuda")]
     pub fn relu(&self) -> Result<Tensor> {
         self.unary_op(4)
     }
-    #[cfg(feature = "cuda")]
     pub fn exp(&self) -> Result<Tensor> {
         self.unary_op(5)
     }
-    #[cfg(feature = "cuda")]
     pub fn sqrt(&self) -> Result<Tensor> {
         self.unary_op(6)
     }
-    #[cfg(feature = "cuda")]
     pub fn abs(&self) -> Result<Tensor> {
         self.unary_op(7)
     }
-    #[cfg(feature = "cuda")]
     pub fn neg(&self) -> Result<Tensor> {
         self.unary_op(8)
     }
 
-    #[cfg(feature = "cuda")]
     pub fn clamp(&self, min_v: f32, max_v: f32) -> Result<Tensor> {
         let x = self.contiguous()?;
-        let ctx = x
-            .device()
-            .cuda_context()
-            .cloned()
-            .ok_or_else(|| Error::DeviceMismatch("clamp requires CUDA".to_string()))?;
-        let out = alloc_cuda_uninit(&ctx, x.shape().clone(), x.dtype)?;
-        // SAFETY: `x` and `out` are contiguous CUDA tensors of matching shape/dtype.
-        let rc = unsafe {
-            match x.dtype {
-                DType::BF16 => anima_op_clamp_bf16(
-                    x.cuda_ptr()?,
-                    out.cuda_mut_ptr()?,
-                    min_v,
-                    max_v,
-                    x.elem_count(),
-                    ctx.compute_stream(),
-                ),
-                DType::F32 => anima_op_clamp_f32(
-                    x.cuda_ptr()?,
-                    out.cuda_mut_ptr()?,
-                    min_v,
-                    max_v,
-                    x.elem_count(),
-                    ctx.compute_stream(),
-                ),
-                other => {
-                    return Err(Error::Unsupported(format!(
-                        "clamp unsupported for dtype {}",
-                        other.name()
-                    )));
-                }
+        match x.device() {
+            Device::Cpu => ops_cpu::clamp_cpu(&x, min_v, max_v),
+            #[cfg(feature = "cuda")]
+            Device::Cuda(ctx) => {
+                let out = alloc_cuda_uninit(&ctx, x.shape().clone(), x.dtype)?;
+                // SAFETY: `x` and `out` are contiguous CUDA tensors of matching shape/dtype.
+                let rc = unsafe {
+                    match x.dtype {
+                        DType::BF16 => anima_op_clamp_bf16(
+                            x.cuda_ptr()?,
+                            out.cuda_mut_ptr()?,
+                            min_v,
+                            max_v,
+                            x.elem_count(),
+                            ctx.compute_stream(),
+                        ),
+                        DType::F32 => anima_op_clamp_f32(
+                            x.cuda_ptr()?,
+                            out.cuda_mut_ptr()?,
+                            min_v,
+                            max_v,
+                            x.elem_count(),
+                            ctx.compute_stream(),
+                        ),
+                        other => {
+                            return Err(Error::Unsupported(format!(
+                                "clamp unsupported for dtype {}",
+                                other.name()
+                            )));
+                        }
+                    }
+                };
+                check_op("anima_op_clamp", rc)?;
+                Ok(out)
             }
-        };
-        check_op("anima_op_clamp", rc)?;
-        Ok(out)
+        }
     }
 }
-
-#[allow(dead_code)]
-fn _keep_device_imported(_: &Device) {}

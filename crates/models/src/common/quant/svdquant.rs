@@ -1,12 +1,27 @@
 use anima_tensor::Device;
 use anyhow::{Result, bail};
+use faer::linalg::matmul::matmul as faer_matmul;
+use faer::{Accum, Mat, MatMut, MatRef, Par, Side};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 
 use super::calibrate::LayerCalibration;
 use super::dequant::dequantize_nvfp4_f32;
-use super::gptq::{cholesky_lower, invert_lower, quantize_nvfp4_f32_calibrated};
+use super::gptq::{
+    cholesky_lower, ensure_faer_seq_global, invert_lower, quantize_nvfp4_f32_calibrated,
+};
 use super::quantize_ops::{Nvfp4QuantizedWeight, ScaleCalibration, compute_weight_quant_metrics};
+
+const PAR_GEMM_THRESHOLD: usize = 65_536;
+
+#[inline]
+fn faer_par_for(work: usize) -> Par {
+    if work >= PAR_GEMM_THRESHOLD {
+        Par::rayon(0)
+    } else {
+        Par::Seq
+    }
+}
 
 /// Low-rank BF16 SVD branch paired with a quantized residual weight matrix.
 #[derive(Debug, Clone)]
@@ -49,88 +64,41 @@ pub(crate) fn tempered_diag_weights(calib: &LayerCalibration) -> Vec<f32> {
         .collect()
 }
 
-fn jacobi_max_off(a: &[f64], n: usize) -> f64 {
-    let mut max_off = 0.0f64;
-    for p in 0..n {
-        for q in (p + 1)..n {
-            max_off = max_off.max(a[p * n + q].abs());
-        }
-    }
-    max_off
-}
-
-fn jacobi_rotate(a: &mut [f64], v: &mut [f64], n: usize, p: usize, q: usize) {
-    let apq = a[p * n + q];
-    if apq.abs() < 1e-12 {
-        return;
-    }
-    let (app, aqq) = (a[p * n + p], a[q * n + q]);
-    let tau = (aqq - app) / (2.0 * apq);
-    let t = if tau >= 0.0 {
-        1.0 / (tau + (1.0 + tau * tau).sqrt())
-    } else {
-        -1.0 / (-tau + (1.0 + tau * tau).sqrt())
-    };
-    let c = 1.0 / (1.0 + t * t).sqrt();
-    let s = t * c;
-    a[p * n + p] = app - t * apq;
-    a[q * n + q] = aqq + t * apq;
-    a[p * n + q] = 0.0;
-    a[q * n + p] = 0.0;
-    for k in 0..n {
-        if k != p && k != q {
-            let (akp, akq) = (a[k * n + p], a[k * n + q]);
-            a[k * n + p] = c * akp - s * akq;
-            a[p * n + k] = a[k * n + p];
-            a[k * n + q] = s * akp + c * akq;
-            a[q * n + k] = a[k * n + q];
-        }
-        let (vkp, vkq) = (v[k * n + p], v[k * n + q]);
-        v[k * n + p] = c * vkp - s * vkq;
-        v[k * n + q] = s * vkp + c * vkq;
-    }
-}
-
-/// Symmetric Jacobi eigendecomposition returning `(eigenvalues_desc, eigenvectors_col_major)`.
+/// Symmetric eigendecomposition via `faer` returning `(eigenvalues_desc, eigenvectors_col_major)`.
 pub(crate) fn jacobi_eigen_desc(src: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
-    let mut a = src.to_vec();
-    let mut v = vec![0.0f64; n * n];
-    for i in 0..n {
-        v[i * n + i] = 1.0;
+    if n == 0 {
+        return (Vec::new(), Vec::new());
     }
-    for _sweep in 0..64 {
-        if jacobi_max_off(&a, n) < 1e-11 {
-            break;
-        }
-        for p in 0..n {
-            for q in (p + 1)..n {
-                jacobi_rotate(&mut a, &mut v, n, p, q);
+    ensure_faer_seq_global();
+    let g = Mat::from_fn(n, n, |i, j| 0.5 * (src[i * n + j] + src[j * n + i]));
+    if let Ok(eig) = g.self_adjoint_eigen(Side::Lower) {
+        let s_all = eig.S().column_vector();
+        let u_all = eig.U();
+        let mut order: Vec<usize> = (0..n).collect();
+        order.sort_by(|&i, &j| s_all[j].total_cmp(&s_all[i]));
+        let eigvals = order.iter().map(|&i| s_all[i].max(0.0)).collect();
+        let mut eigvecs = vec![0.0f64; n * n];
+        for (dst_c, &src_c) in order.iter().enumerate() {
+            for r in 0..n {
+                eigvecs[r * n + dst_c] = u_all[(r, src_c)];
             }
         }
+        return (eigvals, eigvecs);
     }
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by(|&i, &j| a[j * n + j].total_cmp(&a[i * n + i]));
-    let eigvals = order.iter().map(|&i| a[i * n + i].max(0.0)).collect();
     let mut eigvecs = vec![0.0f64; n * n];
-    for (dst_c, &src_c) in order.iter().enumerate() {
-        for r in 0..n {
-            eigvecs[r * n + dst_c] = v[r * n + src_c];
-        }
+    for i in 0..n {
+        eigvecs[i * n + i] = 1.0;
     }
-    (eigvals, eigvecs)
+    (vec![0.0; n], eigvecs)
 }
 
-fn matmul(a: &[f32], b: &[f32], m: usize, k: usize, n: usize) -> Vec<f32> {
+fn matmul_f32_row_major(a: &[f32], b: &[f32], m: usize, k: usize, n: usize, par: Par) -> Vec<f32> {
     let mut out = vec![0.0f32; m * n];
-    for i in 0..m {
-        let a_row = &a[i * k..(i + 1) * k];
-        let o_row = &mut out[i * n..(i + 1) * n];
-        for (p, &av) in a_row.iter().enumerate() {
-            let b_row = &b[p * n..(p + 1) * n];
-            for (dst, &bv) in o_row.iter_mut().zip(b_row.iter()) {
-                *dst += av * bv;
-            }
-        }
+    if m > 0 && k > 0 && n > 0 {
+        let a_ref = MatRef::from_row_major_slice(a, m, k);
+        let b_ref = MatRef::from_row_major_slice(b, k, n);
+        let c_mut = MatMut::from_row_major_slice_mut(&mut out, m, n);
+        faer_matmul(c_mut, Accum::Replace, a_ref, b_ref, 1.0f32, par);
     }
     out
 }
@@ -176,8 +144,19 @@ fn gram_schmidt_cols_cpu(mat: &[f32], m: usize, l: usize) -> Vec<f32> {
 }
 
 fn orthonormalize_cols_cpu(mat: &[f32], m: usize, l: usize) -> Vec<f32> {
-    let mt = transpose(mat, m, l);
-    let gram_f32 = matmul(&mt, mat, l, m, l);
+    let mut gram_f32 = vec![0.0f32; l * l];
+    if m > 0 && l > 0 {
+        let m_ref = MatRef::from_row_major_slice(mat, m, l);
+        let g_mut = MatMut::from_row_major_slice_mut(&mut gram_f32, l, l);
+        faer_matmul(
+            g_mut,
+            Accum::Replace,
+            m_ref.transpose(),
+            m_ref,
+            1.0f32,
+            Par::Seq,
+        );
+    }
     let mut gram = vec![0.0f64; l * l];
     let mut mean_diag = 0.0f64;
     for i in 0..l {
@@ -200,7 +179,7 @@ fn orthonormalize_cols_cpu(mat: &[f32], m: usize, l: usize) -> Vec<f32> {
                     r_inv[i * l + j] = l_inv[j * l + i] as f32;
                 }
             }
-            return matmul(mat, &r_inv, m, l, l);
+            return matmul_f32_row_major(mat, &r_inv, m, l, l, Par::Seq);
         }
     }
     gram_schmidt_cols_cpu(mat, m, l)
@@ -259,20 +238,63 @@ pub fn decompose_svd_branch(
             .collect(),
         None => weights_f32.to_vec(),
     };
-    let w_s_t = transpose(&w_s, rows, cols);
+    let w_s_ref = MatRef::from_row_major_slice(&w_s, rows, cols);
+    let proj_par = faer_par_for(rows.saturating_mul(cols).saturating_mul(l));
 
     let omega =
         deterministic_gaussian_cpu(cols, l, 0x51D_A110 ^ ((rows as u64) << 16) ^ cols as u64);
-    let mut q = orthonormalize_cols_cpu(&matmul(&w_s, &omega, rows, cols, l), rows, l);
+    let mut y = vec![0.0f32; rows * l];
+    faer_matmul(
+        MatMut::from_row_major_slice_mut(&mut y, rows, l),
+        Accum::Replace,
+        w_s_ref,
+        MatRef::from_row_major_slice(&omega, cols, l),
+        1.0f32,
+        proj_par,
+    );
+    let mut q = orthonormalize_cols_cpu(&y, rows, l);
+    let mut z_raw = vec![0.0f32; cols * l];
     for _ in 0..2 {
-        let z = orthonormalize_cols_cpu(&matmul(&w_s_t, &q, cols, rows, l), cols, l);
-        q = orthonormalize_cols_cpu(&matmul(&w_s, &z, rows, cols, l), rows, l);
+        faer_matmul(
+            MatMut::from_row_major_slice_mut(&mut z_raw, cols, l),
+            Accum::Replace,
+            w_s_ref.transpose(),
+            MatRef::from_row_major_slice(&q, rows, l),
+            1.0f32,
+            proj_par,
+        );
+        let z = orthonormalize_cols_cpu(&z_raw, cols, l);
+        faer_matmul(
+            MatMut::from_row_major_slice_mut(&mut y, rows, l),
+            Accum::Replace,
+            w_s_ref,
+            MatRef::from_row_major_slice(&z, cols, l),
+            1.0f32,
+            proj_par,
+        );
+        q = orthonormalize_cols_cpu(&y, rows, l);
     }
 
-    let qt = transpose(&q, rows, l);
-    let b = matmul(&qt, &w_s, l, rows, cols);
-    let bt = transpose(&b, l, cols);
-    let g_f32 = matmul(&b, &bt, l, cols, l);
+    let mut b = vec![0.0f32; l * cols];
+    let q_ref = MatRef::from_row_major_slice(&q, rows, l);
+    faer_matmul(
+        MatMut::from_row_major_slice_mut(&mut b, l, cols),
+        Accum::Replace,
+        q_ref.transpose(),
+        w_s_ref,
+        1.0f32,
+        proj_par,
+    );
+    let mut g_f32 = vec![0.0f32; l * l];
+    let b_ref = MatRef::from_row_major_slice(&b, l, cols);
+    faer_matmul(
+        MatMut::from_row_major_slice_mut(&mut g_f32, l, l),
+        Accum::Replace,
+        b_ref,
+        b_ref.transpose(),
+        1.0f32,
+        faer_par_for(l.saturating_mul(cols).saturating_mul(l)),
+    );
     let g_f64: Vec<f64> = g_f32.into_iter().map(f64::from).collect();
     let (eigvals, eigvecs) = jacobi_eigen_desc(&g_f64, l);
 
@@ -288,9 +310,17 @@ pub fn decompose_svd_branch(
         }
     }
 
-    let u_r = matmul(&q, &ub, rows, l, r);
-    let ub_t = transpose(&ub, l, r);
-    let mut v_t = matmul(&ub_t, &b, r, l, cols);
+    let ub_ref = MatRef::from_row_major_slice(&ub, l, r);
+    let u_r = matmul_f32_row_major(&q, &ub, rows, l, r, faer_par_for(rows * l * r));
+    let mut v_t = vec![0.0f32; r * cols];
+    faer_matmul(
+        MatMut::from_row_major_slice_mut(&mut v_t, r, cols),
+        Accum::Replace,
+        ub_ref.transpose(),
+        b_ref,
+        1.0f32,
+        faer_par_for(r.saturating_mul(l).saturating_mul(cols)),
+    );
     if let Some(d) = &d_opt {
         for row in v_t.chunks_exact_mut(cols) {
             for (v, &dv) in row.iter_mut().zip(d.iter()) {
@@ -318,8 +348,17 @@ pub fn decompose_svd_branch(
 
     let (down_t_bf16, down_f32) = round_bf16_bytes(&down_t);
     let (up_t_bf16, up_f32) = round_bf16_bytes(&up_t);
-    let approx_t = matmul(&down_f32, &up_f32, cols, r, rows);
-    let approx_f32 = transpose(&approx_t, cols, rows);
+    // `down_f32` is `[cols, r]` (row-major), `up_f32` is `[r, rows]` (row-major).
+    // `(down_f32 @ up_f32)^T = up_f32^T @ down_f32^T` written directly to row-major `[rows, cols]`.
+    let mut approx_f32 = vec![0.0f32; rows * cols];
+    faer_matmul(
+        MatMut::from_row_major_slice_mut(&mut approx_f32, rows, cols),
+        Accum::Replace,
+        MatRef::from_row_major_slice(&up_f32, r, rows).transpose(),
+        MatRef::from_row_major_slice(&down_f32, cols, r).transpose(),
+        1.0f32,
+        faer_par_for(rows.saturating_mul(r).saturating_mul(cols)),
+    );
     let residual_f32: Vec<f32> = weights_f32
         .iter()
         .zip(&approx_f32)

@@ -1,4 +1,3 @@
-#[cfg(feature = "cuda")]
 pub(super) const NORM_EPS: f64 = 1e-5;
 
 #[derive(Debug, Clone)]

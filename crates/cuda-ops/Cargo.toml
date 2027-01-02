@@ -11,6 +11,9 @@ flash-attn = ["cuda"]
 
 [dependencies]
 anima-tensor.workspace = true
+faer.workspace = true
+half.workspace = true
+rayon.workspace = true
 
 [build-dependencies]
 bindgen.workspace = true

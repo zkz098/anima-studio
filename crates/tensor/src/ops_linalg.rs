@@ -1,15 +1,16 @@
 #[cfg(feature = "cuda")]
 use std::ffi::c_void;
 
+use crate::device::Device;
 #[cfg(feature = "cuda")]
 use crate::dtype::DType;
-#[cfg(feature = "cuda")]
 use crate::error::{Error, Result};
 #[cfg(feature = "cuda")]
 use crate::ops::{alloc_cuda_uninit, check_op};
+use crate::ops_cpu;
+use crate::ops_cpu_nn;
 #[cfg(feature = "cuda")]
 use crate::shape::Shape;
-#[cfg(feature = "cuda")]
 use crate::tensor::Tensor;
 
 #[cfg(feature = "cuda")]
@@ -140,7 +141,6 @@ unsafe extern "C" {
     ) -> i32;
 }
 
-#[cfg(feature = "cuda")]
 impl Tensor {
     pub fn softmax_last_dim(&self) -> Result<Tensor> {
         let x = self.contiguous()?;
@@ -151,39 +151,40 @@ impl Tensor {
         }
         let cols = x.dims()[x.rank() - 1];
         let rows = x.elem_count() / cols.max(1);
-        let ctx = x
-            .device()
-            .cuda_context()
-            .cloned()
-            .ok_or_else(|| Error::DeviceMismatch("softmax requires CUDA".to_string()))?;
-        let out = alloc_cuda_uninit(&ctx, x.shape().clone(), x.dtype)?;
-        // SAFETY: `x` and `out` are contiguous CUDA tensors of matching shape/dtype.
-        let rc = unsafe {
-            match x.dtype {
-                DType::BF16 => anima_op_softmax_last_dim_bf16(
-                    x.cuda_ptr()?,
-                    out.cuda_mut_ptr()?,
-                    rows as i32,
-                    cols as i32,
-                    ctx.compute_stream(),
-                ),
-                DType::F32 => anima_op_softmax_last_dim_f32(
-                    x.cuda_ptr()?,
-                    out.cuda_mut_ptr()?,
-                    rows as i32,
-                    cols as i32,
-                    ctx.compute_stream(),
-                ),
-                other => {
-                    return Err(Error::Unsupported(format!(
-                        "softmax unsupported for dtype {}",
-                        other.name()
-                    )));
-                }
+        match x.device() {
+            Device::Cpu => ops_cpu::softmax_last_dim_cpu(&x, rows, cols),
+            #[cfg(feature = "cuda")]
+            Device::Cuda(ctx) => {
+                let out = alloc_cuda_uninit(&ctx, x.shape().clone(), x.dtype)?;
+                // SAFETY: `x` and `out` are contiguous CUDA tensors of matching shape/dtype.
+                let rc = unsafe {
+                    match x.dtype {
+                        DType::BF16 => anima_op_softmax_last_dim_bf16(
+                            x.cuda_ptr()?,
+                            out.cuda_mut_ptr()?,
+                            rows as i32,
+                            cols as i32,
+                            ctx.compute_stream(),
+                        ),
+                        DType::F32 => anima_op_softmax_last_dim_f32(
+                            x.cuda_ptr()?,
+                            out.cuda_mut_ptr()?,
+                            rows as i32,
+                            cols as i32,
+                            ctx.compute_stream(),
+                        ),
+                        other => {
+                            return Err(Error::Unsupported(format!(
+                                "softmax unsupported for dtype {}",
+                                other.name()
+                            )));
+                        }
+                    }
+                };
+                check_op("anima_op_softmax_last_dim", rc)?;
+                Ok(out)
             }
-        };
-        check_op("anima_op_softmax_last_dim", rc)?;
-        Ok(out)
+        }
     }
 
     fn reduce_last_dim(&self, opcode: i32) -> Result<Tensor> {
@@ -200,41 +201,42 @@ impl Tensor {
         } else {
             x.dims()[..x.rank() - 1].to_vec()
         };
-        let ctx = x
-            .device()
-            .cuda_context()
-            .cloned()
-            .ok_or_else(|| Error::DeviceMismatch("reduce requires CUDA".to_string()))?;
-        let out = alloc_cuda_uninit(&ctx, Shape::from_dims(&out_dims), x.dtype)?;
-        // SAFETY: `x` and `out` are contiguous CUDA tensors with validated row/col counts.
-        let rc = unsafe {
-            match x.dtype {
-                DType::BF16 => anima_op_reduce_last_dim_bf16(
-                    x.cuda_ptr()?,
-                    out.cuda_mut_ptr()?,
-                    opcode,
-                    rows as i32,
-                    cols as i32,
-                    ctx.compute_stream(),
-                ),
-                DType::F32 => anima_op_reduce_last_dim_f32(
-                    x.cuda_ptr()?,
-                    out.cuda_mut_ptr()?,
-                    opcode,
-                    rows as i32,
-                    cols as i32,
-                    ctx.compute_stream(),
-                ),
-                other => {
-                    return Err(Error::Unsupported(format!(
-                        "reduce unsupported for dtype {}",
-                        other.name()
-                    )));
-                }
+        match x.device() {
+            Device::Cpu => ops_cpu::reduce_last_dim_cpu(&x, &out_dims, rows, cols, opcode),
+            #[cfg(feature = "cuda")]
+            Device::Cuda(ctx) => {
+                let out = alloc_cuda_uninit(&ctx, Shape::from_dims(&out_dims), x.dtype)?;
+                // SAFETY: `x` and `out` are contiguous CUDA tensors with validated row/col counts.
+                let rc = unsafe {
+                    match x.dtype {
+                        DType::BF16 => anima_op_reduce_last_dim_bf16(
+                            x.cuda_ptr()?,
+                            out.cuda_mut_ptr()?,
+                            opcode,
+                            rows as i32,
+                            cols as i32,
+                            ctx.compute_stream(),
+                        ),
+                        DType::F32 => anima_op_reduce_last_dim_f32(
+                            x.cuda_ptr()?,
+                            out.cuda_mut_ptr()?,
+                            opcode,
+                            rows as i32,
+                            cols as i32,
+                            ctx.compute_stream(),
+                        ),
+                        other => {
+                            return Err(Error::Unsupported(format!(
+                                "reduce unsupported for dtype {}",
+                                other.name()
+                            )));
+                        }
+                    }
+                };
+                check_op("anima_op_reduce_last_dim", rc)?;
+                Ok(out)
             }
-        };
-        check_op("anima_op_reduce_last_dim", rc)?;
-        Ok(out)
+        }
     }
 
     pub fn sum_last_dim(&self) -> Result<Tensor> {
@@ -256,6 +258,13 @@ impl Tensor {
                 expected: self.dtype,
                 actual: rhs.dtype,
             });
+        }
+        if !self.device().same_device(&rhs.device()) {
+            return Err(Error::DeviceMismatch(format!(
+                "matmul device mismatch: {:?} vs {:?}",
+                self.device(),
+                rhs.device()
+            )));
         }
         let a = self.contiguous()?;
         let b = rhs.contiguous()?;
@@ -288,61 +297,62 @@ impl Tensor {
                 b.dims()
             )));
         }
-        let stride_a = (m * k) as i64;
-        let stride_b = if batch_b == 1 { 0 } else { (k * n) as i64 };
-        let stride_c = (m * n) as i64;
         let mut out_dims = a.dims()[..r_a - 2].to_vec();
         out_dims.push(m);
         out_dims.push(n);
-        let ctx = a
-            .device()
-            .cuda_context()
-            .cloned()
-            .ok_or_else(|| Error::DeviceMismatch("matmul requires CUDA".to_string()))?;
-        let out = alloc_cuda_uninit(&ctx, Shape::from_dims(&out_dims), a.dtype)?;
-        // SAFETY: All tensors are contiguous CUDA allocations with validated GEMM dimensions.
-        let rc = unsafe {
-            match a.dtype {
-                DType::BF16 => anima_op_gemm_bf16(
-                    a.cuda_ptr()?,
-                    b.cuda_ptr()?,
-                    std::ptr::null(),
-                    out.cuda_mut_ptr()?,
-                    batch_a as i32,
-                    m as i32,
-                    n as i32,
-                    k as i32,
-                    0,
-                    stride_a,
-                    stride_b,
-                    stride_c,
-                    ctx.compute_stream(),
-                ),
-                DType::F32 => anima_op_gemm_f32(
-                    a.cuda_ptr()?,
-                    b.cuda_ptr()?,
-                    std::ptr::null(),
-                    out.cuda_mut_ptr()?,
-                    batch_a as i32,
-                    m as i32,
-                    n as i32,
-                    k as i32,
-                    0,
-                    stride_a,
-                    stride_b,
-                    stride_c,
-                    ctx.compute_stream(),
-                ),
-                other => {
-                    return Err(Error::Unsupported(format!(
-                        "matmul unsupported for dtype {}",
-                        other.name()
-                    )));
-                }
+        match a.device() {
+            Device::Cpu => ops_cpu_nn::matmul_cpu(&a, &b, &out_dims, batch_a, batch_b, m, n, k),
+            #[cfg(feature = "cuda")]
+            Device::Cuda(ctx) => {
+                let stride_a = (m * k) as i64;
+                let stride_b = if batch_b == 1 { 0 } else { (k * n) as i64 };
+                let stride_c = (m * n) as i64;
+                let out = alloc_cuda_uninit(&ctx, Shape::from_dims(&out_dims), a.dtype)?;
+                // SAFETY: All tensors are contiguous CUDA allocations with validated GEMM dimensions.
+                let rc = unsafe {
+                    match a.dtype {
+                        DType::BF16 => anima_op_gemm_bf16(
+                            a.cuda_ptr()?,
+                            b.cuda_ptr()?,
+                            std::ptr::null(),
+                            out.cuda_mut_ptr()?,
+                            batch_a as i32,
+                            m as i32,
+                            n as i32,
+                            k as i32,
+                            0,
+                            stride_a,
+                            stride_b,
+                            stride_c,
+                            ctx.compute_stream(),
+                        ),
+                        DType::F32 => anima_op_gemm_f32(
+                            a.cuda_ptr()?,
+                            b.cuda_ptr()?,
+                            std::ptr::null(),
+                            out.cuda_mut_ptr()?,
+                            batch_a as i32,
+                            m as i32,
+                            n as i32,
+                            k as i32,
+                            0,
+                            stride_a,
+                            stride_b,
+                            stride_c,
+                            ctx.compute_stream(),
+                        ),
+                        other => {
+                            return Err(Error::Unsupported(format!(
+                                "matmul unsupported for dtype {}",
+                                other.name()
+                            )));
+                        }
+                    }
+                };
+                check_op("anima_op_gemm", rc)?;
+                Ok(out)
             }
-        };
-        check_op("anima_op_gemm", rc)?;
-        Ok(out)
+        }
     }
 
     pub fn linear(&self, weight: &Tensor, bias: Option<&Tensor>) -> Result<Tensor> {
@@ -351,6 +361,13 @@ impl Tensor {
                 expected: self.dtype,
                 actual: weight.dtype,
             });
+        }
+        if !self.device().same_device(&weight.device()) {
+            return Err(Error::DeviceMismatch(format!(
+                "linear device mismatch: {:?} vs {:?}",
+                self.device(),
+                weight.device()
+            )));
         }
         let x = self.contiguous()?;
         let w = weight.contiguous()?;
@@ -364,70 +381,78 @@ impl Tensor {
         }
         let m: usize = dims[..dims.len() - 1].iter().product();
         let b_contig = bias.map(Tensor::contiguous).transpose()?;
-        let bias_ptr = match &b_contig {
-            Some(bt) => {
-                if bt.dtype != x.dtype || bt.elem_count() != n {
-                    return Err(Error::ShapeMismatch(format!(
-                        "linear bias mismatch: expected len {n} ({}), got {} ({})",
-                        x.dtype.name(),
-                        bt.elem_count(),
-                        bt.dtype.name()
-                    )));
-                }
-                bt.cuda_ptr()?
+        if let Some(bt) = &b_contig {
+            if !bt.device().same_device(&x.device()) {
+                return Err(Error::DeviceMismatch(format!(
+                    "linear bias device mismatch: {:?} vs {:?}",
+                    bt.device(),
+                    x.device()
+                )));
             }
-            None => std::ptr::null(),
-        };
+            if bt.dtype != x.dtype || bt.elem_count() != n {
+                return Err(Error::ShapeMismatch(format!(
+                    "linear bias mismatch: expected len {n} ({}), got {} ({})",
+                    x.dtype.name(),
+                    bt.elem_count(),
+                    bt.dtype.name()
+                )));
+            }
+        }
         let mut out_dims = dims[..dims.len() - 1].to_vec();
         out_dims.push(n);
-        let ctx = x
-            .device()
-            .cuda_context()
-            .cloned()
-            .ok_or_else(|| Error::DeviceMismatch("linear requires CUDA".to_string()))?;
-        let out = alloc_cuda_uninit(&ctx, Shape::from_dims(&out_dims), x.dtype)?;
-        // SAFETY: All pointers come from validated contiguous CUDA tensors with matching dims.
-        let rc = unsafe {
-            match x.dtype {
-                DType::BF16 => anima_op_gemm_bf16(
-                    x.cuda_ptr()?,
-                    w.cuda_ptr()?,
-                    bias_ptr,
-                    out.cuda_mut_ptr()?,
-                    1,
-                    m as i32,
-                    n as i32,
-                    k as i32,
-                    1,
-                    0,
-                    0,
-                    0,
-                    ctx.compute_stream(),
-                ),
-                DType::F32 => anima_op_gemm_f32(
-                    x.cuda_ptr()?,
-                    w.cuda_ptr()?,
-                    bias_ptr,
-                    out.cuda_mut_ptr()?,
-                    1,
-                    m as i32,
-                    n as i32,
-                    k as i32,
-                    1,
-                    0,
-                    0,
-                    0,
-                    ctx.compute_stream(),
-                ),
-                other => {
-                    return Err(Error::Unsupported(format!(
-                        "linear unsupported for dtype {}",
-                        other.name()
-                    )));
-                }
+        match x.device() {
+            Device::Cpu => ops_cpu_nn::linear_cpu(&x, &w, b_contig.as_ref(), &out_dims, m, n, k),
+            #[cfg(feature = "cuda")]
+            Device::Cuda(ctx) => {
+                let bias_ptr = match &b_contig {
+                    Some(bt) => bt.cuda_ptr()?,
+                    None => std::ptr::null(),
+                };
+                let out = alloc_cuda_uninit(&ctx, Shape::from_dims(&out_dims), x.dtype)?;
+                // SAFETY: All pointers come from validated contiguous CUDA tensors with matching dims.
+                let rc = unsafe {
+                    match x.dtype {
+                        DType::BF16 => anima_op_gemm_bf16(
+                            x.cuda_ptr()?,
+                            w.cuda_ptr()?,
+                            bias_ptr,
+                            out.cuda_mut_ptr()?,
+                            1,
+                            m as i32,
+                            n as i32,
+                            k as i32,
+                            1,
+                            0,
+                            0,
+                            0,
+                            ctx.compute_stream(),
+                        ),
+                        DType::F32 => anima_op_gemm_f32(
+                            x.cuda_ptr()?,
+                            w.cuda_ptr()?,
+                            bias_ptr,
+                            out.cuda_mut_ptr()?,
+                            1,
+                            m as i32,
+                            n as i32,
+                            k as i32,
+                            1,
+                            0,
+                            0,
+                            0,
+                            ctx.compute_stream(),
+                        ),
+                        other => {
+                            return Err(Error::Unsupported(format!(
+                                "linear unsupported for dtype {}",
+                                other.name()
+                            )));
+                        }
+                    }
+                };
+                check_op("anima_op_gemm(linear)", rc)?;
+                Ok(out)
             }
-        };
-        check_op("anima_op_gemm(linear)", rc)?;
-        Ok(out)
+        }
     }
 }

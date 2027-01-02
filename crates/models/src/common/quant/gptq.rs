@@ -1,4 +1,9 @@
+use std::sync::Once;
+
 use anyhow::{Result, bail};
+use faer::linalg::solvers::Solve;
+use faer::{Mat, Par, Side};
+use rayon::prelude::*;
 
 use super::calibrate::LayerCalibration;
 use super::dequant::{
@@ -11,22 +16,32 @@ use super::quantize_ops::{
     quantize_nvfp4_f32_with_calibration,
 };
 
+static FAER_SEQ_INIT: Once = Once::new();
+
+/// Ensure `faer`'s global parallelism defaults to sequential so small decompositions
+/// (`40x40` eigen, `128x128` Cholesky) do not suffer rayon spin overhead.
+pub(crate) fn ensure_faer_seq_global() {
+    FAER_SEQ_INIT.call_once(|| {
+        faer::set_global_parallelism(Par::Seq);
+    });
+}
+
 pub(crate) fn cholesky_lower(mat: &[f64], n: usize) -> Option<Vec<f64>> {
+    if n == 0 {
+        return Some(Vec::new());
+    }
+    ensure_faer_seq_global();
+    let h = Mat::from_fn(n, n, |i, j| mat[i * n + j]);
+    let llt = h.llt(Side::Lower).ok()?;
+    let l_mat = llt.L();
     let mut l = vec![0.0f64; n * n];
     for i in 0..n {
+        let diag = l_mat[(i, i)];
+        if diag <= 1e-6 || !diag.is_finite() {
+            return None;
+        }
         for j in 0..=i {
-            let mut s = mat[i * n + j];
-            for k in 0..j {
-                s -= l[i * n + k] * l[j * n + k];
-            }
-            if i == j {
-                if s <= 1e-12 || !s.is_finite() {
-                    return None;
-                }
-                l[i * n + i] = s.sqrt();
-            } else {
-                l[i * n + j] = s / l[j * n + j];
-            }
+            l[i * n + j] = l_mat[(i, j)];
         }
     }
     Some(l)
@@ -75,35 +90,36 @@ pub(crate) fn tempered_channel_importance(calib: &LayerCalibration) -> Vec<f32> 
 }
 
 fn factor_damped_corr(corr: &[f64], scales: &[f64], tile: usize, damp: f64) -> Option<Vec<f64>> {
+    ensure_faer_seq_global();
     let keep = 1.0 - damp;
-    let mut h = vec![0.0f64; tile * tile];
+    let h = Mat::from_fn(tile, tile, |i, j| {
+        let c = if i == j {
+            1.0
+        } else {
+            keep * corr[i * tile + j]
+        };
+        scales[i] * c * scales[j]
+    });
+    let llt = h.llt(Side::Lower).ok()?;
+    let mut h_inv = Mat::identity(tile, tile);
+    llt.solve_in_place(h_inv.as_mut());
     for i in 0..tile {
-        for j in 0..tile {
-            let c = if i == j {
-                1.0
-            } else {
-                keep * corr[i * tile + j]
-            };
-            h[i * tile + j] = scales[i] * c * scales[j];
+        for j in (i + 1)..tile {
+            let v = 0.5 * (h_inv[(i, j)] + h_inv[(j, i)]);
+            h_inv[(i, j)] = v;
+            h_inv[(j, i)] = v;
         }
     }
-    let l = cholesky_lower(&h, tile)?;
-    let l_inv = invert_lower(&l, tile);
-    let mut h_inv = vec![0.0f64; tile * tile];
-    for i in 0..tile {
-        for j in i..tile {
-            let s: f64 = (j..tile)
-                .map(|k| l_inv[k * tile + i] * l_inv[k * tile + j])
-                .sum();
-            h_inv[i * tile + j] = s;
-            h_inv[j * tile + i] = s;
-        }
-    }
-    let l_hinv = cholesky_lower(&h_inv, tile)?;
+    let llt_inv = h_inv.llt(Side::Lower).ok()?;
+    let l_mat = llt_inv.L();
     let mut u = vec![0.0f64; tile * tile];
     for i in 0..tile {
+        let diag = l_mat[(i, i)];
+        if diag <= 1e-6 || !diag.is_finite() {
+            return None;
+        }
         for j in i..tile {
-            u[i * tile + j] = l_hinv[j * tile + i];
+            u[i * tile + j] = l_mat[(j, i)];
         }
     }
     Some(u)
@@ -198,9 +214,17 @@ fn select_nvfp4_scale_weighted(group: &[f32], weights: &[f32], amax: f32, scale_
 }
 
 pub(crate) fn precompute_tile_factors(calib: &LayerCalibration) -> Vec<Option<Vec<f64>>> {
-    (0..calib.n_tiles())
-        .map(|t| compute_gptq_cholesky_upper(&calib.normalized_tile_h(t), calib.tile_size))
-        .collect()
+    let n_tiles = calib.n_tiles();
+    if n_tiles >= 4 {
+        (0..n_tiles)
+            .into_par_iter()
+            .map(|t| compute_gptq_cholesky_upper(&calib.normalized_tile_h(t), calib.tile_size))
+            .collect()
+    } else {
+        (0..n_tiles)
+            .map(|t| compute_gptq_cholesky_upper(&calib.normalized_tile_h(t), calib.tile_size))
+            .collect()
+    }
 }
 
 fn validate_shape(

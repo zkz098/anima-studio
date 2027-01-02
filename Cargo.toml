@@ -58,6 +58,8 @@ foldhash = "0.2"
 mimalloc = "0.1"
 tar = { version = "0.4", default-features = false }
 zstd = { version = "0.13", default-features = false, features = ["zstdmt"] }
+rayon = "1.12"
+faer = { version = "0.24", default-features = false, features = ["std", "rayon", "linalg"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "warn"

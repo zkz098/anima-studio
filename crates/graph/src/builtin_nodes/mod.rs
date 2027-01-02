@@ -2,7 +2,6 @@
 mod anima_e2e_tests;
 mod image_nodes;
 mod image_schemas;
-#[cfg(feature = "cuda")]
 pub mod native_nodes;
 mod nodes;
 mod pool;
@@ -46,7 +45,7 @@ fn select_device_and_dtype() -> (Device, DType) {
             return (dev, DType::BF16);
         }
     }
-    (Device::Cpu, DType::F32)
+    (Device::Cpu, DType::BF16)
 }
 
 /// Build a `NodeRegistry` populated with the core Anima workflow nodes.

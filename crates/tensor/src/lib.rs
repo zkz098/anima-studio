@@ -5,9 +5,9 @@ pub mod dtype;
 pub mod error;
 pub mod nn;
 pub mod ops;
+mod ops_cpu;
+mod ops_cpu_nn;
 pub mod ops_linalg;
-#[cfg(not(feature = "cuda"))]
-mod ops_stubs;
 pub mod shape;
 pub mod storage;
 pub mod tensor;

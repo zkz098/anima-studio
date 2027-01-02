@@ -7,9 +7,12 @@ pub mod runtime;
 pub mod sampler;
 pub mod vae_nhwc;
 
+#[cfg(feature = "cuda")]
 use std::sync::Arc;
 
-use anima_tensor::{CudaContext, DType, Error, Result, Shape, Tensor};
+#[cfg(feature = "cuda")]
+use anima_tensor::{CudaContext, Shape};
+use anima_tensor::{DType, Device, Error, Result, Tensor};
 
 pub use self::attention::*;
 pub use self::dit_fused::*;
@@ -19,27 +22,6 @@ pub use self::quantize::*;
 pub use self::runtime::*;
 pub use self::sampler::*;
 pub use self::vae_nhwc::*;
-
-pub(super) fn cuda_ctx_of(t: &Tensor) -> Result<&Arc<CudaContext>> {
-    match t.storage() {
-        anima_tensor::Storage::Cuda(buf) => Ok(buf.ctx()),
-        anima_tensor::Storage::Cpu(_) => Err(Error::DeviceMismatch(
-            "expected CUDA tensor in anima_cuda_ops::native".to_string(),
-        )),
-    }
-}
-
-pub(super) fn require_same_ctx(a: &Arc<CudaContext>, t: &Tensor, name: &str) -> Result<()> {
-    let b = cuda_ctx_of(t)?;
-    if a.ordinal() != b.ordinal() {
-        return Err(Error::DeviceMismatch(format!(
-            "{name} is on CUDA {}, expected CUDA {}",
-            b.ordinal(),
-            a.ordinal()
-        )));
-    }
-    Ok(())
-}
 
 pub(super) fn require_dtype(t: &Tensor, expected: DType, name: &str) -> Result<()> {
     if t.dtype() != expected {
@@ -55,12 +37,46 @@ pub(super) fn require_dtype(t: &Tensor, expected: DType, name: &str) -> Result<(
 pub(super) fn require_contig(t: &Tensor, name: &str) -> Result<()> {
     if !t.is_contiguous() {
         return Err(Error::InvalidArg(format!(
-            "{name} must be contiguous for native CUDA op"
+            "{name} must be contiguous for native op"
         )));
     }
     Ok(())
 }
 
+pub(super) fn require_same_device(a: &Device, t: &Tensor, name: &str) -> Result<()> {
+    if !a.same_device(&t.device()) {
+        return Err(Error::DeviceMismatch(format!(
+            "{name} is on {:?}, expected {a:?}",
+            t.device()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
+pub(super) fn cuda_ctx_of(t: &Tensor) -> Result<&Arc<CudaContext>> {
+    match t.storage() {
+        anima_tensor::Storage::Cuda(buf) => Ok(buf.ctx()),
+        anima_tensor::Storage::Cpu(_) => Err(Error::DeviceMismatch(
+            "expected CUDA tensor in anima_cuda_ops::native".to_string(),
+        )),
+    }
+}
+
+#[cfg(feature = "cuda")]
+pub(super) fn require_same_ctx(a: &Arc<CudaContext>, t: &Tensor, name: &str) -> Result<()> {
+    let b = cuda_ctx_of(t)?;
+    if a.ordinal() != b.ordinal() {
+        return Err(Error::DeviceMismatch(format!(
+            "{name} is on CUDA {}, expected CUDA {}",
+            b.ordinal(),
+            a.ordinal()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(feature = "cuda")]
 pub(super) fn require_cuda_contig<'a>(
     t: &'a Tensor,
     expected: DType,
@@ -71,6 +87,7 @@ pub(super) fn require_cuda_contig<'a>(
     cuda_ctx_of(t)
 }
 
+#[cfg(feature = "cuda")]
 pub(super) fn alloc_uninit<S: Into<Shape>>(
     ctx: &Arc<CudaContext>,
     shape: S,
@@ -83,6 +100,7 @@ pub(super) fn alloc_uninit<S: Into<Shape>>(
     Ok(unsafe { Tensor::from_raw_cuda_owned(Arc::clone(ctx), ptr, shape, dtype) })
 }
 
+#[cfg(feature = "cuda")]
 pub(super) fn alloc_uninit_padded<S: Into<Shape>>(
     ctx: &Arc<CudaContext>,
     shape: S,
@@ -98,6 +116,7 @@ pub(super) fn alloc_uninit_padded<S: Into<Shape>>(
     })
 }
 
+#[cfg(feature = "cuda")]
 pub(super) fn check_rc(op: &'static str, rc: i32) -> Result<()> {
     if rc == 0 {
         Ok(())

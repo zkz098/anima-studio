@@ -279,3 +279,117 @@ fn ops_matmul_nn_layers_and_weight_store() {
     assert_eq!(max_diff_f32(&loaded_f32, &exp_w), 0.0);
     let _ = std::fs::remove_file(&tmp_path);
 }
+
+#[test]
+fn cpu_vs_cuda_parity_f32_and_bf16() {
+    let cuda = Device::new_cuda(0).expect("cuda 0");
+    let cpu = Device::Cpu;
+    let (m, k, n) = (17, 32, 24);
+    let x_vals = det(m * k, 3.0, 0.2);
+    let b_vals = det(k, 1.0, -0.3);
+    let w_vals = det(n * k, 1.0, 0.0);
+    let bias_vals = det(n, 0.4, 0.1);
+    let nw_vals = det(k, 0.5, 1.0);
+    let nb_vals = det(k, 0.2, 0.0);
+    let gn_vals = det(2 * 8 * 4 * 4, 2.0, 0.1);
+
+    for (dtype, atol, rtol) in [
+        (DType::F32, 1e-4f32, 1e-4f32),
+        (DType::BF16, 2e-2f32, 1e-2f32),
+    ] {
+        let mk = |v: &[f32], s: &[usize], d: &Device| {
+            Tensor::from_slice(v, s, d)
+                .expect("from_slice")
+                .to_dtype(dtype)
+                .expect("cast")
+        };
+        let to_f32 = |t: &Tensor| {
+            t.to_device(&Device::Cpu)
+                .expect("d2h")
+                .to_dtype(DType::F32)
+                .expect("f32")
+                .to_vec1::<f32>()
+                .expect("v")
+        };
+
+        let xc = mk(&x_vals, &[m, k], &cpu);
+        let xg = mk(&x_vals, &[m, k], &cuda);
+        let bc = mk(&b_vals, &[k], &cpu);
+        let bg = mk(&b_vals, &[k], &cuda);
+
+        let check = |name: &str, a: Tensor, b: Tensor| {
+            let va = to_f32(&a);
+            let vb = to_f32(&b);
+            assert_eq!(va.len(), vb.len());
+            for (i, (&x, &y)) in va.iter().zip(vb.iter()).enumerate() {
+                let diff = (x - y).abs();
+                let limit = atol + rtol * y.abs();
+                assert!(
+                    diff <= limit,
+                    "{name} ({dtype:?}) idx={i}: cpu={x} cuda={y} diff={diff} > limit={limit}"
+                );
+            }
+        };
+
+        check(
+            "broadcast_add",
+            xc.broadcast_add(&bc).unwrap(),
+            xg.broadcast_add(&bg).unwrap(),
+        );
+        check("gelu", xc.gelu().unwrap(), xg.gelu().unwrap());
+        check("silu", xc.silu().unwrap(), xg.silu().unwrap());
+        check(
+            "softmax_last_dim",
+            xc.softmax_last_dim().unwrap(),
+            xg.softmax_last_dim().unwrap(),
+        );
+
+        let wc = mk(&w_vals, &[n, k], &cpu);
+        let wg = mk(&w_vals, &[n, k], &cuda);
+        let biasc = mk(&bias_vals, &[n], &cpu);
+        let biasg = mk(&bias_vals, &[n], &cuda);
+        check(
+            "matmul",
+            xc.matmul(&wc.transpose(0, 1).unwrap()).unwrap(),
+            xg.matmul(&wg.transpose(0, 1).unwrap()).unwrap(),
+        );
+        check(
+            "linear",
+            xc.linear(&wc, Some(&biasc)).unwrap(),
+            xg.linear(&wg, Some(&biasg)).unwrap(),
+        );
+
+        let nwc = mk(&nw_vals, &[k], &cpu);
+        let nwg = mk(&nw_vals, &[k], &cuda);
+        let nbc = mk(&nb_vals, &[k], &cpu);
+        let nbg = mk(&nb_vals, &[k], &cuda);
+        check(
+            "rmsnorm",
+            RmsNorm::new(nwc.clone(), 1e-6).forward(&xc).unwrap(),
+            RmsNorm::new(nwg.clone(), 1e-6).forward(&xg).unwrap(),
+        );
+        check(
+            "layernorm",
+            LayerNorm::new(Some(nwc), Some(nbc), 1e-5)
+                .forward(&xc)
+                .unwrap(),
+            LayerNorm::new(Some(nwg), Some(nbg), 1e-5)
+                .forward(&xg)
+                .unwrap(),
+        );
+
+        let gnc = mk(&gn_vals, &[2, 8, 4, 4], &cpu);
+        let gng = mk(&gn_vals, &[2, 8, 4, 4], &cuda);
+        check(
+            "groupnorm",
+            GroupNorm::new(None, None, 4, 8, 1e-5)
+                .unwrap()
+                .forward(&gnc)
+                .unwrap(),
+            GroupNorm::new(None, None, 4, 8, 1e-5)
+                .unwrap()
+                .forward(&gng)
+                .unwrap(),
+        );
+    }
+}

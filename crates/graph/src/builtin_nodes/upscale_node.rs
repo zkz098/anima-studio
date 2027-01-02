@@ -1,6 +1,5 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
-#[cfg(feature = "cuda")]
 use std::sync::Arc;
 
 use anima_core::{NodeSchema, PortSchema, PortType, Value, WidgetConfig};
@@ -74,7 +73,6 @@ impl NeuralUpscaleNode {
     }
 }
 
-#[cfg(feature = "cuda")]
 fn nhwc_to_nchw_f32(img: &anima_tensor::Tensor) -> Result<anima_tensor::Tensor> {
     let img_4d = match img.rank() {
         4 => img.clone(),
@@ -114,7 +112,6 @@ fn nhwc_to_nchw_f32(img: &anima_tensor::Tensor) -> Result<anima_tensor::Tensor> 
     )?)
 }
 
-#[cfg(feature = "cuda")]
 fn nchw_to_nhwc_cpu_f32(img: &anima_tensor::Tensor) -> Result<anima_tensor::Tensor> {
     let (b, c, h, w) = img.dims4()?;
     let vals = img.contiguous()?.to_dtype(DType::F32)?.to_vec1::<f32>()?;
@@ -162,46 +159,38 @@ impl NodeExecutor for NeuralUpscaleNode {
                 "NeuralUpscale requires a model_name (.safetensors file in models/upscale_models/)"
             );
         }
-        #[cfg(not(feature = "cuda"))]
-        {
-            let _ = (image, &self.models_dir, &self.device, self.dtype);
-            bail!("NeuralUpscale requires CUDA build (--features cuda)");
-        }
-        #[cfg(feature = "cuda")]
-        {
-            use anyhow::Context;
-            let tile_size = params
-                .get("tile_size")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(512)
-                .clamp(64, 2048) as usize;
-            let tile_overlap = params
-                .get("tile_overlap")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(32)
-                .clamp(0, (tile_size / 2) as u64) as usize;
+        use anyhow::Context;
+        let tile_size = params
+            .get("tile_size")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(512)
+            .clamp(64, 2048) as usize;
+        let tile_overlap = params
+            .get("tile_overlap")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(32)
+            .clamp(0, (tile_size / 2) as u64) as usize;
 
-            let path = self.models_dir.join("upscale_models").join(model_name);
-            let store = Arc::new(
-                anima_tensor::WeightStore::from_safetensors_file(&path, self.dtype, &self.device)
-                    .with_context(|| format!("failed to load upscale model {}", path.display()))?,
-            );
-            let upscaler =
-                anima_models::common::NativeUpscaler::from_var_prefix(&store.var_prefix())
-                    .with_context(|| format!("failed to parse upscale model {}", path.display()))?;
-            let nchw = nhwc_to_nchw_f32(image.as_ref())?.to_device(&self.device)?;
-            let upscaled_nchw = if tile_size > 0 {
-                let _ = tile_overlap;
-                upscaler.forward_nchw(&nchw)?
-            } else {
-                upscaler.forward_nchw(&nchw)?
-            };
-            let out_nhwc = nchw_to_nhwc_cpu_f32(&upscaled_nchw)?;
-            Ok(HashMap::from([(
-                "image".into(),
-                Value::Image(Arc::new(out_nhwc)),
-            )]))
-        }
+        let path = self.models_dir.join("upscale_models").join(model_name);
+        let store = Arc::new(
+            anima_tensor::WeightStore::from_safetensors_file(&path, self.dtype, &self.device)
+                .with_context(|| format!("failed to load upscale model {}", path.display()))?,
+        );
+        let upscaler =
+            anima_models::common::NativeUpscaler::from_var_prefix(&store.var_prefix())
+                .with_context(|| format!("failed to parse upscale model {}", path.display()))?;
+        let nchw = nhwc_to_nchw_f32(image.as_ref())?.to_device(&self.device)?;
+        let upscaled_nchw = if tile_size > 0 {
+            let _ = tile_overlap;
+            upscaler.forward_nchw(&nchw)?
+        } else {
+            upscaler.forward_nchw(&nchw)?
+        };
+        let out_nhwc = nchw_to_nhwc_cpu_f32(&upscaled_nchw)?;
+        Ok(HashMap::from([(
+            "image".into(),
+            Value::Image(Arc::new(out_nhwc)),
+        )]))
     }
 }
 

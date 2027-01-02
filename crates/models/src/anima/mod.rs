@@ -1,5 +1,4 @@
 pub mod dit;
-#[cfg(feature = "cuda")]
 pub mod pipeline;
 pub mod runtime_config;
 pub mod sampler;
@@ -7,12 +6,10 @@ pub mod text_encoder;
 pub mod vae;
 
 pub use dit::*;
-#[cfg(feature = "cuda")]
 pub use pipeline::*;
 pub use runtime_config::*;
 pub use sampler::*;
 pub use text_encoder::*;
-#[cfg(feature = "cuda")]
 pub use vae::*;
 
 #[cfg(test)]

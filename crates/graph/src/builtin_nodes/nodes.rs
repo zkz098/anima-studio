@@ -2,9 +2,10 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use anima_core::{AutoEncoder, LatentTensor, NodeSchema, ParsedPrompt, ServerEvent, Value};
-#[cfg(feature = "cuda")]
-use anima_core::{ConditioningEntry, TextEncoder};
+use anima_core::{
+    AutoEncoder, ConditioningEntry, LatentTensor, NodeSchema, ParsedPrompt, ServerEvent,
+    TextEncoder, Value,
+};
 use anima_tensor::{DType, Device, Tensor};
 use anima_weights::{LoraPatch, ModelArchitecture, ModelPatcher, inspect_safetensors};
 use anyhow::{Context, Result, bail};
@@ -162,13 +163,11 @@ impl NodeExecutor for LoadLoraNode {
     }
 }
 
-#[cfg(feature = "cuda")]
 struct PooledNativeTe {
     inner: super::native_nodes::LoadedNativeTe,
     anima_tok: Option<Arc<anima_models::anima::AnimaTokenizer>>,
 }
 
-#[cfg(feature = "cuda")]
 impl TextEncoder for PooledNativeTe {
     fn name(&self) -> &str {
         match &self.inner {
@@ -218,83 +217,67 @@ impl NodeExecutor for LoadTextEncoderNode {
         _inputs: &HashMap<String, Value>,
         params: &HashMap<String, serde_json::Value>,
     ) -> Result<HashMap<String, Value>> {
-        #[cfg(not(feature = "cuda"))]
-        {
-            let _ = (
-                params,
-                &self.models_dir,
-                &self.device,
-                self.dtype,
-                &self.pool,
-            );
-            bail!("LoadTextEncoder requires CUDA build (--features cuda)");
-        }
-        #[cfg(feature = "cuda")]
-        {
-            use anima_models::anima::AnimaTokenizer;
-            use anima_models::common::{Qwen3OutputMode, Qwen3PromptProfile};
+        use anima_models::anima::AnimaTokenizer;
+        use anima_models::common::{Qwen3OutputMode, Qwen3PromptProfile};
 
-            let name = params
-                .get("te_name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("qwen_3_06b_base.safetensors");
-            let path = self.models_dir.join("text_encoders").join(name);
-            let arch = inspect_safetensors(&path, "text_encoders")
-                .map(|i| i.architecture)
-                .unwrap_or(ModelArchitecture::Qwen3TextEncoder);
-            let tok_dir = if arch == ModelArchitecture::Qwen35TextEncoder {
-                let local = self.models_dir.join("qwen35_tokenizer");
-                if local.exists() {
-                    local
-                } else {
-                    PathBuf::from("/home/zkz098/ComfyUI/comfy/text_encoders/qwen35_tokenizer")
-                }
+        let name = params
+            .get("te_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("qwen_3_06b_base.safetensors");
+        let path = self.models_dir.join("text_encoders").join(name);
+        let arch = inspect_safetensors(&path, "text_encoders")
+            .map(|i| i.architecture)
+            .unwrap_or(ModelArchitecture::Qwen3TextEncoder);
+        let tok_dir = if arch == ModelArchitecture::Qwen35TextEncoder {
+            let local = self.models_dir.join("qwen35_tokenizer");
+            if local.exists() {
+                local
             } else {
-                AnimaTokenizer::resolve_dir(Some(&self.models_dir))
-            };
-            let (out_mode, profile) = match arch {
-                ModelArchitecture::Qwen34BTextEncoder => (
-                    Qwen3OutputMode::HiddenLayer(-2),
-                    Qwen3PromptProfile::ZImage { thinking: true },
-                ),
-                ModelArchitecture::Qwen3VLTextEncoder => (
-                    Qwen3OutputMode::MultiLayerConcat(vec![4, 8, 12, 16, 20, 24, 28, 32]),
-                    Qwen3PromptProfile::Flux3,
-                ),
-                _ => (
-                    Qwen3OutputMode::LastHiddenNormed,
-                    Qwen3PromptProfile::Qwen3VLInstruct,
-                ),
-            };
-            let loaded = self.pool.get_or_load_native_te(
-                &path,
-                &tok_dir,
-                out_mode,
-                profile,
-                &self.device,
-                self.dtype,
-            )?;
-            let anima_tok = if arch == ModelArchitecture::Qwen3TextEncoder {
-                Some(Arc::new(AnimaTokenizer::from_dir(&tok_dir)?))
-            } else {
-                None
-            };
-            let te: Arc<dyn TextEncoder> = Arc::new(PooledNativeTe {
-                inner: loaded,
-                anima_tok,
-            });
-            Ok(HashMap::from([(
-                "text_encoder".into(),
-                Value::TextEncoder(te),
-            )]))
-        }
+                PathBuf::from("/home/zkz098/ComfyUI/comfy/text_encoders/qwen35_tokenizer")
+            }
+        } else {
+            AnimaTokenizer::resolve_dir(Some(&self.models_dir))
+        };
+        let (out_mode, profile) = match arch {
+            ModelArchitecture::Qwen34BTextEncoder => (
+                Qwen3OutputMode::HiddenLayer(-2),
+                Qwen3PromptProfile::ZImage { thinking: true },
+            ),
+            ModelArchitecture::Qwen3VLTextEncoder => (
+                Qwen3OutputMode::MultiLayerConcat(vec![4, 8, 12, 16, 20, 24, 28, 32]),
+                Qwen3PromptProfile::Flux3,
+            ),
+            _ => (
+                Qwen3OutputMode::LastHiddenNormed,
+                Qwen3PromptProfile::Qwen3VLInstruct,
+            ),
+        };
+        let loaded = self.pool.get_or_load_native_te(
+            &path,
+            &tok_dir,
+            out_mode,
+            profile,
+            &self.device,
+            self.dtype,
+        )?;
+        let anima_tok = if arch == ModelArchitecture::Qwen3TextEncoder {
+            Some(Arc::new(AnimaTokenizer::from_dir(&tok_dir)?))
+        } else {
+            None
+        };
+        let te: Arc<dyn TextEncoder> = Arc::new(PooledNativeTe {
+            inner: loaded,
+            anima_tok,
+        });
+        Ok(HashMap::from([(
+            "text_encoder".into(),
+            Value::TextEncoder(te),
+        )]))
     }
 }
 
-#[cfg(feature = "cuda")]
 struct PooledNativeVae(Arc<dyn AutoEncoder>);
 
-#[cfg(feature = "cuda")]
 impl AutoEncoder for PooledNativeVae {
     fn latent_channels(&self) -> usize {
         self.0.latent_channels()
@@ -340,30 +323,16 @@ impl NodeExecutor for LoadVaeNode {
         _inputs: &HashMap<String, Value>,
         params: &HashMap<String, serde_json::Value>,
     ) -> Result<HashMap<String, Value>> {
-        #[cfg(not(feature = "cuda"))]
-        {
-            let _ = (
-                params,
-                &self.models_dir,
-                &self.device,
-                self.dtype,
-                &self.pool,
-            );
-            bail!("LoadVAE requires CUDA build (--features cuda)");
-        }
-        #[cfg(feature = "cuda")]
-        {
-            let name = params
-                .get("vae_name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("qwen_image_vae.safetensors");
-            let path = self.models_dir.join("vae").join(name);
-            let inner = self
-                .pool
-                .get_or_load_native_vae(&path, &self.device, self.dtype)?;
-            let vae: Arc<dyn AutoEncoder> = Arc::new(PooledNativeVae(inner));
-            Ok(HashMap::from([("vae".into(), Value::Vae(vae))]))
-        }
+        let name = params
+            .get("vae_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("qwen_image_vae.safetensors");
+        let path = self.models_dir.join("vae").join(name);
+        let inner = self
+            .pool
+            .get_or_load_native_vae(&path, &self.device, self.dtype)?;
+        let vae: Arc<dyn AutoEncoder> = Arc::new(PooledNativeVae(inner));
+        Ok(HashMap::from([("vae".into(), Value::Vae(vae))]))
     }
 }
 
@@ -456,137 +425,129 @@ impl NodeExecutor for KSamplerNode {
         inputs: &HashMap<String, Value>,
         params: &HashMap<String, serde_json::Value>,
     ) -> Result<HashMap<String, Value>> {
-        #[cfg(not(feature = "cuda"))]
+        use std::str::FromStr;
+
+        use anima_models::anima::sample_anima_flow;
+        use anima_models::common::SchedulerKind;
+        use anima_models::common::native::{NativeSamplerKind, NativeSamplerOptions};
+
+        use super::native_nodes::{
+            LoadedNativeDit, execute_native_flux3_ksampler, execute_native_moss_ksampler,
+            execute_native_zimage_ksampler,
+        };
+
+        let model_handle = match inputs.get("model") {
+            Some(Value::Model(m)) => m,
+            _ => bail!("KSampler requires a Model input"),
+        };
+        let model_path = model_handle
+            .source_path()
+            .context("model handle has no source path")?;
+        let positive: &ConditioningEntry = match inputs.get("positive") {
+            Some(Value::Conditioning(c)) => {
+                c.first().context("positive conditioning list is empty")?
+            }
+            _ => bail!("KSampler requires a positive Conditioning input"),
+        };
+        let negative: Option<&ConditioningEntry> = match inputs.get("negative") {
+            Some(Value::Conditioning(c)) => c.first(),
+            _ => None,
+        };
+        let latent_in = match inputs.get("latent_image") {
+            Some(Value::Latent(l)) => l,
+            _ => bail!("KSampler requires a Latent input"),
+        };
+
+        let dims = latent_in.tensor.dims();
+        let (lh, lw) = match dims.len() {
+            5 => (dims[3], dims[4]),
+            4 => (dims[2], dims[3]),
+            r => bail!("unexpected latent rank {r}"),
+        };
+        let ds = latent_in.downscale_factor;
+        let width = lw * ds;
+        let height = lh * ds;
+        let steps = params.get("steps").and_then(|v| v.as_u64()).unwrap_or(24) as usize;
+        let cfg = params.get("cfg").and_then(|v| v.as_f64()).unwrap_or(4.5) as f32;
+        let shift = params.get("shift").and_then(|v| v.as_f64()).unwrap_or(3.0) as f32;
+        let seed = params.get("seed").and_then(|v| v.as_u64()).unwrap_or(42);
+        let denoise = params
+            .get("denoise")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(1.0)
+            .clamp(0.0, 1.0) as f32;
+        let sampler = match params
+            .get("sampler_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("dpmpp_2m")
+            .to_ascii_lowercase()
+            .as_str()
         {
-            let _ = (ctx, inputs, params, &self.device, self.dtype, &self.pool);
-            bail!("KSampler requires CUDA build (--features cuda)");
-        }
-        #[cfg(feature = "cuda")]
-        {
-            use std::str::FromStr;
+            "euler" | "euler_a" | "euler_ancestral" => NativeSamplerKind::Euler,
+            "heun" => NativeSamplerKind::Heun,
+            _ => NativeSamplerKind::DpmPlusPlus2M,
+        };
+        let scheduler = params
+            .get("scheduler")
+            .and_then(|v| v.as_str())
+            .and_then(|s| SchedulerKind::from_str(s).ok())
+            .unwrap_or_default();
+        let opts = NativeSamplerOptions {
+            width,
+            height,
+            steps: steps.max(1),
+            cfg,
+            shift,
+            seed,
+            sampler,
+            scheduler,
+            denoise,
+            init_latent: (denoise < 1.0 - 1e-6).then(|| latent_in.tensor.clone()),
+            noise_mask: latent_in.noise_mask.clone(),
+            ..Default::default()
+        };
 
-            use anima_models::anima::sample_anima_flow;
-            use anima_models::common::SchedulerKind;
-            use anima_models::common::native::{NativeSamplerKind, NativeSamplerOptions};
-
-            use super::native_nodes::{
-                LoadedNativeDit, execute_native_flux3_ksampler, execute_native_moss_ksampler,
-                execute_native_zimage_ksampler,
-            };
-
-            let model_handle = match inputs.get("model") {
-                Some(Value::Model(m)) => m,
-                _ => bail!("KSampler requires a Model input"),
-            };
-            let model_path = model_handle
-                .source_path()
-                .context("model handle has no source path")?;
-            let positive: &ConditioningEntry = match inputs.get("positive") {
-                Some(Value::Conditioning(c)) => {
-                    c.first().context("positive conditioning list is empty")?
-                }
-                _ => bail!("KSampler requires a positive Conditioning input"),
-            };
-            let negative: Option<&ConditioningEntry> = match inputs.get("negative") {
-                Some(Value::Conditioning(c)) => c.first(),
-                _ => None,
-            };
-            let latent_in = match inputs.get("latent_image") {
-                Some(Value::Latent(l)) => l,
-                _ => bail!("KSampler requires a Latent input"),
-            };
-
-            let dims = latent_in.tensor.dims();
-            let (lh, lw) = match dims.len() {
-                5 => (dims[3], dims[4]),
-                4 => (dims[2], dims[3]),
-                r => bail!("unexpected latent rank {r}"),
-            };
-            let ds = latent_in.downscale_factor;
-            let width = lw * ds;
-            let height = lh * ds;
-            let steps = params.get("steps").and_then(|v| v.as_u64()).unwrap_or(24) as usize;
-            let cfg = params.get("cfg").and_then(|v| v.as_f64()).unwrap_or(4.5) as f32;
-            let shift = params.get("shift").and_then(|v| v.as_f64()).unwrap_or(3.0) as f32;
-            let seed = params.get("seed").and_then(|v| v.as_u64()).unwrap_or(42);
-            let denoise = params
-                .get("denoise")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(1.0)
-                .clamp(0.0, 1.0) as f32;
-            let sampler = match params
-                .get("sampler_name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("dpmpp_2m")
-                .to_ascii_lowercase()
-                .as_str()
-            {
-                "euler" | "euler_a" | "euler_ancestral" => NativeSamplerKind::Euler,
-                "heun" => NativeSamplerKind::Heun,
-                _ => NativeSamplerKind::DpmPlusPlus2M,
-            };
-            let scheduler = params
-                .get("scheduler")
-                .and_then(|v| v.as_str())
-                .and_then(|s| SchedulerKind::from_str(s).ok())
-                .unwrap_or_default();
-            let opts = NativeSamplerOptions {
-                width,
-                height,
-                steps: steps.max(1),
-                cfg,
-                shift,
-                seed,
-                sampler,
-                scheduler,
-                denoise,
-                init_latent: (denoise < 1.0 - 1e-6).then(|| latent_in.tensor.clone()),
-                noise_mask: latent_in.noise_mask.clone(),
-                ..Default::default()
-            };
-
-            let dit = self.pool.get_or_load_native_dit(
-                std::path::Path::new(model_path),
-                &self.device,
-                self.dtype,
-            )?;
-            let out_latent = match &dit {
-                LoadedNativeDit::ZImage(m) => {
-                    execute_native_zimage_ksampler(m, positive, negative, &opts, &self.device)?
-                }
-                LoadedNativeDit::Flux3(m) => {
-                    execute_native_flux3_ksampler(m, positive, negative, &opts, &self.device)?
-                }
-                LoadedNativeDit::Moss(m) => {
-                    execute_native_moss_ksampler(m, positive, negative, &opts, &self.device)?
-                }
-                LoadedNativeDit::Anima(m) => {
-                    let guard = m.read().unwrap_or_else(|e| e.into_inner());
-                    let sampled = sample_anima_flow(
-                        &guard,
-                        positive,
-                        negative,
-                        &opts,
-                        &self.device,
-                        |step, total, it_per_sec, _| {
-                            ctx.emit_event(ServerEvent::StepProgress {
-                                job_id: ctx.job_id.to_string(),
-                                node_id: ctx.node_id.to_string(),
-                                step,
-                                total_steps: total,
-                                it_per_sec,
-                            });
-                            !ctx.is_cancelled()
-                        },
-                    )?;
-                    LatentTensor::new(sampled.unsqueeze(2)?, 16, 8)
-                }
-            };
-            Ok(HashMap::from([(
-                "latent".into(),
-                Value::Latent(Arc::new(out_latent)),
-            )]))
-        }
+        let dit = self.pool.get_or_load_native_dit(
+            std::path::Path::new(model_path),
+            &self.device,
+            self.dtype,
+        )?;
+        let out_latent = match &dit {
+            LoadedNativeDit::ZImage(m) => {
+                execute_native_zimage_ksampler(m, positive, negative, &opts, &self.device)?
+            }
+            LoadedNativeDit::Flux3(m) => {
+                execute_native_flux3_ksampler(m, positive, negative, &opts, &self.device)?
+            }
+            LoadedNativeDit::Moss(m) => {
+                execute_native_moss_ksampler(m, positive, negative, &opts, &self.device)?
+            }
+            LoadedNativeDit::Anima(m) => {
+                let guard = m.read().unwrap_or_else(|e| e.into_inner());
+                let sampled = sample_anima_flow(
+                    &guard,
+                    positive,
+                    negative,
+                    &opts,
+                    &self.device,
+                    |step, total, it_per_sec, _| {
+                        ctx.emit_event(ServerEvent::StepProgress {
+                            job_id: ctx.job_id.to_string(),
+                            node_id: ctx.node_id.to_string(),
+                            step,
+                            total_steps: total,
+                            it_per_sec,
+                        });
+                        !ctx.is_cancelled()
+                    },
+                )?;
+                LatentTensor::new(sampled.unsqueeze(2)?, 16, 8)
+            }
+        };
+        Ok(HashMap::from([(
+            "latent".into(),
+            Value::Latent(Arc::new(out_latent)),
+        )]))
     }
 }
 
