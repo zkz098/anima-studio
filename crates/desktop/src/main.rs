@@ -13,6 +13,7 @@ mod gallery_panel;
 mod graph;
 mod history;
 mod i18n;
+mod lightbox;
 mod logging;
 mod model_hub;
 mod model_hub_custom;

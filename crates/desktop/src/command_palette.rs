@@ -10,6 +10,7 @@ use egui_remixicon::icons;
 use crate::i18n::{Language, tr};
 use crate::motion;
 use crate::theme::{Palette, with_alpha};
+use crate::workflow_store::WorkflowMeta;
 
 #[derive(Debug, Clone)]
 pub enum PaletteCommand {
@@ -17,6 +18,8 @@ pub enum PaletteCommand {
     AddNode(String),
     RunWorkflow,
     CancelWorkflow,
+    SaveWorkflow,
+    ToggleSidebar,
     ToggleWorkflowIo,
     AutoLayout,
     FitView,
@@ -25,6 +28,7 @@ pub enum PaletteCommand {
     RefreshModels,
     CycleTheme,
     OpenWorkflow(PathBuf),
+    OpenLibraryWorkflow(String),
 }
 
 struct Entry {
@@ -116,6 +120,7 @@ impl CommandPaletteState {
     fn build_entries(
         schemas: &[NodeSchema],
         saved_workflows: &[PathBuf],
+        library_workflows: &[WorkflowMeta],
         is_running: bool,
         lang: Language,
     ) -> Vec<Entry> {
@@ -123,6 +128,9 @@ impl CommandPaletteState {
         let cat_system = tr("System", lang);
         let cat_view = tr("View", lang);
         let cycle_theme_lbl = tr("Cycle Theme (System / Dark / Light)", lang);
+        let save_wf_lbl = tr("Save Workflow", lang);
+        let save_load_lbl = tr("Save / Load", lang);
+        let toggle_sidebar_lbl = tr("Toggle Sidebar", lang);
         let mut items = vec![
             Entry {
                 icon: if is_running {
@@ -136,7 +144,7 @@ impl CommandPaletteState {
                     tr("Run Workflow", lang).to_string()
                 },
                 category: cat_action,
-                shortcut: "",
+                shortcut: if is_running { "" } else { "Ctrl+Enter" },
                 cmd: if is_running {
                     PaletteCommand::CancelWorkflow
                 } else {
@@ -145,7 +153,14 @@ impl CommandPaletteState {
             },
             Entry {
                 icon: icons::SAVE_3_LINE,
-                label: tr("Save / Load", lang).to_string(),
+                label: save_wf_lbl.to_string(),
+                category: cat_action,
+                shortcut: "Ctrl+S",
+                cmd: PaletteCommand::SaveWorkflow,
+            },
+            Entry {
+                icon: icons::FOLDER_OPEN_LINE,
+                label: save_load_lbl.to_string(),
                 category: cat_action,
                 shortcut: "",
                 cmd: PaletteCommand::ToggleWorkflowIo,
@@ -154,15 +169,22 @@ impl CommandPaletteState {
                 icon: icons::LAYOUT_MASONRY_LINE,
                 label: tr("Auto Layout", lang).to_string(),
                 category: cat_view,
-                shortcut: "",
+                shortcut: "Ctrl+Shift+L",
                 cmd: PaletteCommand::AutoLayout,
             },
             Entry {
                 icon: icons::FOCUS_3_LINE,
                 label: tr("Fit View", lang).to_string(),
                 category: cat_view,
-                shortcut: "",
+                shortcut: "F",
                 cmd: PaletteCommand::FitView,
+            },
+            Entry {
+                icon: icons::FLOW_CHART,
+                label: toggle_sidebar_lbl.to_string(),
+                category: cat_view,
+                shortcut: "Ctrl+\\",
+                cmd: PaletteCommand::ToggleSidebar,
             },
             Entry {
                 icon: icons::RESTART_LINE,
@@ -222,6 +244,20 @@ impl CommandPaletteState {
                 category: tr("Node", lang),
                 shortcut: "",
                 cmd: PaletteCommand::AddNode(schema.id.clone()),
+            });
+        }
+
+        for meta in library_workflows {
+            items.push(Entry {
+                icon: if meta.pinned {
+                    icons::STAR_FILL
+                } else {
+                    icons::FLOW_CHART
+                },
+                label: meta.name.clone(),
+                category: tr("Library", lang),
+                shortcut: "",
+                cmd: PaletteCommand::OpenLibraryWorkflow(meta.id.clone()),
             });
         }
 
@@ -364,6 +400,7 @@ impl CommandPaletteState {
         ctx: &Context,
         schemas: &[NodeSchema],
         saved_workflows: &[PathBuf],
+        library_workflows: &[WorkflowMeta],
         is_running: bool,
         lang: Language,
     ) -> Option<PaletteCommand> {
@@ -375,7 +412,13 @@ impl CommandPaletteState {
 
         let p = Palette::for_mode(ctx.theme() == egui::Theme::Dark);
         let content = ctx.content_rect();
-        let all = Self::build_entries(schemas, saved_workflows, is_running, lang);
+        let all = Self::build_entries(
+            schemas,
+            saved_workflows,
+            library_workflows,
+            is_running,
+            lang,
+        );
         let mut filtered: Vec<(i32, Entry)> = all
             .into_iter()
             .filter_map(|e| fuzzy_score(&self.query, &e.label).map(|s| (s, e)))

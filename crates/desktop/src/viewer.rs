@@ -36,6 +36,7 @@ pub struct AnimaSnarlViewer<'a> {
     pub to_global: TSTransform,
     pub pending_transform: &'a mut Option<TSTransform>,
     pub pending_action: Option<ViewerAction>,
+    pub connect_error: Option<String>,
     pub dark_mode: bool,
     pub lang: Language,
 }
@@ -474,17 +475,25 @@ impl SnarlViewer<UiNode> for AnimaSnarlViewer<'_> {
             let mut img = egui::Image::from_texture(tex)
                 .max_width(footer_w)
                 .corner_radius(CornerRadius::same(6))
-                .tint(Color32::from_white_alpha((alpha * 255.0) as u8));
+                .tint(Color32::from_white_alpha((alpha * 255.0) as u8))
+                .sense(Sense::click());
             if extra_h > 0.0 {
                 img = img.max_height(240.0 + extra_h);
             }
-            let resp = ui.add(img);
+            let resp = ui
+                .add(img)
+                .on_hover_cursor(CursorIcon::ZoomIn)
+                .on_hover_text(tr("Click to zoom", self.lang));
             ui.painter().rect_stroke(
                 resp.rect,
                 CornerRadius::same(6),
                 Stroke::new(1.0, p.border_subtle),
                 StrokeKind::Inside,
             );
+            if resp.clicked() {
+                let title = self.title(ui_node);
+                self.pending_action = Some(ViewerAction::OpenPreviewLightbox(title, tex.clone()));
+            }
         } else if self
             .schemas
             .get(&ui_node.node_type)
@@ -592,6 +601,7 @@ impl SnarlViewer<UiNode> for AnimaSnarlViewer<'_> {
 
     fn connect(&mut self, from: &OutPin, to: &InPin, snarl: &mut Snarl<UiNode>) {
         if from.id.node == to.id.node {
+            self.connect_error = Some(tr("Cannot connect a node to itself", self.lang).to_string());
             return;
         }
         let Some(src_node) = snarl.get_node(from.id.node) else {
@@ -618,6 +628,13 @@ impl SnarlViewer<UiNode> for AnimaSnarlViewer<'_> {
         };
 
         if src_type != dst_type {
+            let src_lbl = format!("{src_type:?}");
+            let dst_lbl = format!("{dst_type:?}");
+            self.connect_error = Some(crate::i18n::tr_fmt(
+                "Incompatible port types: {} -> {}",
+                self.lang,
+                &[&src_lbl, &dst_lbl],
+            ));
             return;
         }
         snarl.drop_inputs(to.id);

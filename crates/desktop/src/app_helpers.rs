@@ -451,6 +451,55 @@ pub(crate) fn build_snarl_style(dark_mode: bool) -> SnarlStyle {
     theme::build_snarl_style(dark_mode)
 }
 
+pub(crate) fn paint_button_dot(ui: &egui::Ui, rect: egui::Rect, color: egui::Color32) {
+    let center = egui::Pos2::new(rect.right() - 4.0, rect.top() + 4.0);
+    ui.painter().circle_filled(center, 3.0, color);
+}
+
+pub(crate) fn render_drop_overlay(ctx: &egui::Context, lang: Language) {
+    let hovered_count = ctx.input(|i| i.raw.hovered_files.len());
+    if hovered_count == 0 {
+        return;
+    }
+    let screen = ctx.content_rect();
+    let p = theme::Palette::for_mode(ctx.theme() == egui::Theme::Dark);
+    egui::Area::new(egui::Id::unique("anima-drop-overlay"))
+        .order(egui::Order::Foreground)
+        .fixed_pos(screen.min)
+        .interactable(false)
+        .show(ctx, |ui| {
+            let painter = ui.painter();
+            painter.rect_filled(
+                screen,
+                egui::CornerRadius::ZERO,
+                egui::Color32::from_black_alpha(135),
+            );
+            let card_rect =
+                egui::Rect::from_center_size(screen.center(), egui::Vec2::new(400.0, 124.0));
+            painter.rect_filled(card_rect, egui::CornerRadius::same(12), p.surface_elevated);
+            painter.rect_stroke(
+                card_rect,
+                egui::CornerRadius::same(12),
+                egui::Stroke::new(2.0, p.accent),
+                egui::StrokeKind::Inside,
+            );
+            painter.text(
+                card_rect.center() - egui::Vec2::new(0.0, 14.0),
+                egui::Align2::CENTER_CENTER,
+                icons::FOLDER_OPEN_LINE,
+                egui::FontId::proportional(24.0),
+                p.accent,
+            );
+            painter.text(
+                card_rect.center() + egui::Vec2::new(0.0, 16.0),
+                egui::Align2::CENTER_CENTER,
+                tr("Drop workflow or image to load", lang),
+                egui::FontId::proportional(14.0),
+                p.text_primary,
+            );
+        });
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

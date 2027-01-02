@@ -385,9 +385,6 @@ msgstr "Workflow File:"
 msgid "Workflow only"
 msgstr "Workflow only"
 
-msgid "Workflow reset"
-msgstr "Workflow reset"
-
 msgid "Worst layer: {}"
 msgstr "Worst layer: {}"
 
@@ -813,3 +810,54 @@ msgstr "Fit View"
 
 msgid "Minimap"
 msgstr "Minimap"
+
+msgid "Cannot connect a node to itself"
+msgstr "Cannot connect a node to itself"
+
+msgid "Click to zoom"
+msgstr "Click to zoom"
+
+msgid "Drop workflow or image to load"
+msgstr "Drop workflow or image to load"
+
+msgid "Enter a workflow name to save"
+msgstr "Enter a workflow name to save"
+
+msgid "Fit"
+msgstr "Fit"
+
+msgid "Generation Parameters"
+msgstr "Generation Parameters"
+
+msgid "Incompatible port types: {} -> {}"
+msgstr "Incompatible port types: {} -> {}"
+
+msgid "Library"
+msgstr "Library"
+
+msgid "Loading..."
+msgstr "Loading..."
+
+msgid "Restored previous session"
+msgstr "Restored previous session"
+
+msgid "Reveal in Folder"
+msgstr "Reveal in Folder"
+
+msgid "Save Workflow"
+msgstr "Save Workflow"
+
+msgid "Toggle Sidebar"
+msgstr "Toggle Sidebar"
+
+msgid "Toggle Sidebar (Ctrl+\\)"
+msgstr "Toggle Sidebar (Ctrl+\\)"
+
+msgid "Workflow Library (Ctrl+S)"
+msgstr "Workflow Library (Ctrl+S)"
+
+msgid "Workflow reset (Ctrl+Z to undo)"
+msgstr "Workflow reset (Ctrl+Z to undo)"
+
+msgid "Zoom"
+msgstr "Zoom"

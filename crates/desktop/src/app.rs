@@ -4,7 +4,7 @@ mod actions;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use anima_core::{NodeSchema, ServerEvent, WorkflowGraph, WorkflowGroup};
+use anima_core::{NodeSchema, WorkflowGraph, WorkflowGroup};
 use anyhow::Result;
 use egui::Context;
 use egui::TextureHandle;
@@ -13,8 +13,8 @@ use egui_snarl::Snarl;
 use foldhash::{HashMap, HashMapExt};
 
 use crate::app_helpers::{
-    apply_preview_event, apply_seed_policy_to_snarl, icon_pill_button, render_sidebar_panel,
-    set_or_spawn_load_image_node, theme_icon, topbar_tab_labels,
+    apply_seed_policy_to_snarl, icon_pill_button, paint_button_dot, render_drop_overlay,
+    render_sidebar_panel, set_or_spawn_load_image_node, theme_icon, topbar_tab_labels,
 };
 use crate::canvas_shader;
 use crate::command_palette::CommandPaletteState;
@@ -27,6 +27,7 @@ use crate::graph::{
 };
 use crate::history::{HistoryStack, NodeClipboard};
 use crate::i18n::{Language, tr, tr_fmt};
+use crate::lightbox::LightboxState;
 use crate::models_panel::{ModelsPanelAction, ModelsPanelState};
 use crate::motion::{self, ToastKind, ToastManager};
 use crate::quality_panel::{PreviewRgb, QualityPanelState};
@@ -117,6 +118,11 @@ pub struct AnimaDesktopApp {
     pending_auto_fit: u8,
     last_canvas_rect: egui::Rect,
     minimap: MinimapState,
+    sidebar_open: bool,
+    lightbox: LightboxState,
+    saved_baseline: WorkflowGraph,
+    last_autosave: Instant,
+    autosave_dirty: bool,
 }
 
 impl AnimaDesktopApp {
@@ -134,15 +140,24 @@ impl AnimaDesktopApp {
         let backend = DesktopBackend::new(models_dir, cc.egui_ctx.clone())?;
         sync_backend_perf(&backend, &settings);
         let schema_map = build_schema_map(&backend);
-        let initial_wf = default_workflow();
+        let workflow_panel = WorkflowLibraryPanelState::new();
+        let (initial_wf, restored_session) = match workflow_panel.load_autosave() {
+            Some(wf) => (wf, true),
+            None => (default_workflow(), false),
+        };
         let snarl = workflow_to_snarl(&initial_wf, &schema_map);
         let groups = initial_wf.groups.clone();
-        let history = HistoryStack::new(snarl_to_workflow(&snarl, &schema_map, &groups));
-        let status_text = tr_fmt(
-            "Ready ({} models, {})",
-            lang,
-            &[&backend.models().len(), &backend.models_dir().display()],
-        );
+        let normalized_initial = snarl_to_workflow(&snarl, &schema_map, &groups);
+        let history = HistoryStack::new(normalized_initial.clone());
+        let status_text = if restored_session {
+            tr("Restored previous session", lang).to_string()
+        } else {
+            tr_fmt(
+                "Ready ({} models, {})",
+                lang,
+                &[&backend.models().len(), &backend.models_dir().display()],
+            )
+        };
         let quant_panel = QuantizePanelState::new(backend.models());
         let teacache_panel = TeaCachePanelState::new(backend.models_dir(), backend.models());
         let quality_panel = QualityPanelState::new(backend.models_dir());
@@ -171,7 +186,7 @@ impl AnimaDesktopApp {
             workflow_path_input: "workflows/default.toml".to_string(),
             show_workflow_io: false,
             saved_workflows,
-            workflow_panel: WorkflowLibraryPanelState::new(),
+            workflow_panel,
             last_vram_poll: Instant::now(),
             cached_vram_mb,
             gallery_panel: GalleryPanelState::new(),
@@ -195,6 +210,11 @@ impl AnimaDesktopApp {
             pending_auto_fit: 2,
             last_canvas_rect: egui::Rect::NOTHING,
             minimap: MinimapState::default(),
+            sidebar_open: true,
+            lightbox: LightboxState::default(),
+            saved_baseline: normalized_initial,
+            last_autosave: Instant::now(),
+            autosave_dirty: false,
         })
     }
 
@@ -236,92 +256,16 @@ impl AnimaDesktopApp {
         }
     }
 
-    fn handle_event(&mut self, ctx: &Context, event: ServerEvent) {
-        match event {
-            ServerEvent::JobQueued { job_id } => {
-                self.is_running = true;
-                let short_id = &job_id[..job_id.len().min(8)];
-                self.status_text = tr_fmt("Queued {}", self.lang, &[&short_id]);
-            }
-            ServerEvent::NodeStarted {
-                node_id, node_type, ..
-            } => {
-                self.run_states.insert(node_id, NodeRunState::Running);
-                self.status_text = tr_fmt("Running {}", self.lang, &[&node_type]);
-            }
-            ServerEvent::NodeCached { node_id, .. } => {
-                self.run_states.insert(node_id, NodeRunState::Cached);
-            }
-            ServerEvent::NodeSkipped { node_id, mode, .. } => {
-                self.run_states.insert(node_id, NodeRunState::Skipped(mode));
-            }
-            ServerEvent::StepProgress {
-                node_id,
-                step,
-                total_steps,
-                it_per_sec,
-                ..
-            } => {
-                self.progress.insert(
-                    node_id,
-                    NodeProgress {
-                        step,
-                        total: total_steps,
-                        it_per_sec,
-                    },
-                );
-                let ips = format!("{it_per_sec:.2}");
-                self.status_text = tr_fmt(
-                    "Sampling {}/{} ({} it/s)",
-                    self.lang,
-                    &[&step, &total_steps, &ips],
-                );
-            }
-            ev @ (ServerEvent::ImagePreview { .. } | ServerEvent::ImagePreviewRaw { .. }) => {
-                apply_preview_event(ctx, ev, &mut self.latest_preview_rgb, &mut self.previews);
-            }
-            ServerEvent::NodeFinished { node_id, .. } => {
-                self.run_states.insert(node_id, NodeRunState::Done);
-            }
-            ServerEvent::WorkflowFinished { elapsed_ms, .. } => {
-                self.pending_jobs = self.pending_jobs.saturating_sub(1);
-                self.is_running = self.pending_jobs > 0;
-                self.gallery_panel.mark_dirty();
-                let msg = tr_fmt("Done in {} ms", self.lang, &[&elapsed_ms]);
-                self.toasts.push(ToastKind::Success, msg.clone());
-                self.status_text = msg;
-            }
-            ServerEvent::WorkflowCancelled { .. } => {
-                self.pending_jobs = self.pending_jobs.saturating_sub(1);
-                self.is_running = self.pending_jobs > 0;
-                let msg = tr("Cancelled", self.lang).to_string();
-                self.toasts.push(ToastKind::Warning, msg.clone());
-                self.status_text = msg;
-            }
-            ServerEvent::Error {
-                node_id, message, ..
-            } => {
-                self.pending_jobs = self.pending_jobs.saturating_sub(1);
-                self.is_running = self.pending_jobs > 0;
-                if let Some(id) = node_id {
-                    self.run_states.insert(id, NodeRunState::Error);
-                }
-                let msg = tr_fmt("Error: {}", self.lang, &[&message]);
-                self.toasts.push(ToastKind::Error, msg.clone());
-                self.status_text = msg;
-            }
-        }
-    }
-
     fn reset_workflow(&mut self) {
         let wf = default_workflow();
         self.snarl = workflow_to_snarl(&wf, &self.schema_map);
         self.groups = wf.groups.clone();
-        self.history.reset(snarl_to_workflow(
+        self.history.push_if_changed(snarl_to_workflow(
             &self.snarl,
             &self.schema_map,
             &self.groups,
         ));
+        self.autosave_dirty = true;
         self.run_states.clear();
         self.progress.clear();
         self.previews.clear();
@@ -329,7 +273,9 @@ impl AnimaDesktopApp {
         self.rendered_node_sizes.clear();
         self.pending_auto_fit = 2;
         self.workflow_panel.clear_active();
-        self.status_text = tr("Workflow reset", self.lang).to_string();
+        let msg = tr("Workflow reset (Ctrl+Z to undo)", self.lang).to_string();
+        self.toasts.push(ToastKind::Info, msg.clone());
+        self.status_text = msg;
     }
 
     fn apply_seed_policy(&mut self) {
@@ -341,11 +287,10 @@ impl AnimaDesktopApp {
     fn load_workflow(&mut self, workflow: &WorkflowGraph, label: &str) {
         self.snarl = workflow_to_snarl(workflow, &self.schema_map);
         self.groups = workflow.groups.clone();
-        self.history.reset(snarl_to_workflow(
-            &self.snarl,
-            &self.schema_map,
-            &self.groups,
-        ));
+        let normalized = snarl_to_workflow(&self.snarl, &self.schema_map, &self.groups);
+        self.history.reset(normalized.clone());
+        self.saved_baseline = normalized;
+        self.autosave_dirty = true;
         self.run_states.clear();
         self.progress.clear();
         self.node_sizes.clear();
@@ -426,6 +371,15 @@ impl AnimaDesktopApp {
 
     fn render_topbar_tabs(&mut self, ui: &mut egui::Ui) {
         let p = Palette::from_ui(ui);
+        let sb_icon = if self.sidebar_open {
+            icons::SIDEBAR_FOLD_LINE
+        } else {
+            icons::SIDEBAR_UNFOLD_LINE
+        };
+        if icon_pill_button(ui, sb_icon, None, tr("Toggle Sidebar (Ctrl+\\)", self.lang)).clicked()
+        {
+            self.sidebar_open = !self.sidebar_open;
+        }
         ui.label(
             egui::RichText::new("Anima Studio")
                 .strong()
@@ -514,23 +468,19 @@ impl AnimaDesktopApp {
                     ui.selectable_value(&mut self.seed_mode, mode, mode.label(self.lang));
                 }
             });
-        if icon_pill_button(
+        let lib_resp = icon_pill_button(
             ui,
             icons::FOLDER_OPEN_LINE,
             None,
-            tr("Workflow Library", self.lang),
-        )
-        .clicked()
-        {
+            tr("Workflow Library (Ctrl+S)", self.lang),
+        );
+        if self.is_workflow_dirty() {
+            let p = Palette::from_ui(ui);
+            paint_button_dot(ui, lib_resp.rect, p.warning);
+        }
+        if lib_resp.clicked() {
             self.active_tab = WorkspaceTab::Workflow;
             self.workflow_panel.toggle();
-        }
-        if icon_pill_button(ui, icons::SAVE_3_LINE, None, tr("Save / Load", self.lang)).clicked() {
-            self.show_workflow_io = !self.show_workflow_io;
-            if self.show_workflow_io {
-                self.saved_workflows =
-                    workflow_io::list_saved_workflows(std::path::Path::new("workflows"));
-            }
         }
         if icon_pill_button(ui, icons::RESTART_LINE, None, tr("Reset", self.lang)).clicked() {
             self.reset_workflow();
@@ -691,8 +641,11 @@ impl eframe::App for AnimaDesktopApp {
         self.poll_events(ui.ctx());
         self.handle_dropped_files(ui.ctx());
         self.command_palette.handle_shortcut(ui.ctx());
+        self.handle_global_shortcuts(ui.ctx());
         self.render_topbar(ui);
-        self.render_sidebar(ui);
+        if self.sidebar_open {
+            self.render_sidebar(ui);
+        }
         let wf_panel_actions = if self.active_tab == WorkspaceTab::Workflow {
             self.workflow_panel.ui(ui, self.lang)
         } else {
@@ -793,18 +746,29 @@ impl eframe::App for AnimaDesktopApp {
                     self.active_tab = WorkspaceTab::Quality;
                 }
                 GalleryAction::UseAsImg2Img(path) => self.set_or_spawn_load_image(&path),
+                GalleryAction::OpenLightbox(title, tex) => self.lightbox.open(title, tex),
             }
         }
         let cmd = self.command_palette.ui(
             ui.ctx(),
             self.backend.schemas(),
             &self.saved_workflows,
+            self.workflow_panel.items(),
             self.is_running,
             self.lang,
         );
         if let Some(cmd) = cmd {
             self.exec_palette_command(ui.ctx(), cmd);
         }
+        render_drop_overlay(ui.ctx(), self.lang);
+        self.lightbox.ui(ui.ctx(), self.lang);
         self.toasts.render(ui.ctx());
+        if self.autosave_dirty && self.last_autosave.elapsed() >= Duration::from_secs(2) {
+            self.flush_autosave();
+        }
+    }
+
+    fn on_exit(&mut self) {
+        self.flush_autosave();
     }
 }

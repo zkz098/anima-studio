@@ -385,9 +385,6 @@ msgstr "工作流文件："
 msgid "Workflow only"
 msgstr "仅含工作流"
 
-msgid "Workflow reset"
-msgstr "工作流已重置"
-
 msgid "Worst layer: {}"
 msgstr "最差层：{}"
 
@@ -813,3 +810,54 @@ msgstr "居中适配视图"
 
 msgid "Minimap"
 msgstr "小地图"
+
+msgid "Cannot connect a node to itself"
+msgstr "不能将节点连接到自身"
+
+msgid "Click to zoom"
+msgstr "点击放大查看"
+
+msgid "Drop workflow or image to load"
+msgstr "释放以加载工作流或图片"
+
+msgid "Enter a workflow name to save"
+msgstr "请输入工作流名称以保存"
+
+msgid "Fit"
+msgstr "适配"
+
+msgid "Generation Parameters"
+msgstr "生成参数"
+
+msgid "Incompatible port types: {} -> {}"
+msgstr "端口类型不兼容：{} -> {}"
+
+msgid "Library"
+msgstr "工作流库"
+
+msgid "Loading..."
+msgstr "加载中..."
+
+msgid "Restored previous session"
+msgstr "已恢复上次会话"
+
+msgid "Reveal in Folder"
+msgstr "在文件夹中显示"
+
+msgid "Save Workflow"
+msgstr "保存工作流"
+
+msgid "Toggle Sidebar"
+msgstr "折叠/展开侧边栏"
+
+msgid "Toggle Sidebar (Ctrl+\\)"
+msgstr "折叠/展开侧边栏 (Ctrl+\\)"
+
+msgid "Workflow Library (Ctrl+S)"
+msgstr "工作流库 (Ctrl+S)"
+
+msgid "Workflow reset (Ctrl+Z to undo)"
+msgstr "工作流已重置（Ctrl+Z 可撤销）"
+
+msgid "Zoom"
+msgstr "放大"

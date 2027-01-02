@@ -94,6 +94,60 @@ impl WorkflowLibraryPanelState {
         self.active_id = None;
     }
 
+    pub fn items(&self) -> &[WorkflowMeta] {
+        &self.items
+    }
+
+    pub fn open_for_save(&mut self) {
+        self.open = true;
+        self.refresh();
+    }
+
+    pub fn load_autosave(&self) -> Option<WorkflowGraph> {
+        self.store
+            .as_ref()
+            .and_then(|s| s.load_autosave().ok().flatten())
+            .filter(|wf| !wf.nodes.is_empty())
+    }
+
+    pub fn save_autosave(&self, workflow: &WorkflowGraph) {
+        if let Some(store) = &self.store
+            && let Err(err) = store.save_autosave(workflow)
+        {
+            tracing::warn!(error = %err, "failed to write autosave workflow");
+        }
+    }
+
+    pub fn open_workflow_by_id(
+        &mut self,
+        id: &str,
+    ) -> anyhow::Result<(WorkflowMeta, WorkflowGraph)> {
+        let store = self
+            .store
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("workflow database is unavailable"))?;
+        let (meta, workflow) = store.get_workflow(id)?;
+        self.active_id = Some(meta.id.clone());
+        self.name_input = meta.name.clone();
+        self.desc_input = meta.description.clone();
+        self.tags_input = meta.tags.join(", ");
+        Ok((meta, workflow))
+    }
+
+    pub fn quick_save_active(
+        &mut self,
+        workflow: &WorkflowGraph,
+    ) -> Option<anyhow::Result<WorkflowMeta>> {
+        let active_id = self.active_id.clone()?;
+        let name = self.name_input.trim().to_string();
+        if name.is_empty() {
+            return None;
+        }
+        let desc = self.desc_input.trim().to_string();
+        let tags = normalize_tags(&self.tags_input);
+        Some(self.save_workflow(Some(&active_id), &name, &desc, tags, workflow))
+    }
+
     pub fn save_workflow(
         &mut self,
         update_id: Option<&str>,

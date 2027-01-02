@@ -13,6 +13,8 @@ use crate::workflow_io::{
 
 const WORKFLOW_META: TableDefinition<&str, &str> = TableDefinition::new("workflow_meta");
 const WORKFLOW_BODY: TableDefinition<&str, &str> = TableDefinition::new("workflow_body");
+const SESSION_STATE: TableDefinition<&str, &str> = TableDefinition::new("session_state");
+const AUTOSAVE_KEY: &str = "autosave_workflow";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkflowMeta {
@@ -86,6 +88,7 @@ impl WorkflowStore {
         {
             let _ = write_txn.open_table(WORKFLOW_META)?;
             let _ = write_txn.open_table(WORKFLOW_BODY)?;
+            let _ = write_txn.open_table(SESSION_STATE)?;
         }
         write_txn
             .commit()
@@ -310,6 +313,42 @@ impl WorkflowStore {
         }
         Ok(imported)
     }
+
+    pub fn save_autosave(&self, workflow: &WorkflowGraph) -> Result<()> {
+        let body_toml = serialize_workflow_toml(workflow)?;
+        let write_txn = self
+            .db
+            .begin_write()
+            .context("failed to start autosave write transaction")?;
+        {
+            let mut table = write_txn.open_table(SESSION_STATE)?;
+            table.insert(AUTOSAVE_KEY, body_toml.as_str())?;
+        }
+        write_txn
+            .commit()
+            .context("failed to commit autosave snapshot")?;
+        Ok(())
+    }
+
+    pub fn load_autosave(&self) -> Result<Option<WorkflowGraph>> {
+        let read_txn = self
+            .db
+            .begin_read()
+            .context("failed to begin autosave read transaction")?;
+        let table = read_txn
+            .open_table(SESSION_STATE)
+            .context("failed to open session_state table")?;
+        let Some(raw) = table.get(AUTOSAVE_KEY)? else {
+            return Ok(None);
+        };
+        let text = raw.value();
+        let workflow = if text.trim_start().starts_with('{') {
+            serde_json::from_str(text).context("failed to parse autosave JSON")?
+        } else {
+            deserialize_workflow_toml(text).context("failed to parse autosave TOML")?
+        };
+        Ok(Some(workflow))
+    }
 }
 
 #[cfg(test)]
@@ -385,6 +424,12 @@ mod tests {
         )?;
         assert_eq!(store.import_directory(&import_dir)?, 1);
         assert_eq!(store.import_directory(&import_dir)?, 0);
+
+        assert!(store.load_autosave()?.is_none());
+        store.save_autosave(&sample_workflow("autosaved"))?;
+        let restored = store.load_autosave()?.expect("autosave present");
+        assert_eq!(restored.nodes.len(), 1);
+        assert_eq!(restored.nodes[0].title.as_deref(), Some("autosaved"));
 
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())

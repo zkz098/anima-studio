@@ -37,6 +37,10 @@ impl HistoryStack {
         self.cursor + 1 < self.entries.len()
     }
 
+    pub fn current(&self) -> Option<&WorkflowGraph> {
+        self.entries.get(self.cursor)
+    }
+
     /// Record `snapshot` if it differs from the current cursor state.
     pub fn push_if_changed(&mut self, snapshot: WorkflowGraph) -> bool {
         if self.entries.get(self.cursor) == Some(&snapshot) {

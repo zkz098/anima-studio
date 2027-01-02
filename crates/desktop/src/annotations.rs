@@ -12,13 +12,14 @@ use crate::graph::{UiNode, workflow_to_snarl};
 use crate::history::{HistoryStack, NodeClipboard, duplicate_nodes};
 use crate::i18n::{Language, tr, tr_fmt};
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone)]
 pub enum ViewerAction {
     CopyNode(NodeId),
     DuplicateNode(NodeId),
     GroupSelected,
     AutoLayout,
     FitView,
+    OpenPreviewLightbox(String, egui::TextureHandle),
 }
 
 pub const GROUP_COLOR_PRESETS: [[u8; 3]; 6] = [
@@ -36,6 +37,34 @@ const GROUP_MIN_HEIGHT: f32 = 100.0;
 const GROUP_RESIZE_HANDLE: f32 = 16.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GlobalShortcut {
+    RunWorkflow,
+    SaveWorkflow,
+    ToggleSidebar,
+}
+
+const GLOBAL_SHORTCUT_BINDINGS: [(Modifiers, Key, GlobalShortcut); 3] = [
+    (Modifiers::COMMAND, Key::Enter, GlobalShortcut::RunWorkflow),
+    (Modifiers::COMMAND, Key::S, GlobalShortcut::SaveWorkflow),
+    (
+        Modifiers::COMMAND,
+        Key::Backslash,
+        GlobalShortcut::ToggleSidebar,
+    ),
+];
+
+pub fn poll_global_shortcut(ctx: &Context) -> Option<GlobalShortcut> {
+    ctx.input_mut(|i| {
+        for (mods, key, action) in GLOBAL_SHORTCUT_BINDINGS {
+            if i.modifiers == mods && i.consume_key(mods, key) {
+                return Some(action);
+            }
+        }
+        None
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShortcutAction {
     Undo,
     Redo,
@@ -46,13 +75,20 @@ pub enum ShortcutAction {
     ToggleMute,
     GroupSelected,
     DeleteSelected,
+    AutoLayout,
+    FitView,
 }
 
-const SHORTCUT_BINDINGS: [(Modifiers, Key, ShortcutAction); 10] = [
+const SHORTCUT_BINDINGS: [(Modifiers, Key, ShortcutAction); 14] = [
     (
         Modifiers::COMMAND.plus(Modifiers::SHIFT),
         Key::Z,
         ShortcutAction::Redo,
+    ),
+    (
+        Modifiers::COMMAND.plus(Modifiers::SHIFT),
+        Key::L,
+        ShortcutAction::AutoLayout,
     ),
     (Modifiers::COMMAND, Key::Z, ShortcutAction::Undo),
     (Modifiers::COMMAND, Key::Y, ShortcutAction::Redo),
@@ -62,7 +98,14 @@ const SHORTCUT_BINDINGS: [(Modifiers, Key, ShortcutAction); 10] = [
     (Modifiers::COMMAND, Key::B, ShortcutAction::ToggleBypass),
     (Modifiers::COMMAND, Key::M, ShortcutAction::ToggleMute),
     (Modifiers::COMMAND, Key::G, ShortcutAction::GroupSelected),
+    (Modifiers::COMMAND, Key::Num0, ShortcutAction::FitView),
+    (Modifiers::NONE, Key::F, ShortcutAction::FitView),
     (Modifiers::NONE, Key::Delete, ShortcutAction::DeleteSelected),
+    (
+        Modifiers::NONE,
+        Key::Backspace,
+        ShortcutAction::DeleteSelected,
+    ),
 ];
 
 pub fn poll_workflow_shortcut(ctx: &Context) -> Option<ShortcutAction> {
@@ -150,6 +193,7 @@ pub fn execute_shortcut(egui_ctx: &Context, action: ShortcutAction, ed: &mut Edi
                 ed.snarl.remove_node(id);
             }
         }
+        ShortcutAction::AutoLayout | ShortcutAction::FitView => {}
     }
 }
 
@@ -171,7 +215,9 @@ pub fn execute_viewer_action(
         ViewerAction::GroupSelected => {
             execute_shortcut(egui_ctx, ShortcutAction::GroupSelected, ed);
         }
-        ViewerAction::AutoLayout | ViewerAction::FitView => {}
+        ViewerAction::AutoLayout
+        | ViewerAction::FitView
+        | ViewerAction::OpenPreviewLightbox(_, _) => {}
     }
 }
 

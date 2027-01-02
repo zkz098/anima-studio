@@ -6,11 +6,11 @@ use egui_snarl::ui::SnarlWidget;
 use foldhash::{HashMap, HashMapExt};
 
 use super::{AnimaDesktopApp, WorkspaceTab, sync_backend_perf};
-use crate::annotations::{self, EditorActionCtx, ViewerAction};
-use crate::app_helpers::{build_snarl_style, render_workflow_io_contents};
+use crate::annotations::{self, EditorActionCtx, GlobalShortcut, ShortcutAction, ViewerAction};
+use crate::app_helpers::{apply_preview_event, build_snarl_style, render_workflow_io_contents};
 use crate::canvas_shader;
 use crate::command_palette::PaletteCommand;
-use crate::graph::{new_node_from_schema, snarl_to_workflow};
+use crate::graph::{NodeProgress, NodeRunState, new_node_from_schema, snarl_to_workflow};
 use crate::i18n::{tr, tr_fmt};
 use crate::model_hub::{missing_starter_pack_ids, missing_summary, missing_tokenizer_ids};
 use crate::motion::{self, ToastKind};
@@ -39,11 +39,143 @@ impl AnimaDesktopApp {
     pub(super) fn apply_undo(&mut self) {
         let mut ed = self.editor_ctx();
         annotations::apply_undo(&mut ed);
+        self.autosave_dirty = true;
     }
 
     pub(super) fn apply_redo(&mut self) {
         let mut ed = self.editor_ctx();
         annotations::apply_redo(&mut ed);
+        self.autosave_dirty = true;
+    }
+
+    pub(super) fn handle_global_shortcuts(&mut self, ctx: &Context) {
+        if self.lightbox.is_open() {
+            return;
+        }
+        let Some(action) = annotations::poll_global_shortcut(ctx) else {
+            return;
+        };
+        match action {
+            GlobalShortcut::RunWorkflow if !self.is_running => self.submit_workflow(),
+            GlobalShortcut::RunWorkflow => {}
+            GlobalShortcut::SaveWorkflow => self.quick_save_workflow(),
+            GlobalShortcut::ToggleSidebar => self.sidebar_open = !self.sidebar_open,
+        }
+    }
+
+    pub(super) fn quick_save_workflow(&mut self) {
+        let wf = snarl_to_workflow(&self.snarl, &self.schema_map, &self.groups);
+        match self.workflow_panel.quick_save_active(&wf) {
+            Some(Ok(saved)) => {
+                self.saved_baseline = wf;
+                self.flush_autosave();
+                let msg = tr_fmt("Saved {}", self.lang, &[&saved.name]);
+                self.toasts.push(ToastKind::Success, msg.clone());
+                self.status_text = msg;
+            }
+            Some(Err(err)) => {
+                let msg = tr_fmt("Error: {}", self.lang, &[&err]);
+                self.toasts.push(ToastKind::Error, msg.clone());
+                self.status_text = msg;
+            }
+            None => {
+                self.active_tab = WorkspaceTab::Workflow;
+                self.workflow_panel.open_for_save();
+                self.toasts.push(
+                    ToastKind::Info,
+                    tr("Enter a workflow name to save", self.lang),
+                );
+            }
+        }
+    }
+
+    pub(super) fn flush_autosave(&mut self) {
+        let wf = snarl_to_workflow(&self.snarl, &self.schema_map, &self.groups);
+        self.workflow_panel.save_autosave(&wf);
+        self.autosave_dirty = false;
+        self.last_autosave = std::time::Instant::now();
+    }
+
+    pub(super) fn is_workflow_dirty(&self) -> bool {
+        self.history.current() != Some(&self.saved_baseline)
+    }
+
+    pub(super) fn handle_event(&mut self, ctx: &Context, event: anima_core::ServerEvent) {
+        match event {
+            anima_core::ServerEvent::JobQueued { job_id } => {
+                self.is_running = true;
+                let short_id = &job_id[..job_id.len().min(8)];
+                self.status_text = tr_fmt("Queued {}", self.lang, &[&short_id]);
+            }
+            anima_core::ServerEvent::NodeStarted {
+                node_id, node_type, ..
+            } => {
+                self.run_states.insert(node_id, NodeRunState::Running);
+                self.status_text = tr_fmt("Running {}", self.lang, &[&node_type]);
+            }
+            anima_core::ServerEvent::NodeCached { node_id, .. } => {
+                self.run_states.insert(node_id, NodeRunState::Cached);
+            }
+            anima_core::ServerEvent::NodeSkipped { node_id, mode, .. } => {
+                self.run_states.insert(node_id, NodeRunState::Skipped(mode));
+            }
+            anima_core::ServerEvent::StepProgress {
+                node_id,
+                step,
+                total_steps,
+                it_per_sec,
+                ..
+            } => {
+                self.progress.insert(
+                    node_id,
+                    NodeProgress {
+                        step,
+                        total: total_steps,
+                        it_per_sec,
+                    },
+                );
+                let ips = format!("{it_per_sec:.2}");
+                self.status_text = tr_fmt(
+                    "Sampling {}/{} ({} it/s)",
+                    self.lang,
+                    &[&step, &total_steps, &ips],
+                );
+            }
+            ev @ (anima_core::ServerEvent::ImagePreview { .. }
+            | anima_core::ServerEvent::ImagePreviewRaw { .. }) => {
+                apply_preview_event(ctx, ev, &mut self.latest_preview_rgb, &mut self.previews);
+            }
+            anima_core::ServerEvent::NodeFinished { node_id, .. } => {
+                self.run_states.insert(node_id, NodeRunState::Done);
+            }
+            anima_core::ServerEvent::WorkflowFinished { elapsed_ms, .. } => {
+                self.pending_jobs = self.pending_jobs.saturating_sub(1);
+                self.is_running = self.pending_jobs > 0;
+                self.gallery_panel.mark_dirty();
+                let msg = tr_fmt("Done in {} ms", self.lang, &[&elapsed_ms]);
+                self.toasts.push(ToastKind::Success, msg.clone());
+                self.status_text = msg;
+            }
+            anima_core::ServerEvent::WorkflowCancelled { .. } => {
+                self.pending_jobs = self.pending_jobs.saturating_sub(1);
+                self.is_running = self.pending_jobs > 0;
+                let msg = tr("Cancelled", self.lang).to_string();
+                self.toasts.push(ToastKind::Warning, msg.clone());
+                self.status_text = msg;
+            }
+            anima_core::ServerEvent::Error {
+                node_id, message, ..
+            } => {
+                self.pending_jobs = self.pending_jobs.saturating_sub(1);
+                self.is_running = self.pending_jobs > 0;
+                if let Some(id) = node_id {
+                    self.run_states.insert(id, NodeRunState::Error);
+                }
+                let msg = tr_fmt("Error: {}", self.lang, &[&message]);
+                self.toasts.push(ToastKind::Error, msg.clone());
+                self.status_text = msg;
+            }
+        }
     }
 
     pub(super) fn request_fit_view(&mut self, ctx: &Context) {
@@ -71,9 +203,18 @@ impl AnimaDesktopApp {
     }
 
     pub(super) fn render_workflow_canvas(&mut self, ui: &mut egui::Ui) {
-        if let Some(action) = annotations::poll_workflow_shortcut(ui.ctx()) {
-            let mut ed = self.editor_ctx();
-            annotations::execute_shortcut(ui.ctx(), action, &mut ed);
+        if !self.lightbox.is_open()
+            && let Some(action) = annotations::poll_workflow_shortcut(ui.ctx())
+        {
+            match action {
+                ShortcutAction::AutoLayout => self.auto_layout_workflow(ui.ctx()),
+                ShortcutAction::FitView => self.request_fit_view(ui.ctx()),
+                other => {
+                    let mut ed = self.editor_ctx();
+                    annotations::execute_shortcut(ui.ctx(), other, &mut ed);
+                    self.autosave_dirty = true;
+                }
+            }
         }
         let canvas_rect = ui.available_rect_before_wrap();
         self.last_canvas_rect = canvas_rect;
@@ -108,6 +249,7 @@ impl AnimaDesktopApp {
             to_global: self.last_snarl_transform,
             pending_transform: &mut self.pending_transform,
             pending_action: None,
+            connect_error: None,
             dark_mode,
             lang: self.lang,
         };
@@ -125,6 +267,10 @@ impl AnimaDesktopApp {
             .show(&mut self.snarl, &mut viewer, ui);
         self.last_snarl_transform = viewer.to_global;
         let pending = viewer.pending_action;
+        if let Some(err) = viewer.connect_error {
+            self.toasts.push(ToastKind::Warning, err.clone());
+            self.status_text = err;
+        }
         annotations::interact_groups_overlay(
             ui,
             &mut self.groups,
@@ -137,9 +283,13 @@ impl AnimaDesktopApp {
             match action {
                 ViewerAction::AutoLayout => self.auto_layout_workflow(ui.ctx()),
                 ViewerAction::FitView => self.request_fit_view(ui.ctx()),
+                ViewerAction::OpenPreviewLightbox(title, tex) => {
+                    self.lightbox.open(title, tex);
+                }
                 other => {
                     let mut ed = self.editor_ctx();
                     annotations::execute_viewer_action(ui.ctx(), other, &mut ed);
+                    self.autosave_dirty = true;
                 }
             }
         }
@@ -165,12 +315,14 @@ impl AnimaDesktopApp {
             MinimapAction::FitView => self.request_fit_view(ui.ctx()),
             MinimapAction::AutoLayout => self.auto_layout_workflow(ui.ctx()),
         }
-        if !ui.ctx().input(|i| i.pointer.any_down()) {
-            self.history.push_if_changed(snarl_to_workflow(
+        if !ui.ctx().input(|i| i.pointer.any_down())
+            && self.history.push_if_changed(snarl_to_workflow(
                 &self.snarl,
                 &self.schema_map,
                 &self.groups,
-            ));
+            ))
+        {
+            self.autosave_dirty = true;
         }
     }
 
@@ -215,6 +367,8 @@ impl AnimaDesktopApp {
                     self.status_text = tr("Cancelling...", self.lang).to_string();
                 }
             }
+            PaletteCommand::SaveWorkflow => self.quick_save_workflow(),
+            PaletteCommand::ToggleSidebar => self.sidebar_open = !self.sidebar_open,
             PaletteCommand::ToggleWorkflowIo => {
                 self.show_workflow_io = !self.show_workflow_io;
             }
@@ -228,6 +382,22 @@ impl AnimaDesktopApp {
             PaletteCommand::RefreshModels => self.refresh_models(),
             PaletteCommand::CycleTheme => self.cycle_theme(ctx),
             PaletteCommand::OpenWorkflow(path) => self.open_workflow_path(&path),
+            PaletteCommand::OpenLibraryWorkflow(id) => {
+                match self.workflow_panel.open_workflow_by_id(&id) {
+                    Ok((meta, wf)) => {
+                        self.load_workflow(&wf, &meta.name);
+                        self.toasts.push(
+                            ToastKind::Info,
+                            tr_fmt("Loaded {}", self.lang, &[&meta.name]),
+                        );
+                    }
+                    Err(err) => {
+                        let msg = tr_fmt("Error: {}", self.lang, &[&err]);
+                        self.toasts.push(ToastKind::Error, msg.clone());
+                        self.status_text = msg;
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -443,6 +613,8 @@ impl AnimaDesktopApp {
                         &wf,
                     ) {
                         Ok(saved) => {
+                            self.saved_baseline = wf;
+                            self.flush_autosave();
                             let msg = tr_fmt("Saved {}", self.lang, &[&saved.name]);
                             self.toasts.push(ToastKind::Success, msg.clone());
                             self.status_text = msg;
