@@ -2,10 +2,12 @@ use anima_tensor::{DType, Error, Result, Shape, Tensor};
 
 use super::{alloc_uninit, check_rc, require_cuda_contig, require_same_ctx};
 use crate::cuda_impl::ffi::{
-    anima_fused_adaln_layernorm_bf16, anima_fused_modulated_rmsnorm_bf16,
-    anima_fused_residual_gate_bf16, anima_fused_rmsnorm_bf16,
-    anima_fused_rmsnorm_rope_split_half_bshd_bf16, anima_fused_rope_3d_bshd_bf16,
-    anima_fused_situ_bf16, anima_moss_residual_gate_bf16,
+    anima_fused_adaln_layernorm_bf16, anima_fused_adaln_layernorm_packed_bf16,
+    anima_fused_modulated_rmsnorm_bf16, anima_fused_residual_gate_bf16,
+    anima_fused_residual_gate_packed_bf16, anima_fused_rmsnorm_bf16,
+    anima_fused_rmsnorm_rope_3d_bshd_bf16, anima_fused_rmsnorm_rope_split_half_bshd_bf16,
+    anima_fused_rope_3d_bshd_bf16, anima_fused_situ_bf16, anima_moss_residual_gate_bf16,
+    anima_residual_gate_adaln_layernorm_packed_bf16,
 };
 
 /// Fused RMSNorm on BF16 `[..., D]` with BF16 weight `[D]`.
@@ -335,5 +337,235 @@ pub fn moss_residual_gate_bf16(x: &Tensor, y: &Tensor, gate: &Tensor) -> Result<
         )
     };
     check_rc("anima_moss_residual_gate_bf16", rc)?;
+    Ok(out)
+}
+
+/// Fused packed AdaLN LayerNorm on BF16 `x` `[..., D]` with `mod_sum` `[G, mod_stride >= 2*D]`.
+pub fn fused_adaln_layernorm_packed_bf16(x: &Tensor, mod_sum: &Tensor, eps: f32) -> Result<Tensor> {
+    let x_dims = x.dims();
+    if x_dims.is_empty() {
+        return Err(Error::ShapeMismatch(
+            "fused_adaln_layernorm_packed_bf16 expects rank >= 1".to_string(),
+        ));
+    }
+    let d = x_dims[x_dims.len() - 1];
+    let (g, mod_stride) = mod_sum.dims2()?;
+    let total = x.elem_count();
+    if g == 0 || d == 0 || mod_stride < 2 * d || !total.is_multiple_of(g * d) {
+        return Err(Error::ShapeMismatch(format!(
+            "fused_adaln_layernorm_packed_bf16 mismatch: x={:?}, mod_sum={:?}",
+            x.dims(),
+            mod_sum.dims()
+        )));
+    }
+    let s = total / (g * d);
+    let ctx = require_cuda_contig(x, DType::BF16, "x")?;
+    require_cuda_contig(mod_sum, DType::BF16, "mod_sum")?;
+    require_same_ctx(ctx, mod_sum, "mod_sum")?;
+
+    let out = alloc_uninit(ctx, x.shape().clone(), DType::BF16)?;
+    let rc = {
+        // SAFETY: All device pointers come from validated contiguous CUDA tensors on `ctx.compute_stream()`.
+        unsafe {
+            anima_fused_adaln_layernorm_packed_bf16(
+                x.cuda_ptr()?,
+                mod_sum.cuda_ptr()?,
+                out.cuda_mut_ptr()?,
+                g as i32,
+                s as i32,
+                d as i32,
+                mod_stride as i32,
+                eps,
+                ctx.compute_stream(),
+            )
+        }
+    };
+    check_rc("anima_fused_adaln_layernorm_packed_bf16", rc)?;
+    Ok(out)
+}
+
+/// Fused packed residual gate `out = x + gate * y` on BF16 tensors with `mod_sum` `[G, mod_stride >= 3*D]`.
+pub fn fused_residual_gate_packed_bf16(x: &Tensor, y: &Tensor, mod_sum: &Tensor) -> Result<Tensor> {
+    let x_dims = x.dims();
+    if x_dims.is_empty() {
+        return Err(Error::ShapeMismatch(
+            "fused_residual_gate_packed_bf16 expects rank >= 1".to_string(),
+        ));
+    }
+    let d = x_dims[x_dims.len() - 1];
+    let (g, mod_stride) = mod_sum.dims2()?;
+    let total = x.elem_count();
+    if g == 0
+        || d == 0
+        || mod_stride < 3 * d
+        || !total.is_multiple_of(g * d)
+        || y.dims() != x.dims()
+    {
+        return Err(Error::ShapeMismatch(format!(
+            "fused_residual_gate_packed_bf16 mismatch: x={:?}, y={:?}, mod_sum={:?}",
+            x.dims(),
+            y.dims(),
+            mod_sum.dims()
+        )));
+    }
+    let s = total / (g * d);
+    let ctx = require_cuda_contig(x, DType::BF16, "x")?;
+    require_cuda_contig(y, DType::BF16, "y")?;
+    require_cuda_contig(mod_sum, DType::BF16, "mod_sum")?;
+    require_same_ctx(ctx, y, "y")?;
+    require_same_ctx(ctx, mod_sum, "mod_sum")?;
+
+    let out = alloc_uninit(ctx, x.shape().clone(), DType::BF16)?;
+    let rc = {
+        // SAFETY: All device pointers come from validated contiguous CUDA tensors on `ctx.compute_stream()`.
+        unsafe {
+            anima_fused_residual_gate_packed_bf16(
+                x.cuda_ptr()?,
+                y.cuda_ptr()?,
+                mod_sum.cuda_ptr()?,
+                out.cuda_mut_ptr()?,
+                g as i32,
+                s as i32,
+                d as i32,
+                mod_stride as i32,
+                ctx.compute_stream(),
+            )
+        }
+    };
+    check_rc("anima_fused_residual_gate_packed_bf16", rc)?;
+    Ok(out)
+}
+
+/// Fused packed residual gate + next AdaLN LayerNorm on BF16 tensors.
+pub fn residual_gate_adaln_layernorm_packed_bf16(
+    x: &Tensor,
+    y: &Tensor,
+    mod_prev: &Tensor,
+    mod_next: &Tensor,
+    eps: f32,
+) -> Result<(Tensor, Tensor)> {
+    let x_dims = x.dims();
+    if x_dims.is_empty() {
+        return Err(Error::ShapeMismatch(
+            "residual_gate_adaln_layernorm_packed_bf16 expects rank >= 1".to_string(),
+        ));
+    }
+    let d = x_dims[x_dims.len() - 1];
+    let (g, mod_prev_stride) = mod_prev.dims2()?;
+    let (g2, mod_next_stride) = mod_next.dims2()?;
+    let total = x.elem_count();
+    if g == 0
+        || g != g2
+        || d == 0
+        || mod_prev_stride < 3 * d
+        || mod_next_stride < 2 * d
+        || !total.is_multiple_of(g * d)
+        || y.dims() != x.dims()
+    {
+        return Err(Error::ShapeMismatch(format!(
+            "residual_gate_adaln_layernorm_packed_bf16 mismatch: x={:?}, y={:?}, mp={:?}, mn={:?}",
+            x.dims(),
+            y.dims(),
+            mod_prev.dims(),
+            mod_next.dims()
+        )));
+    }
+    let s = total / (g * d);
+    let ctx = require_cuda_contig(x, DType::BF16, "x")?;
+    require_cuda_contig(y, DType::BF16, "y")?;
+    require_cuda_contig(mod_prev, DType::BF16, "mod_prev")?;
+    require_cuda_contig(mod_next, DType::BF16, "mod_next")?;
+    require_same_ctx(ctx, y, "y")?;
+    require_same_ctx(ctx, mod_prev, "mod_prev")?;
+    require_same_ctx(ctx, mod_next, "mod_next")?;
+
+    let out_x = alloc_uninit(ctx, x.shape().clone(), DType::BF16)?;
+    let out_norm = alloc_uninit(ctx, x.shape().clone(), DType::BF16)?;
+    let rc = {
+        // SAFETY: All device pointers come from validated contiguous CUDA tensors on `ctx.compute_stream()`.
+        unsafe {
+            anima_residual_gate_adaln_layernorm_packed_bf16(
+                x.cuda_ptr()?,
+                y.cuda_ptr()?,
+                mod_prev.cuda_ptr()?,
+                mod_next.cuda_ptr()?,
+                out_x.cuda_mut_ptr()?,
+                out_norm.cuda_mut_ptr()?,
+                g as i32,
+                s as i32,
+                d as i32,
+                mod_prev_stride as i32,
+                mod_next_stride as i32,
+                eps,
+                ctx.compute_stream(),
+            )
+        }
+    };
+    check_rc("anima_residual_gate_adaln_layernorm_packed_bf16", rc)?;
+    Ok((out_x, out_norm))
+}
+
+/// Fused RMSNorm + 3D RoPE on BF16 `[B, S, x_row_stride]` with BF16 `cos`/`sin` (`S * D` elements).
+#[allow(clippy::too_many_arguments)]
+pub fn fused_rmsnorm_rope_3d_bshd_bf16(
+    x: &Tensor,
+    weight: &Tensor,
+    cos: &Tensor,
+    sin: &Tensor,
+    h: usize,
+    d: usize,
+    x_row_stride: usize,
+    x_col_offset: usize,
+    eps: f32,
+) -> Result<Tensor> {
+    let x_dims = x.dims();
+    if x_dims.len() < 2 {
+        return Err(Error::ShapeMismatch(format!(
+            "fused_rmsnorm_rope_3d_bshd_bf16 expects rank >= 2, got {x_dims:?}"
+        )));
+    }
+    let (b, s) = (x_dims[0], x_dims[1]);
+    if weight.elem_count() != d {
+        return Err(Error::ShapeMismatch(format!(
+            "fused_rmsnorm_rope_3d_bshd_bf16 weight len {} != D {d}",
+            weight.elem_count()
+        )));
+    }
+    if cos.elem_count() != s * d || sin.elem_count() != s * d {
+        return Err(Error::ShapeMismatch(format!(
+            "fused_rmsnorm_rope_3d_bshd_bf16 cos/sin must have {} elems for S={s}, D={d}",
+            s * d
+        )));
+    }
+    let ctx = require_cuda_contig(x, DType::BF16, "x")?;
+    require_cuda_contig(weight, DType::BF16, "weight")?;
+    require_cuda_contig(cos, DType::BF16, "cos")?;
+    require_cuda_contig(sin, DType::BF16, "sin")?;
+    require_same_ctx(ctx, weight, "weight")?;
+    require_same_ctx(ctx, cos, "cos")?;
+    require_same_ctx(ctx, sin, "sin")?;
+
+    let out = alloc_uninit(ctx, (b, s, h, d), DType::BF16)?;
+    let rc = {
+        // SAFETY: All device pointers come from validated contiguous CUDA tensors on `ctx.compute_stream()`.
+        unsafe {
+            anima_fused_rmsnorm_rope_3d_bshd_bf16(
+                x.cuda_ptr()?,
+                weight.cuda_ptr()?,
+                cos.cuda_ptr()?,
+                sin.cuda_ptr()?,
+                out.cuda_mut_ptr()?,
+                b as i32,
+                s as i32,
+                h as i32,
+                d as i32,
+                x_row_stride as i32,
+                x_col_offset as i32,
+                eps,
+                ctx.compute_stream(),
+            )
+        }
+    };
+    check_rc("anima_fused_rmsnorm_rope_3d_bshd_bf16", rc)?;
     Ok(out)
 }

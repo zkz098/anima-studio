@@ -4,6 +4,8 @@ mod block;
 mod calibrate;
 mod final_layer;
 mod loader;
+#[cfg(feature = "cuda")]
+pub mod native_block;
 mod offload;
 
 use anima_core::{ConditioningEntry, DenoiserModel, ForwardHooks};
