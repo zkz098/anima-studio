@@ -195,7 +195,7 @@ impl AnimaDiT {
             cfg,
             vb,
             vb_cpu,
-            Some(&quant),
+            (!quant.layers.is_empty()).then_some(&quant),
             &meta.prefix,
             keep_opt,
         )?)
@@ -257,7 +257,7 @@ impl AnimaDiT {
         let model = if !meta.is_quantized && patches.is_empty() {
             anima_core::diag::stage("dit_loader: unquantized mmap start");
             Self::load_unquantized_mmap(path, cfg, &meta, prefix, device, dtype, keep_opt)?
-        } else if meta.is_quantized
+        } else if (meta.is_quantized || !patches.is_empty())
             && anima_cuda_ops::cuda_available()
             && device.is_cuda()
             && dtype == DType::BF16

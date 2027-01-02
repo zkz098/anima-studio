@@ -387,9 +387,13 @@ pub fn load_native_blackwell_weights_with_lora_ex(
             );
         }
     }
-    println!(
-        "attached GPU LoRA bypass to {quant_attached} quantized layers (merged {dense_merged} dense layers)"
-    );
+    if quant_attached > 0 {
+        println!(
+            "attached GPU LoRA bypass to {quant_attached} quantized layers (merged {dense_merged} dense layers)"
+        );
+    } else {
+        println!("merged LoRA into {dense_merged} dense layers (Direct-to-CPU)");
+    }
     Ok((dense_gpu, dense_cpu, quant_store))
 }
 

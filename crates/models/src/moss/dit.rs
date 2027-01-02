@@ -1,3 +1,6 @@
+#[path = "dit_offload.rs"]
+mod offload;
+
 use std::path::Path;
 
 use anima_core::{ConditioningEntry, DenoiserModel, ForwardHooks, Offloadable};
@@ -439,6 +442,9 @@ pub struct MossImageDiT {
     time_embed_0: Linear,
     time_embed_2: Linear,
     shared_block_modulation: Linear,
+    // NOTE: Must be declared before `layers` so Rust unregisters pinned host memory
+    // before dropping CPU layer tensor storages.
+    pinned_regs: Vec<std::sync::Arc<anima_cuda_ops::PinnedHostGuard>>,
     layers: Vec<MossBlock>,
     final_norm_video: RmsNorm,
     final_linear_video: Linear,
@@ -529,20 +535,23 @@ impl MossImageDiT {
             )?);
         }
 
-        Ok(Self {
+        let mut model = Self {
             config: cfg,
             video_embedder,
             text_embedder,
             time_embed_0,
             time_embed_2,
             shared_block_modulation,
+            pinned_regs: Vec::new(),
             layers,
             final_norm_video,
             final_linear_video,
             video_head_modulation,
             compute_device: device.clone(),
             compute_dtype: dtype,
-        })
+        };
+        model.refresh_pinned_cpu_layers();
+        Ok(model)
     }
 
     pub fn total_block_count(&self) -> usize {
@@ -565,6 +574,7 @@ impl MossImageDiT {
     }
 
     pub fn load_all_blocks_to_gpu(&mut self, device: &Device) -> Result<()> {
+        self.pinned_regs.clear();
         for layer in &mut self.layers {
             if !layer.is_on_gpu() {
                 layer.move_to_device(device)?;
@@ -574,17 +584,20 @@ impl MossImageDiT {
     }
 
     pub fn offload_blocks_from(&mut self, start_idx: usize) -> Result<()> {
+        self.pinned_regs.clear();
         for layer in self.layers.iter_mut().skip(start_idx) {
             if layer.is_on_gpu() {
                 layer.move_to_device(&Device::Cpu)?;
             }
         }
+        self.refresh_pinned_cpu_layers();
         Ok(())
     }
 
     /// Re-budget GPU-resident blocks without ever loading all blocks onto GPU at once:
     /// offloads `keep..N` and trims the mempool before uploading missing blocks in `0..keep`.
     pub fn configure_gpu_blocks(&mut self, keep: usize, device: &Device) -> Result<()> {
+        self.pinned_regs.clear();
         let keep = keep.min(self.layers.len());
         if device.is_cuda() && !self.is_on_gpu() {
             linear_to_device(&mut self.video_embedder, device)?;
@@ -612,6 +625,7 @@ impl MossImageDiT {
                 layer.move_to_device(device)?;
             }
         }
+        self.refresh_pinned_cpu_layers();
         Ok(())
     }
 
@@ -691,9 +705,12 @@ impl MossImageDiT {
         range: std::ops::Range<usize>,
         skip_layers: &[usize],
     ) -> Result<Tensor> {
+        let needs_stream = !self.all_blocks_on_gpu() && self.compute_device.is_cuda();
+        if needs_stream && anima_cuda_ops::cuda_available() {
+            return self.run_block_range_async(h_start, prep, range, skip_layers);
+        }
         let mut hidden = h_start.clone();
         let end = range.end.min(self.layers.len());
-        let needs_stream = !self.all_blocks_on_gpu() && self.compute_device.is_cuda();
         for i in range.start..end {
             if skip_layers.contains(&i) {
                 continue;
@@ -787,6 +804,7 @@ impl Offloadable for MossImageDiT {
     }
 
     fn move_to_device(&mut self, device: &Device) -> Result<()> {
+        self.pinned_regs.clear();
         linear_to_device(&mut self.video_embedder, device)?;
         self.text_embedder.move_to_device(device)?;
         linear_to_device(&mut self.time_embed_0, device)?;
