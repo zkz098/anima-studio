@@ -80,6 +80,8 @@ impl NodeExecutor for LoadDiffusionModelNode {
         let arch_name = match inspect_safetensors(&path, "diffusion_models").map(|i| i.architecture)
         {
             Ok(ModelArchitecture::MossImageDiT) => "moss_image",
+            Ok(ModelArchitecture::Flux3DiT) => "flux3",
+            Ok(ModelArchitecture::ZImageDiT) => "z_image",
             _ => "anima",
         };
         let patcher = Arc::new(ModelPatcher::new(arch_name, &path));
@@ -428,21 +430,56 @@ impl NodeExecutor for KSamplerNode {
         let pixel_w = lw * ds;
         let pixel_h = lh * ds;
 
-        if let LoadedDit::Moss(moss_lock) = &dit_handle {
-            self.pool.ensure_dit_ready(&dit_handle, &self.device)?;
-            return super::moss_node::execute_moss_ksampler(
-                ctx,
-                moss_lock,
-                positive,
-                negative,
-                latent_in,
-                params,
-                batch_size,
-                pixel_w,
-                pixel_h,
-                &self.device,
-                self.dtype,
-            );
+        match &dit_handle {
+            LoadedDit::Moss(moss_lock) => {
+                self.pool.ensure_dit_ready(&dit_handle, &self.device)?;
+                return super::moss_node::execute_moss_ksampler(
+                    ctx,
+                    moss_lock,
+                    positive,
+                    negative,
+                    latent_in,
+                    params,
+                    batch_size,
+                    pixel_w,
+                    pixel_h,
+                    &self.device,
+                    self.dtype,
+                );
+            }
+            LoadedDit::Flux3(flux3_lock) => {
+                self.pool.ensure_dit_ready(&dit_handle, &self.device)?;
+                return super::flux3_node::execute_flux3_ksampler(
+                    ctx,
+                    flux3_lock,
+                    positive,
+                    negative,
+                    latent_in,
+                    params,
+                    batch_size,
+                    pixel_w,
+                    pixel_h,
+                    &self.device,
+                    self.dtype,
+                );
+            }
+            LoadedDit::ZImage(zimage_lock) => {
+                self.pool.ensure_dit_ready(&dit_handle, &self.device)?;
+                return super::zimage_node::execute_zimage_ksampler(
+                    ctx,
+                    zimage_lock,
+                    positive,
+                    negative,
+                    latent_in,
+                    params,
+                    batch_size,
+                    pixel_w,
+                    pixel_h,
+                    &self.device,
+                    self.dtype,
+                );
+            }
+            LoadedDit::Anima(_) => {}
         }
 
         let LoadedDit::Anima(dit_lock) = &dit_handle else {

@@ -14,9 +14,14 @@ pub enum ModelArchitecture {
     AnimaDiT,
     CosmosPredict2DiT,
     MossImageDiT,
+    Flux3DiT,
+    ZImageDiT,
     Qwen3TextEncoder,
+    Qwen34BTextEncoder,
+    Qwen3VLTextEncoder,
     Qwen35TextEncoder,
     Wan21Vae,
+    Flux1Vae,
     Flux2Vae,
     FluxDiT,
     Lora,
@@ -51,6 +56,35 @@ pub struct MossModelMeta {
     pub is_quantized: bool,
 }
 
+/// Structural hyperparameters extracted from a FLUX 3 Image Klein DiT header.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Flux3ModelMeta {
+    pub prefix: String,
+    pub hidden_size: usize,
+    pub num_heads: usize,
+    pub depth: usize,
+    pub depth_single_blocks: usize,
+    pub fused_qkv: bool,
+    pub flow_map: bool,
+    pub is_quantized: bool,
+}
+
+/// Structural hyperparameters extracted from a Z-Image / NextDiT header.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ZImageModelMeta {
+    pub prefix: String,
+    pub dim: usize,
+    pub n_layers: usize,
+    pub n_refiner_layers: usize,
+    pub n_heads: usize,
+    pub n_kv_heads: usize,
+    pub cap_feat_dim: usize,
+    pub in_channels: usize,
+    pub patch_size: usize,
+    pub pad_tokens_multiple: Option<usize>,
+    pub is_quantized: bool,
+}
+
 /// Lightweight metadata summary returned by model scanning.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelInfo {
@@ -64,12 +98,18 @@ pub struct ModelInfo {
     pub anima_meta: Option<AnimaModelMeta>,
     #[serde(default)]
     pub moss_meta: Option<MossModelMeta>,
+    #[serde(default)]
+    pub flux3_meta: Option<Flux3ModelMeta>,
+    #[serde(default)]
+    pub zimage_meta: Option<ZImageModelMeta>,
 }
 
 impl ModelInfo {
     pub fn is_quantized(&self) -> bool {
         self.anima_meta.as_ref().is_some_and(|a| a.is_quantized)
             || self.moss_meta.as_ref().is_some_and(|m| m.is_quantized)
+            || self.flux3_meta.as_ref().is_some_and(|f| f.is_quantized)
+            || self.zimage_meta.as_ref().is_some_and(|z| z.is_quantized)
     }
 }
 
@@ -110,7 +150,7 @@ pub fn inspect_safetensors(path: &Path, category: &str) -> Result<ModelInfo> {
         .map(|(dt, _)| dt)
         .unwrap_or_else(|| "Unknown".to_string());
 
-    let (architecture, anima_meta, moss_meta) = detect_architecture(&shapes, &metadata);
+    let detected = detect_architecture(&shapes, &metadata);
 
     Ok(ModelInfo {
         category: category.to_string(),
@@ -119,12 +159,137 @@ pub fn inspect_safetensors(path: &Path, category: &str) -> Result<ModelInfo> {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default(),
-        architecture,
+        architecture: detected.arch,
         dtype,
         tensor_count,
         file_size_bytes,
-        anima_meta,
-        moss_meta,
+        anima_meta: detected.anima,
+        moss_meta: detected.moss,
+        flux3_meta: detected.flux3,
+        zimage_meta: detected.zimage,
+    })
+}
+
+struct DetectedArch {
+    arch: ModelArchitecture,
+    anima: Option<AnimaModelMeta>,
+    moss: Option<MossModelMeta>,
+    flux3: Option<Flux3ModelMeta>,
+    zimage: Option<ZImageModelMeta>,
+}
+
+impl DetectedArch {
+    fn plain(arch: ModelArchitecture) -> Self {
+        Self {
+            arch,
+            anima: None,
+            moss: None,
+            flux3: None,
+            zimage: None,
+        }
+    }
+}
+
+fn has_quant_markers(
+    shapes: &HashMap<&str, &[usize]>,
+    metadata: &safetensors::tensor::Metadata,
+) -> bool {
+    shapes.keys().any(|k| {
+        k.ends_with(".weight_scale")
+            || k.ends_with(".weight_scale_2")
+            || k.ends_with(".comfy_quant")
+    }) || metadata.metadata().as_ref().is_some_and(|m| {
+        m.contains_key("quantization_config") || m.contains_key("_quantization_metadata")
+    })
+}
+
+fn detect_flux3_meta(
+    shapes: &HashMap<&str, &[usize]>,
+    metadata: &safetensors::tensor::Metadata,
+) -> Option<Flux3ModelMeta> {
+    let prefix = find_prefix_ending_with(shapes, "content_mode_blocks.image.0.attn_out.weight")?;
+    let hidden_size = shapes
+        .get(format!("{prefix}content_mode_blocks.image.0.attn_out.weight").as_str())
+        .and_then(|s| s.first().copied())
+        .unwrap_or(3072);
+    let num_heads = if hidden_size >= 128 && hidden_size.is_multiple_of(128) {
+        hidden_size / 128
+    } else {
+        24
+    };
+    let fused_qkv = shapes.contains_key(format!("{prefix}single_blocks.0.qkv.weight").as_str());
+    let flow_map = shapes.contains_key(format!("{prefix}ref_time_in.in_layer.weight").as_str());
+    let depth = count_unique_prefixed(shapes, &format!("{prefix}txt_mode_blocks."));
+    let depth_single_blocks = count_unique_prefixed(shapes, &format!("{prefix}single_blocks."));
+    Some(Flux3ModelMeta {
+        prefix: prefix.to_string(),
+        hidden_size,
+        num_heads,
+        depth,
+        depth_single_blocks,
+        fused_qkv,
+        flow_map,
+        is_quantized: has_quant_markers(shapes, metadata),
+    })
+}
+
+fn detect_zimage_meta(
+    shapes: &HashMap<&str, &[usize]>,
+    metadata: &safetensors::tensor::Metadata,
+) -> Option<ZImageModelMeta> {
+    let prefix = find_prefix_ending_with(shapes, "cap_embedder.0.weight")?;
+    if !shapes.contains_key(format!("{prefix}noise_refiner.0.attention.qkv.weight").as_str())
+        || !shapes.contains_key(format!("{prefix}context_refiner.0.attention.qkv.weight").as_str())
+        || !shapes.contains_key(format!("{prefix}layers.0.adaLN_modulation.0.weight").as_str())
+    {
+        return None;
+    }
+    let cap_feat_dim = shapes
+        .get(format!("{prefix}cap_embedder.0.weight").as_str())
+        .and_then(|s| s.first().copied())
+        .unwrap_or(2560);
+    let dim = shapes
+        .get(format!("{prefix}cap_embedder.1.weight").as_str())
+        .and_then(|s| s.first().copied())
+        .unwrap_or(3840);
+    let n_layers = count_unique_prefixed(shapes, &format!("{prefix}layers."));
+    let n_refiner_layers = count_unique_prefixed(shapes, &format!("{prefix}noise_refiner."));
+    let n_heads = if dim >= 128 && dim.is_multiple_of(128) {
+        dim / 128
+    } else {
+        30
+    };
+    let qkv_out = shapes
+        .get(format!("{prefix}context_refiner.0.attention.qkv.weight").as_str())
+        .and_then(|s| s.first().copied())
+        .unwrap_or(dim * 3);
+    let head_dim = dim / n_heads.max(1);
+    let n_kv_heads = if qkv_out >= dim && head_dim > 0 {
+        (qkv_out - dim) / (2 * head_dim)
+    } else {
+        n_heads
+    };
+    let x_in = shapes
+        .get(format!("{prefix}x_embedder.weight").as_str())
+        .and_then(|s| s.get(1).copied())
+        .unwrap_or(64);
+    let patch_size = 2usize;
+    let in_channels = (x_in / (patch_size * patch_size)).max(1);
+    let pad_tokens_multiple = shapes
+        .contains_key(format!("{prefix}cap_pad_token").as_str())
+        .then_some(32);
+    Some(ZImageModelMeta {
+        prefix: prefix.to_string(),
+        dim,
+        n_layers,
+        n_refiner_layers,
+        n_heads,
+        n_kv_heads,
+        cap_feat_dim,
+        in_channels,
+        patch_size,
+        pad_tokens_multiple,
+        is_quantized: has_quant_markers(shapes, metadata),
     })
 }
 
@@ -244,78 +409,95 @@ fn is_upscaler_arch(shapes: &HashMap<&str, &[usize]>) -> bool {
         && has_key("layers.0.residual_group.blocks.0.attn.relative_position_index")
 }
 
+fn detect_anima_meta(
+    shapes: &HashMap<&str, &[usize]>,
+    metadata: &safetensors::tensor::Metadata,
+) -> Option<(ModelArchitecture, AnimaModelMeta)> {
+    let prefix = find_prefix_ending_with(shapes, "blocks.0.mlp.layer1.weight")?;
+    let adapter_key = format!("{prefix}llm_adapter.blocks.0.cross_attn.q_proj.weight");
+    let has_llm_adapter = shapes.contains_key(adapter_key.as_str());
+
+    let x_embed_key = format!("{prefix}x_embedder.proj.1.weight");
+    let (model_channels, in_channels) = shapes
+        .get(x_embed_key.as_str())
+        .map(|shape| {
+            let mc = shape.first().copied().unwrap_or(2048);
+            let ic = shape
+                .get(1)
+                .copied()
+                .map(|c| (c / 4).saturating_sub(1))
+                .unwrap_or(16);
+            (mc, ic)
+        })
+        .unwrap_or((2048, 16));
+
+    let num_blocks = count_unique_blocks(shapes, prefix);
+    let num_heads = match model_channels {
+        2048 => 16,
+        5120 => 40,
+        other if other >= 128 && other % 128 == 0 => other / 128,
+        _ => 16,
+    };
+
+    let is_quantized = has_quant_markers(shapes, metadata);
+    let arch = if has_llm_adapter {
+        ModelArchitecture::AnimaDiT
+    } else {
+        ModelArchitecture::CosmosPredict2DiT
+    };
+    Some((
+        arch,
+        AnimaModelMeta {
+            prefix: prefix.to_string(),
+            model_channels,
+            num_blocks,
+            num_heads,
+            in_channels,
+            out_channels: 16,
+            has_llm_adapter,
+            is_quantized,
+        },
+    ))
+}
+
 fn detect_architecture(
     shapes: &HashMap<&str, &[usize]>,
     metadata: &safetensors::tensor::Metadata,
-) -> (
-    ModelArchitecture,
-    Option<AnimaModelMeta>,
-    Option<MossModelMeta>,
-) {
+) -> DetectedArch {
     // 0. MOSS-Image single-stream DiT (matching ComfyUI comfy/model_detection.py)
     if let Some(moss_meta) = detect_moss_meta(shapes) {
-        return (ModelArchitecture::MossImageDiT, None, Some(moss_meta));
+        return DetectedArch {
+            arch: ModelArchitecture::MossImageDiT,
+            moss: Some(moss_meta),
+            ..DetectedArch::plain(ModelArchitecture::MossImageDiT)
+        };
+    }
+
+    // 0b. FLUX 3 Image Klein DiT
+    if let Some(flux3_meta) = detect_flux3_meta(shapes, metadata) {
+        return DetectedArch {
+            arch: ModelArchitecture::Flux3DiT,
+            flux3: Some(flux3_meta),
+            ..DetectedArch::plain(ModelArchitecture::Flux3DiT)
+        };
+    }
+
+    // 0c. Z-Image / NextDiT
+    if let Some(zimage_meta) = detect_zimage_meta(shapes, metadata) {
+        return DetectedArch {
+            arch: ModelArchitecture::ZImageDiT,
+            zimage: Some(zimage_meta),
+            ..DetectedArch::plain(ModelArchitecture::ZImageDiT)
+        };
     }
 
     // 1. Anima / Cosmos-Predict2 DiT (matching ComfyUI comfy/model_detection.py)
-    // Actual ComfyUI checkpoints typically use prefix `net.` (or `model.diffusion_model.` / empty).
-    if let Some(prefix) = find_prefix_ending_with(shapes, "blocks.0.mlp.layer1.weight") {
-        let adapter_key = format!("{prefix}llm_adapter.blocks.0.cross_attn.q_proj.weight");
-        let has_llm_adapter = shapes.contains_key(adapter_key.as_str());
-
-        let x_embed_key = format!("{prefix}x_embedder.proj.1.weight");
-        let (model_channels, in_channels) = shapes
-            .get(x_embed_key.as_str())
-            .map(|shape| {
-                let mc = shape.first().copied().unwrap_or(2048);
-                let ic = shape
-                    .get(1)
-                    .copied()
-                    .map(|c| (c / 4).saturating_sub(1))
-                    .unwrap_or(16);
-                (mc, ic)
-            })
-            .unwrap_or((2048, 16));
-
-        let num_blocks = count_unique_blocks(shapes, prefix);
-        let num_heads = match model_channels {
-            2048 => 16,
-            5120 => 40,
-            other if other >= 128 && other % 128 == 0 => other / 128,
-            _ => 16,
-        };
-
-        // Quantized variants (e.g. NVFP4 / MXFP8) include extra scale/metadata tensors
-        // such as `.weight_scale`, `.input_scale`, or `.comfy_quant`.
-        let is_quantized = shapes.keys().any(|k| {
-            k.ends_with(".weight_scale")
-                || k.ends_with(".weight_scale_2")
-                || k.ends_with(".comfy_quant")
-        }) || metadata
-            .metadata()
-            .as_ref()
-            .is_some_and(|m| m.contains_key("quantization_config"));
-
-        let arch = if has_llm_adapter {
-            ModelArchitecture::AnimaDiT
-        } else {
-            ModelArchitecture::CosmosPredict2DiT
-        };
-
-        return (
+    if let Some((arch, meta)) = detect_anima_meta(shapes, metadata) {
+        return DetectedArch {
             arch,
-            Some(AnimaModelMeta {
-                prefix: prefix.to_string(),
-                model_channels,
-                num_blocks,
-                num_heads,
-                in_channels,
-                out_channels: 16,
-                has_llm_adapter,
-                is_quantized,
-            }),
-            None,
-        );
+            anima: Some(meta),
+            ..DetectedArch::plain(arch)
+        };
     }
 
     // 2. Qwen3.5 hybrid text encoder (Gated DeltaNet linear attention)
@@ -323,19 +505,50 @@ fn detect_architecture(
         k.ends_with("layers.0.linear_attn.in_proj_qkv.weight")
             || k.ends_with("layers.0.linear_attn.A_log")
     }) {
-        return (ModelArchitecture::Qwen35TextEncoder, None, None);
+        return DetectedArch::plain(ModelArchitecture::Qwen35TextEncoder);
     }
 
-    // 3. Qwen3 text encoder
-    if shapes.contains_key("model.embed_tokens.weight")
-        && shapes.contains_key("model.layers.0.self_attn.q_norm.weight")
+    // 2b. Qwen3-VL text encoder (has visual tower + q_norm, no linear_attn)
+    let has_visual = shapes.keys().any(|k| k.contains("visual."));
+    if has_visual
+        && shapes
+            .keys()
+            .any(|k| k.ends_with("layers.0.self_attn.q_norm.weight"))
     {
-        return (ModelArchitecture::Qwen3TextEncoder, None, None);
+        return DetectedArch::plain(ModelArchitecture::Qwen3VLTextEncoder);
+    }
+
+    // 3. Qwen3 text encoder (distinguish 0.6B Anima vs 4B/8B Z-Image/FLUX.2 Klein)
+    if let Some(prefix) = find_prefix_ending_with(shapes, "layers.0.self_attn.q_norm.weight") {
+        let hidden = shapes
+            .get(format!("{prefix}embed_tokens.weight").as_str())
+            .and_then(|s| s.get(1).copied())
+            .or_else(|| {
+                shapes
+                    .get(format!("{prefix}layers.0.input_layernorm.weight").as_str())
+                    .and_then(|s| s.first().copied())
+            })
+            .unwrap_or(1024);
+        let arch = if hidden >= 2048 {
+            ModelArchitecture::Qwen34BTextEncoder
+        } else {
+            ModelArchitecture::Qwen3TextEncoder
+        };
+        return DetectedArch::plain(arch);
     }
 
     // 4. FLUX.2 VAE (AutoencoderKLFlux2 with 128ch BatchNorm latent)
     if shapes.contains_key("bn.running_mean") && shapes.contains_key("decoder.conv_in.weight") {
-        return (ModelArchitecture::Flux2Vae, None, None);
+        return DetectedArch::plain(ModelArchitecture::Flux2Vae);
+    }
+
+    // 4b. FLUX.1 16ch VAE (`ae.safetensors`)
+    if !shapes.contains_key("bn.running_mean")
+        && shapes
+            .get("decoder.conv_in.weight")
+            .is_some_and(|s| s.len() == 4 && s[0] == 512 && s[1] == 16)
+    {
+        return DetectedArch::plain(ModelArchitecture::Flux1Vae);
     }
 
     // 5. Wan2.1 / Qwen-Image 16ch VAE
@@ -343,7 +556,7 @@ fn detect_architecture(
         && shapes.contains_key("decoder.conv1.weight")
         && shapes.contains_key("decoder.head.0.gamma")
     {
-        return (ModelArchitecture::Wan21Vae, None, None);
+        return DetectedArch::plain(ModelArchitecture::Wan21Vae);
     }
 
     // 6. Flux MMDiT
@@ -351,7 +564,7 @@ fn detect_architecture(
         .keys()
         .any(|k| k.ends_with("double_blocks.0.img_attn.qkv.weight"))
     {
-        return (ModelArchitecture::FluxDiT, None, None);
+        return DetectedArch::plain(ModelArchitecture::FluxDiT);
     }
 
     // 7. LoRA heuristic
@@ -359,15 +572,15 @@ fn detect_architecture(
         .keys()
         .any(|k| k.contains("lora_up") || k.contains("lora_A") || k.contains("lora_down"))
     {
-        return (ModelArchitecture::Lora, None, None);
+        return DetectedArch::plain(ModelArchitecture::Lora);
     }
 
     // 8. Neural Upscaler (RRDBNet / legacy ESRGAN / SRVGGNetCompact / SPAN / PLKSR / RealPLKSR / SwinIR)
     if is_upscaler_arch(shapes) {
-        return (ModelArchitecture::Upscaler, None, None);
+        return DetectedArch::plain(ModelArchitecture::Upscaler);
     }
 
-    (ModelArchitecture::Unknown, None, None)
+    DetectedArch::plain(ModelArchitecture::Unknown)
 }
 
 /// Scan standard ComfyUI-style model subdirectories under `root`.
@@ -509,6 +722,59 @@ mod tests {
         if te_path.exists() {
             let info = inspect_safetensors(te_path, "text_encoders")?;
             assert_eq!(info.architecture, ModelArchitecture::Qwen35TextEncoder);
+        }
+
+        let z_path = Path::new(
+            "/home/zkz098/ComfyUI/models/diffusion_models/z_image_turbo_nvfp4.safetensors",
+        );
+        if z_path.exists() {
+            let info = inspect_safetensors(z_path, "diffusion_models")?;
+            assert_eq!(info.architecture, ModelArchitecture::ZImageDiT);
+            let meta = info.zimage_meta.expect("zimage_meta should be present");
+            assert_eq!(meta.dim, 3840);
+            assert_eq!(meta.n_layers, 30);
+            assert_eq!(meta.n_refiner_layers, 2);
+            assert_eq!(meta.n_heads, 30);
+            assert_eq!(meta.n_kv_heads, 30);
+            assert_eq!(meta.cap_feat_dim, 2560);
+            assert_eq!(meta.in_channels, 16);
+            assert_eq!(meta.pad_tokens_multiple, Some(32));
+            assert!(meta.is_quantized);
+        }
+
+        let ae_path = Path::new("/home/zkz098/ComfyUI/models/vae/ae.safetensors");
+        if ae_path.exists() {
+            let info = inspect_safetensors(ae_path, "vae")?;
+            assert_eq!(info.architecture, ModelArchitecture::Flux1Vae);
+        }
+
+        let q4b_path = Path::new("/home/zkz098/ComfyUI/models/text_encoders/qwen_3_4b.safetensors");
+        if q4b_path.exists() {
+            let info = inspect_safetensors(q4b_path, "text_encoders")?;
+            assert_eq!(info.architecture, ModelArchitecture::Qwen34BTextEncoder);
+        }
+
+        let q3vl_path = Path::new(
+            "/home/zkz098/ComfyUI/models/text_encoders/qwen3vl_4b_int8_convrot.safetensors",
+        );
+        if q3vl_path.exists() {
+            let info = inspect_safetensors(q3vl_path, "text_encoders")?;
+            assert_eq!(info.architecture, ModelArchitecture::Qwen3VLTextEncoder);
+        }
+
+        let f3_path = Path::new(
+            "/home/zkz098/ComfyUI/models/diffusion_models/flux3-image-klein-nvfp4.safetensors",
+        );
+        if f3_path.exists() {
+            let info = inspect_safetensors(f3_path, "diffusion_models")?;
+            assert_eq!(info.architecture, ModelArchitecture::Flux3DiT);
+            let meta = info.flux3_meta.expect("flux3_meta should be present");
+            assert_eq!(meta.hidden_size, 3072);
+            assert_eq!(meta.num_heads, 24);
+            assert_eq!(meta.depth, 5);
+            assert_eq!(meta.depth_single_blocks, 28);
+            assert!(meta.flow_map);
+            assert!(meta.is_quantized);
         }
         Ok(())
     }

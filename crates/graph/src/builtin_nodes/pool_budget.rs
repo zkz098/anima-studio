@@ -53,6 +53,16 @@ fn compute_dit_resident_estimate(inner: &LoadedDit, need: usize) -> usize {
             let total_b = g.total_block_count().max(1);
             need.saturating_mul(g.gpu_block_count()) / total_b
         }
+        LoadedDit::Flux3(m) => {
+            let g = m.read().unwrap_or_else(|e| e.into_inner());
+            let total_b = g.total_block_count().max(1);
+            need.saturating_mul(g.gpu_block_count()) / total_b
+        }
+        LoadedDit::ZImage(m) => {
+            let g = m.read().unwrap_or_else(|e| e.into_inner());
+            let total_b = g.total_block_count().max(1);
+            need.saturating_mul(g.gpu_block_count()) / total_b
+        }
     }
 }
 
@@ -279,6 +289,11 @@ impl ModelPool {
                 let non_block = total.saturating_sub(per_block * total_blocks);
                 let keep = budget.saturating_sub(non_block) / per_block;
                 guard.configure_gpu_blocks(keep.min(total_blocks), device)?;
+            }
+            LoadedDit::Flux3(_) | LoadedDit::ZImage(_) => {
+                if !inner.is_on_gpu() {
+                    inner.move_to_device(device)?;
+                }
             }
         }
         Ok(())

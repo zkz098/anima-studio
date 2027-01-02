@@ -1,3 +1,4 @@
+mod flux3_node;
 mod image_nodes;
 mod image_schemas;
 mod moss_node;
@@ -7,6 +8,7 @@ mod pool_budget;
 mod pool_handles;
 mod upscale_node;
 mod vram_budget;
+mod zimage_node;
 
 use std::path::PathBuf;
 use std::sync::Arc;

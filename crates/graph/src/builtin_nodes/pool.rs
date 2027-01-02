@@ -6,7 +6,10 @@ use anima_core::{
     TextEncoder, TilingConfig, VramStrategy,
 };
 use anima_models::anima::{AnimaDiT, Qwen3TextEncoder, Wan21VaeDecoder};
+use anima_models::common::{CommonQwen3TextEncoder, Flux1Vae, Qwen3OutputMode, Qwen3PromptProfile};
+use anima_models::flux3::Flux3DiT;
 use anima_models::moss::{Flux2Vae, MossImageDiT, Qwen35TextEncoder};
+use anima_models::zimage::ZImageDiT;
 use anima_weights::{LoraPatch, ModelArchitecture, inspect_safetensors};
 use anyhow::Result;
 use candle_core::{DType, Device, Tensor};
@@ -270,26 +273,57 @@ impl ModelPool {
         let arch = inspect_safetensors(path, "text_encoders")
             .map(|i| i.architecture)
             .unwrap_or(ModelArchitecture::Qwen3TextEncoder);
-        let te = if arch == ModelArchitecture::Qwen35TextEncoder {
-            let tok_opt = tok_dir.exists().then_some(tok_dir);
-            let file_len = std::fs::metadata(path).ok().map(|m| m.len() as usize);
-            let resident_blocks = device
-                .is_cuda()
-                .then(|| self.compute_qwen35_resident_blocks(self.vram_strategy(), path, file_len))
-                .flatten();
-            LoadedTe::Qwen35(Arc::new(RwLock::new(Qwen35TextEncoder::load_with_options(
-                path,
-                tok_opt,
-                device,
-                dtype,
-                resident_blocks,
-            )?)))
-        } else {
-            LoadedTe::Qwen3(Arc::new(RwLock::new(
+        let te = match arch {
+            ModelArchitecture::Qwen35TextEncoder => {
+                let tok_opt = tok_dir.exists().then_some(tok_dir);
+                let file_len = std::fs::metadata(path).ok().map(|m| m.len() as usize);
+                let resident_blocks = device
+                    .is_cuda()
+                    .then(|| {
+                        self.compute_qwen35_resident_blocks(self.vram_strategy(), path, file_len)
+                    })
+                    .flatten();
+                LoadedTe::Qwen35(Arc::new(RwLock::new(Qwen35TextEncoder::load_with_options(
+                    path,
+                    tok_opt,
+                    device,
+                    dtype,
+                    resident_blocks,
+                )?)))
+            }
+            ModelArchitecture::Qwen34BTextEncoder => {
+                let tok_opt = tok_dir.exists().then_some(tok_dir);
+                LoadedTe::Qwen3Common(Arc::new(RwLock::new(
+                    CommonQwen3TextEncoder::load_with_options(
+                        path,
+                        tok_opt,
+                        Qwen3OutputMode::HiddenLayer(-2),
+                        Qwen3PromptProfile::ZImage { thinking: true },
+                        device,
+                        dtype,
+                        None,
+                    )?,
+                )))
+            }
+            ModelArchitecture::Qwen3VLTextEncoder => {
+                let tok_opt = tok_dir.exists().then_some(tok_dir);
+                LoadedTe::Qwen3Common(Arc::new(RwLock::new(
+                    CommonQwen3TextEncoder::load_with_options(
+                        path,
+                        tok_opt,
+                        Qwen3OutputMode::MultiLayerConcat(vec![4, 8, 12, 16, 20, 24, 28, 32]),
+                        Qwen3PromptProfile::Flux3,
+                        device,
+                        dtype,
+                        None,
+                    )?,
+                )))
+            }
+            _ => LoadedTe::Qwen3(Arc::new(RwLock::new(
                 Qwen3TextEncoder::from_safetensors_with_patches(
                     path, tok_dir, patches, device, dtype,
                 )?,
-            )))
+            ))),
         };
         *slot = Some((fp, te.clone_handle()));
         Ok(te)
@@ -334,12 +368,16 @@ impl ModelPool {
         let arch = inspect_safetensors(path, "vae")
             .map(|i| i.architecture)
             .unwrap_or(ModelArchitecture::Wan21Vae);
-        let vae = if arch == ModelArchitecture::Flux2Vae {
-            LoadedVae::Flux2(Arc::new(RwLock::new(Flux2Vae::load(path, device, dtype)?)))
-        } else {
-            LoadedVae::Wan21(Arc::new(RwLock::new(Wan21VaeDecoder::from_safetensors(
+        let vae = match arch {
+            ModelArchitecture::Flux2Vae => {
+                LoadedVae::Flux2(Arc::new(RwLock::new(Flux2Vae::load(path, device, dtype)?)))
+            }
+            ModelArchitecture::Flux1Vae => {
+                LoadedVae::Flux1(Arc::new(RwLock::new(Flux1Vae::load(path, device, dtype)?)))
+            }
+            _ => LoadedVae::Wan21(Arc::new(RwLock::new(Wan21VaeDecoder::from_safetensors(
                 path, device, dtype,
-            )?)))
+            )?))),
         };
         *slot = Some((path.to_path_buf(), vae.clone_handle()));
         Ok(vae)
@@ -397,16 +435,17 @@ impl ModelPool {
             .is_cuda()
             .then(|| self.compute_dit_resident_blocks(strategy, path, is_moss, file_len))
             .flatten();
-        let dit = if is_moss {
-            LoadedDit::Moss(Arc::new(RwLock::new(MossImageDiT::load(
-                path,
-                patches,
-                device,
-                dtype,
-                resident_blocks,
-            )?)))
-        } else {
-            LoadedDit::Anima(Arc::new(RwLock::new(
+        let dit = match arch {
+            ModelArchitecture::MossImageDiT => LoadedDit::Moss(Arc::new(RwLock::new(
+                MossImageDiT::load(path, patches, device, dtype, resident_blocks)?,
+            ))),
+            ModelArchitecture::Flux3DiT => LoadedDit::Flux3(Arc::new(RwLock::new(Flux3DiT::load(
+                path, patches, device, dtype, None,
+            )?))),
+            ModelArchitecture::ZImageDiT => LoadedDit::ZImage(Arc::new(RwLock::new(
+                ZImageDiT::load(path, patches, device, dtype, None)?,
+            ))),
+            _ => LoadedDit::Anima(Arc::new(RwLock::new(
                 AnimaDiT::from_safetensors_with_options(
                     path,
                     patches,
@@ -414,7 +453,7 @@ impl ModelPool {
                     dtype,
                     resident_blocks,
                 )?,
-            )))
+            ))),
         };
         *slot = Some(CachedDitEntry {
             base_path: path.to_path_buf(),

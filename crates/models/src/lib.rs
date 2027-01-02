@@ -1,6 +1,8 @@
 pub mod anima;
 pub mod common;
+pub mod flux3;
 pub mod moss;
+pub mod zimage;
 
 pub use anima_cuda_ops::{
     clear_nvfp4_delayed_amax_cache, cuda_mem_info, cuda_mempool_set_threshold, cuda_mempool_trim,

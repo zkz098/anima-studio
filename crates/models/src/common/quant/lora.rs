@@ -415,10 +415,14 @@ pub fn load_safetensors_with_quant_and_lora(
         .with_context(|| format!("failed to deserialize checkpoint {}", path.display()))?;
 
     let names: Vec<String> = st.names().into_iter().map(str::to_string).collect();
-    let quant_bases: HashSet<String> = names
+    let meta_formats = super::loader::parse_header_quant_metadata(&mmap);
+    let mut quant_bases: HashSet<String> = names
         .iter()
         .filter_map(|n| n.strip_suffix(".comfy_quant").map(str::to_string))
         .collect();
+    for base in meta_formats.keys() {
+        quant_bases.insert(base.clone());
+    }
 
     let mut tensors: HashMap<String, Tensor> = HashMap::with_capacity(names.len());
     for name in &names {
@@ -428,7 +432,7 @@ pub fn load_safetensors_with_quant_and_lora(
         if let Some(base) = name.strip_suffix(".weight")
             && quant_bases.contains(base)
         {
-            let fmt = parse_quant_format(&st, base)?;
+            let fmt = parse_quant_format(&st, base, &meta_formats)?;
             let w_view = st.tensor(name)?;
             let s_view = st.tensor(&format!("{base}.weight_scale"))?;
             let rows = w_view.shape()[0];

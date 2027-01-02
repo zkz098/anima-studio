@@ -178,3 +178,88 @@ impl Flux2LatentFormat {
         rgb.reshape((h * 2, w * 2, 3))?.clamp(0.0f32, 1.0f32)
     }
 }
+
+/// FLUX.1 / Z-Image 16-channel latent format matching `class Flux(SD3)` in
+/// `/home/zkz098/ComfyUI/comfy/latent_formats.py`.
+#[derive(Debug, Clone, Default)]
+pub struct Flux1LatentFormat;
+
+impl Flux1LatentFormat {
+    pub const LATENT_CHANNELS: usize = 16;
+    pub const SPATIAL_DOWNSCALE: usize = 8;
+    pub const SCALE_FACTOR: f32 = 0.3611;
+    pub const SHIFT_FACTOR: f32 = 0.1159;
+
+    pub const RGB_FACTORS: [[f32; 3]; 16] = [
+        [-0.0346, 0.0244, 0.0681],
+        [0.0034, 0.0210, 0.0687],
+        [0.0275, -0.0668, -0.0433],
+        [-0.0174, 0.0160, 0.0617],
+        [0.0859, 0.0721, 0.0329],
+        [0.0004, 0.0383, 0.0115],
+        [0.0405, 0.0861, 0.0915],
+        [-0.0236, -0.0185, -0.0259],
+        [-0.0245, 0.0250, 0.1180],
+        [0.1008, 0.0755, -0.0421],
+        [-0.0515, 0.0201, 0.0011],
+        [0.0428, -0.0012, -0.0036],
+        [0.0817, 0.0765, 0.0749],
+        [-0.1264, -0.0522, -0.1103],
+        [-0.0280, -0.0881, -0.0499],
+        [-0.1262, -0.0982, -0.0778],
+    ];
+
+    pub const RGB_FACTORS_BIAS: [f32; 3] = [-0.0329, -0.0718, -0.0851];
+
+    /// `(latent - shift) * scale`
+    pub fn process_in(&self, latent: &Tensor) -> Result<Tensor> {
+        (latent - Self::SHIFT_FACTOR as f64)? * Self::SCALE_FACTOR as f64
+    }
+
+    /// `latent / scale + shift`
+    pub fn process_out(&self, latent: &Tensor) -> Result<Tensor> {
+        (latent / Self::SCALE_FACTOR as f64)? + Self::SHIFT_FACTOR as f64
+    }
+
+    /// Fast linear projection from `[B, 16, H, W]` or `[16, H, W]` to `[H, W, 3]` RGB in `[0, 1]`.
+    pub fn latent_to_rgb_preview(&self, latent: &Tensor) -> Result<Tensor> {
+        let l = match latent.rank() {
+            4 => latent.narrow(0, 0, 1)?.squeeze(0)?,
+            3 => latent.clone(),
+            r => candle_core::bail!("expected Flux1 latent rank 3 or 4 for preview, got {r}"),
+        };
+        let (c, h, w) = l.dims3()?;
+        if c != Self::LATENT_CHANNELS {
+            candle_core::bail!("expected 16 Flux1 latent channels, got {c}");
+        }
+        let flat = l.to_dtype(DType::F32)?.reshape((c, h * w))?.t()?;
+        let weights_flat: Vec<f32> = Self::RGB_FACTORS.iter().flat_map(|r| *r).collect();
+        let factors = Tensor::from_slice(&weights_flat, (Self::LATENT_CHANNELS, 3), l.device())?;
+        let bias = Tensor::from_slice(&Self::RGB_FACTORS_BIAS, (1, 3), l.device())?;
+        let rgb = flat.matmul(&factors)?.broadcast_add(&bias)?;
+        rgb.reshape((h, w, 3))?.clamp(0.0f32, 1.0f32)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flux1_latent_format_roundtrip_and_preview() -> Result<()> {
+        let dev = Device::Cpu;
+        let fmt = Flux1LatentFormat;
+        let raw = Tensor::from_vec(
+            (0..16 * 4 * 4).map(|i| (i as f32) * 0.01 - 1.0).collect(),
+            (1, 16, 4, 4),
+            &dev,
+        )?;
+        let z = fmt.process_in(&raw)?;
+        let back = fmt.process_out(&z)?;
+        let max_err = (&raw - &back)?.abs()?.max_all()?.to_scalar::<f32>()?;
+        assert!(max_err < 1e-5, "max_err={max_err}");
+        let rgb = fmt.latent_to_rgb_preview(&z)?;
+        assert_eq!(rgb.dims(), &[4, 4, 3]);
+        Ok(())
+    }
+}

@@ -46,10 +46,49 @@ pub(super) enum QuantFormat {
     Int8Rowwise { convrot_groupsize: usize },
 }
 
-/// Parse quantization format metadata for a `.comfy_quant` layer base name.
-pub(super) fn parse_quant_format(st: &SafeTensors<'_>, base: &str) -> Result<QuantFormat> {
-    let cq_view = st.tensor(&format!("{base}.comfy_quant"))?;
-    let cq_json = std::str::from_utf8(cq_view.data()).unwrap_or("{}");
+/// Extract per-layer quantization formats from safetensors header `_quantization_metadata`.
+pub(super) fn parse_header_quant_metadata(mmap: &[u8]) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let Ok((_len, metadata)) = SafeTensors::read_metadata(mmap) else {
+        return out;
+    };
+    let Some(raw) = metadata
+        .metadata()
+        .as_ref()
+        .and_then(|m| m.get("_quantization_metadata"))
+    else {
+        return out;
+    };
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return out;
+    };
+    let Some(layers) = parsed.get("layers").and_then(|v| v.as_object()) else {
+        return out;
+    };
+    for (name, spec) in layers {
+        if let Some(fmt) = spec.get("format").and_then(|v| v.as_str()) {
+            out.insert(name.clone(), fmt.to_string());
+        }
+    }
+    out
+}
+
+/// Parse quantization format metadata for a `.comfy_quant` layer base name
+/// or header `_quantization_metadata` entry.
+pub(super) fn parse_quant_format(
+    st: &SafeTensors<'_>,
+    base: &str,
+    meta_formats: &HashMap<String, String>,
+) -> Result<QuantFormat> {
+    let cq_json = if let Ok(cq_view) = st.tensor(&format!("{base}.comfy_quant")) {
+        std::str::from_utf8(cq_view.data())
+            .unwrap_or("{}")
+            .to_string()
+    } else if let Some(fmt) = meta_formats.get(base) {
+        format!("{{\"format\": \"{fmt}\"}}")
+    } else {
+        bail!("missing quantization metadata for {base}");
+    };
     if cq_json.contains("\"mxfp8\"") {
         return Ok(QuantFormat::Mxfp8);
     }
@@ -64,7 +103,7 @@ pub(super) fn parse_quant_format(st: &SafeTensors<'_>, base: &str) -> Result<Qua
         });
     }
     if cq_json.contains("\"int8_tensorwise\"") {
-        let parsed: serde_json::Value = serde_json::from_str(cq_json).unwrap_or_default();
+        let parsed: serde_json::Value = serde_json::from_str(&cq_json).unwrap_or_default();
         let convrot = parsed
             .get("convrot")
             .and_then(|v| v.as_bool())
@@ -178,10 +217,16 @@ where
         .filter(|n| keep_key(n))
         .map(str::to_string)
         .collect();
-    let quant_bases: FastSet<String> = names
+    let meta_formats = parse_header_quant_metadata(&mmap);
+    let mut quant_bases: FastSet<String> = names
         .iter()
         .filter_map(|n| n.strip_suffix(".comfy_quant").map(str::to_string))
         .collect();
+    for base in meta_formats.keys() {
+        if keep_key(&format!("{base}.weight")) {
+            quant_bases.insert(base.clone());
+        }
+    }
 
     #[cfg(feature = "cuda")]
     if device.is_cuda() && anima_cuda_ops::cuda_available() {
@@ -189,6 +234,7 @@ where
             &st,
             &names,
             &quant_bases,
+            &meta_formats,
             device,
             dtype,
             resident_blocks,
@@ -200,6 +246,7 @@ where
         &st,
         &names,
         &quant_bases,
+        &meta_formats,
         device,
         dtype,
         resident_blocks,
@@ -207,10 +254,12 @@ where
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_native_blackwell_sequential(
     st: &SafeTensors<'_>,
     names: &[String],
     quant_bases: &FastSet<String>,
+    meta_formats: &HashMap<String, String>,
     device: &Device,
     dtype: DType,
     resident_blocks: Option<usize>,
@@ -230,7 +279,7 @@ fn load_native_blackwell_sequential(
         if let Some(base) = name.strip_suffix(".weight")
             && quant_bases.contains(base)
         {
-            let fmt = parse_quant_format(st, base)?;
+            let fmt = parse_quant_format(st, base, meta_formats)?;
             let w_view = st.tensor(name)?;
             let s_view = st.tensor(&format!("{base}.weight_scale"))?;
             let weight =
@@ -413,13 +462,14 @@ mod cuda_loader {
         st: &'a SafeTensors<'a>,
         name: &str,
         base: &str,
+        meta_formats: &HashMap<String, String>,
         to_cpu: bool,
         device: &Device,
         dtype: DType,
         work: &mut Vec<WorkItem<'a>>,
         pending_quants: &mut Vec<PendingQuant>,
     ) -> Result<()> {
-        let format = parse_quant_format(st, base)?;
+        let format = parse_quant_format(st, base, meta_formats)?;
         let w_view = st.tensor(name)?;
         let s_view = st.tensor(&format!("{base}.weight_scale"))?;
         let (svd_down_gpu, svd_up_gpu) = enqueue_svd_pair(st, base, to_cpu, device, dtype, work)?;
@@ -660,10 +710,12 @@ mod cuda_loader {
         Ok(quant_store)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn load_native_blackwell_cuda(
         st: &SafeTensors<'_>,
         names: &[String],
         quant_bases: &FastSet<String>,
+        meta_formats: &HashMap<String, String>,
         device: &Device,
         dtype: DType,
         resident_blocks: Option<usize>,
@@ -695,6 +747,7 @@ mod cuda_loader {
                     st,
                     name,
                     base,
+                    meta_formats,
                     to_cpu,
                     device,
                     dtype,

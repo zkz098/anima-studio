@@ -193,3 +193,131 @@ pub fn apply_split_half_rope(x: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<T
     x.broadcast_mul(cos)?
         .broadcast_add(&rotate_half(x)?.broadcast_mul(sin)?)
 }
+
+/// ComfyUI-exact multi-axis `EmbedND` rotary table generator (`comfy/ldm/flux/layers.py` & `math.py`).
+///
+/// Expects `ids` shaped `[B, N, n_axes]` (converted to F32 on CPU for exact F64 frequencies).
+/// Returns `(cos, sin)` each shaped `[B, 1, N, total_dim / 2]` in `F32`, where
+/// `total_dim = axes_dims.iter().sum()`.
+pub fn embed_nd_rope(ids: &Tensor, axes_dims: &[usize], theta: f64) -> Result<(Tensor, Tensor)> {
+    let (batch, seq_len, n_axes) = ids.dims3()?;
+    if n_axes != axes_dims.len() {
+        candle_core::bail!(
+            "embed_nd_rope axis count mismatch: ids has {n_axes}, axes_dims has {}",
+            axes_dims.len()
+        );
+    }
+    let device = ids.device();
+    let ids_cpu = ids.to_device(&Device::Cpu)?.to_dtype(DType::F32)?;
+    let ids_vec = ids_cpu.flatten_all()?.to_vec1::<f32>()?;
+
+    let half_dims: Vec<usize> = axes_dims.iter().map(|&d| d / 2).collect();
+    let omegas: Vec<Vec<f32>> = axes_dims
+        .iter()
+        .map(|&dim| {
+            let half = dim / 2;
+            (0..half)
+                .map(|k| (1.0 / theta.powf((2 * k) as f64 / dim as f64)) as f32)
+                .collect()
+        })
+        .collect();
+    let total_half: usize = half_dims.iter().sum();
+
+    let mut cos_vals = Vec::with_capacity(batch * seq_len * total_half);
+    let mut sin_vals = Vec::with_capacity(batch * seq_len * total_half);
+    for b in 0..batch {
+        for s in 0..seq_len {
+            let base = (b * seq_len + s) * n_axes;
+            for (a, omega) in omegas.iter().enumerate() {
+                let pos = ids_vec[base + a];
+                for &w in omega {
+                    let ang = pos * w;
+                    cos_vals.push(ang.cos());
+                    sin_vals.push(ang.sin());
+                }
+            }
+        }
+    }
+
+    let cos = Tensor::from_vec(cos_vals, (batch, 1, seq_len, total_half), device)?;
+    let sin = Tensor::from_vec(sin_vals, (batch, 1, seq_len, total_half), device)?;
+    Ok((cos, sin))
+}
+
+/// Apply interleaved pairwise 2x2 RoPE matching ComfyUI `_apply_rope1`:
+/// `(x0 * cos - x1 * sin, x0 * sin + x1 * cos)` on adjacent pairs `(2k, 2k+1)`.
+///
+/// Expects `x` shaped `[B, H, N, D]` and `cos`/`sin` shaped `[B_or_1, 1, N, D / 2]`.
+pub fn apply_rope_interleaved(x: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
+    let orig_dtype = x.dtype();
+    let (b, h, n, d) = x.dims4()?;
+    let half = d / 2;
+    let x_f = x.to_dtype(DType::F32)?.reshape((b, h, n, half, 2))?;
+    let x0 = x_f.narrow(4, 0, 1)?.squeeze(4)?;
+    let x1 = x_f.narrow(4, 1, 1)?.squeeze(4)?;
+    let cos_f = if cos.dtype() != DType::F32 {
+        cos.to_dtype(DType::F32)?
+    } else {
+        cos.clone()
+    };
+    let sin_f = if sin.dtype() != DType::F32 {
+        sin.to_dtype(DType::F32)?
+    } else {
+        sin.clone()
+    };
+    let out0 = x0
+        .broadcast_mul(&cos_f)?
+        .broadcast_sub(&x1.broadcast_mul(&sin_f)?)?;
+    let out1 = x0
+        .broadcast_mul(&sin_f)?
+        .broadcast_add(&x1.broadcast_mul(&cos_f)?)?;
+    let out = Tensor::stack(&[&out0, &out1], 4)?.reshape((b, h, n, d))?;
+    if orig_dtype != DType::F32 {
+        out.to_dtype(orig_dtype)
+    } else {
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embed_nd_rope_and_interleaved_matches_2x2_rotation() -> Result<()> {
+        let dev = Device::Cpu;
+        // 1 batch, 2 tokens, 3 axes (Z-Image dims [32, 48, 48])
+        let ids = Tensor::from_slice(&[0.0f32, 0.0, 0.0, 1.0, 2.0, 3.0], (1, 2, 3), &dev)?;
+        let (cos, sin) = embed_nd_rope(&ids, &[32, 48, 48], 256.0)?;
+        assert_eq!(cos.dims(), &[1, 1, 2, 64]);
+        assert_eq!(sin.dims(), &[1, 1, 2, 64]);
+        // At pos=(0,0,0), cos=1 and sin=0 for all frequencies
+        let c0 = cos.narrow(2, 0, 1)?.flatten_all()?.to_vec1::<f32>()?;
+        let s0 = sin.narrow(2, 0, 1)?.flatten_all()?.to_vec1::<f32>()?;
+        assert!(c0.iter().all(|&v| (v - 1.0).abs() < 1e-6));
+        assert!(s0.iter().all(|&v| v.abs() < 1e-6));
+
+        // Rotating a vector by pos=(0,0,0) is identity; rotating preserves norm at pos=(1,2,3)
+        let x = Tensor::from_vec(
+            (0..256).map(|i| (i as f32) * 0.01).collect(),
+            (1, 1, 2, 128),
+            &dev,
+        )?;
+        let y = apply_rope_interleaved(&x, &cos, &sin)?;
+        let norm_x: f32 = x.sqr()?.sum_all()?.to_scalar::<f32>()?;
+        let norm_y: f32 = y.sqr()?.sum_all()?.to_scalar::<f32>()?;
+        assert!(
+            (norm_x - norm_y).abs() < 1e-4,
+            "norm_x={norm_x} norm_y={norm_y}"
+        );
+
+        // Check token 1 pair 0 rotation formula against exact angle 1.0 * 1.0
+        let x_tok1 = x.narrow(2, 1, 1)?.flatten_all()?.to_vec1::<f32>()?;
+        let y_tok1 = y.narrow(2, 1, 1)?.flatten_all()?.to_vec1::<f32>()?;
+        let exp0 = x_tok1[0] * 1.0f32.cos() - x_tok1[1] * 1.0f32.sin();
+        let exp1 = x_tok1[0] * 1.0f32.sin() + x_tok1[1] * 1.0f32.cos();
+        assert!((y_tok1[0] - exp0).abs() < 1e-5);
+        assert!((y_tok1[1] - exp1).abs() < 1e-5);
+        Ok(())
+    }
+}
