@@ -24,9 +24,9 @@ struct BcastDesc {
 __device__ __forceinline__ float apply_unary(float x, int op) {
     switch (op) {
     case 0: // SiLU
-        return x / (1.0f + expf(-x));
+        return x / (1.0f + __expf(-x));
     case 1: // Sigmoid
-        return 1.0f / (1.0f + expf(-x));
+        return 1.0f / (1.0f + __expf(-x));
     case 2: // GeLU (tanh approximation)
     {
         constexpr float kBeta = 0.7978845608028654f;
@@ -245,11 +245,11 @@ template <typename T> __global__ void softmax_last_dim_kernel(const T* __restric
     float row_max = block_reduce_max(local_max);
     float local_sum = 0.0f;
     for (int c = threadIdx.x; c < cols; c += blockDim.x) {
-        local_sum += expf(to_f32(xr[c]) - row_max);
+        local_sum += __expf(to_f32(xr[c]) - row_max);
     }
     float inv_sum = 1.0f / block_reduce_sum(local_sum);
     for (int c = threadIdx.x; c < cols; c += blockDim.x) {
-        outr[c] = from_f32<T>(expf(to_f32(xr[c]) - row_max) * inv_sum);
+        outr[c] = from_f32<T>(__expf(to_f32(xr[c]) - row_max) * inv_sum);
     }
 }
 

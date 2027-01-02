@@ -40,7 +40,12 @@ fn compile_cuda_source(
 
     let mut cmd = Command::new(nvcc);
     cmd.arg("-c").arg(src).arg("-o").arg(&obj_path);
-    cmd.arg("-std=c++17").arg("-O2").arg("-Icsrc");
+    cmd.arg("-std=c++17")
+        .arg("-O3")
+        .arg("--ftz=true")
+        .arg("--prec-div=false")
+        .arg("--prec-sqrt=false")
+        .arg("-Icsrc");
     cmd.arg("-gencode").arg(gencode);
     if let Some(cc) = ccbin {
         cmd.arg("-ccbin").arg(cc);
