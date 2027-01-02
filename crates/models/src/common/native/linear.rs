@@ -23,6 +23,13 @@ pub enum NativeLinearLayer {
         scale: Tensor,
         convrot_groupsize: usize,
     },
+    /// Low-rank BF16 SVD residual branch (`y = base(x) + (x @ down_t) @ up_t`),
+    /// paired with SVDQuant quantized weights (`.svd_down` `[in_dim, rank]`, `.svd_up` `[rank, out_dim]`).
+    SvdBranch {
+        base: Box<NativeLinearLayer>,
+        down_t: Tensor,
+        up_t: Tensor,
+    },
     Bypass {
         base: Box<NativeLinearLayer>,
         lora: NativeLoraBypass,
@@ -73,7 +80,7 @@ impl NativeLinearLayer {
             Self::Mxfp8 { weight, .. }
             | Self::Nvfp4 { weight, .. }
             | Self::Int8Rowwise { weight, .. } => weight.dims().first().copied(),
-            Self::Bypass { base, .. } => base.out_features(),
+            Self::SvdBranch { base, .. } | Self::Bypass { base, .. } => base.out_features(),
             Self::WithBias { inner, .. } => inner.out_features(),
         }
     }
@@ -101,6 +108,29 @@ impl NativeLinearLayer {
                 scale,
                 *convrot_groupsize,
             )?),
+            Self::SvdBranch { base, down_t, up_t } => {
+                let base_out = base.forward(x)?;
+                let in_dim = down_t.dims()[0];
+                let x_elems = x.elem_count();
+                if in_dim == 0 || !x_elems.is_multiple_of(in_dim) {
+                    anyhow::bail!(
+                        "SvdBranch input shape {:?} incompatible with down_t {:?}",
+                        x.dims(),
+                        down_t.dims()
+                    );
+                }
+                let m = x_elems / in_dim;
+                let mut x2d = x.contiguous()?.reshape((m, in_dim))?;
+                if x2d.dtype() != down_t.dtype() {
+                    x2d = x2d.to_dtype(down_t.dtype())?;
+                }
+                let delta2d = x2d.matmul(down_t)?.matmul(up_t)?;
+                let mut delta = delta2d.reshape(base_out.shape().clone())?;
+                if delta.dtype() != base_out.dtype() {
+                    delta = delta.to_dtype(base_out.dtype())?;
+                }
+                Ok(base_out.add(&delta)?)
+            }
             Self::Bypass { base, lora } => {
                 let base_out = base.forward(x)?;
                 lora.apply(x, &base_out, None)
@@ -114,6 +144,7 @@ impl NativeLinearLayer {
 
     pub fn update_lora_strengths(&mut self, strengths: &[f32]) -> Result<bool> {
         match self {
+            Self::SvdBranch { base, .. } => base.update_lora_strengths(strengths),
             Self::Bypass { base, lora } => {
                 let a = base.update_lora_strengths(strengths)?;
                 let b = lora.update_strengths(strengths)?;
@@ -146,6 +177,11 @@ impl NativeLinearLayer {
                 *weight = weight.to_device(dev)?;
                 *scale = scale.to_device(dev)?;
             }
+            Self::SvdBranch { base, down_t, up_t } => {
+                base.move_to_device(dev)?;
+                *down_t = down_t.to_device(dev)?;
+                *up_t = up_t.to_device(dev)?;
+            }
             Self::Bypass { base, lora } => {
                 base.move_to_device(dev)?;
                 lora.move_to_device(dev)?;
@@ -170,6 +206,11 @@ impl NativeLinearLayer {
             | Self::Int8Rowwise { weight, scale, .. } => {
                 *weight = weight.to_pinned()?;
                 *scale = scale.to_pinned()?;
+            }
+            Self::SvdBranch { base, down_t, up_t } => {
+                base.to_pinned()?;
+                *down_t = down_t.to_pinned()?;
+                *up_t = up_t.to_pinned()?;
             }
             Self::Bypass { base, lora } => {
                 base.to_pinned()?;
@@ -212,6 +253,11 @@ impl NativeLinearLayer {
                 scale: scale.to_device_async(dev)?,
                 convrot_groupsize: *convrot_groupsize,
             },
+            Self::SvdBranch { base, down_t, up_t } => Self::SvdBranch {
+                base: Box::new(base.clone_to_gpu_async(dev)?),
+                down_t: down_t.to_device_async(dev)?,
+                up_t: up_t.to_device_async(dev)?,
+            },
             Self::Bypass { base, lora } => Self::Bypass {
                 base: Box::new(base.clone_to_gpu_async(dev)?),
                 lora: lora.clone_to_gpu_async(dev)?,
@@ -229,6 +275,9 @@ impl NativeLinearLayer {
             Self::Mxfp8 { weight, scale }
             | Self::Nvfp4 { weight, scale, .. }
             | Self::Int8Rowwise { weight, scale, .. } => weight.nbytes() + scale.nbytes(),
+            Self::SvdBranch { base, down_t, up_t } => {
+                base.estimated_bytes() + down_t.nbytes() + up_t.nbytes()
+            }
             Self::Bypass { base, lora } => base.estimated_bytes() + lora.estimated_bytes(),
             Self::WithBias { inner, bias } => inner.estimated_bytes() + bias.nbytes(),
         }

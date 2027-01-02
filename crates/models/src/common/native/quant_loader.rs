@@ -153,6 +153,38 @@ fn load_dense_tensor(
     Ok(t.to_device(target_dev)?)
 }
 
+fn maybe_wrap_svd_branch(
+    st: &SafeTensors<'_>,
+    base: &str,
+    layer: NativeLinearLayer,
+    dtype: DType,
+    target: &Device,
+    consumed: &mut FastSet<String>,
+) -> Result<NativeLinearLayer> {
+    let svd_down_key = format!("{base}.svd_down");
+    let svd_up_key = format!("{base}.svd_up");
+    match (
+        st.tensor(&svd_down_key).is_ok(),
+        st.tensor(&svd_up_key).is_ok(),
+    ) {
+        (true, true) => {
+            let down_t = load_dense_tensor(st, &svd_down_key, dtype, target)?;
+            let up_t = load_dense_tensor(st, &svd_up_key, dtype, target)?;
+            consumed.insert(svd_down_key);
+            consumed.insert(svd_up_key);
+            Ok(NativeLinearLayer::SvdBranch {
+                base: Box::new(layer),
+                down_t,
+                up_t,
+            })
+        }
+        (true, false) | (false, true) => {
+            bail!("incomplete SVD branch for {base}: expected both .svd_down and .svd_up");
+        }
+        (false, false) => Ok(layer),
+    }
+}
+
 /// Load a safetensors checkpoint directly into `anima-tensor` without touching Candle.
 /// Preserves quantized `MXFP8` / `NVFP4` / `INT8` weights in packed form.
 pub fn load_native_checkpoint(
@@ -221,6 +253,7 @@ pub fn load_native_checkpoint(
                 convrot_groupsize,
             },
         };
+        let layer = maybe_wrap_svd_branch(&st, base, layer, dtype, target, &mut consumed)?;
         consumed.insert(w_key);
         consumed.insert(s_key);
         quant_layers.insert(base.clone(), layer);
@@ -316,6 +349,102 @@ mod tests {
         ));
         assert!(qckpt.store.contains_tensor("norm.weight"));
         let _ = std::fs::remove_file(&q_path);
+        Ok(())
+    }
+
+    #[test]
+    fn load_native_checkpoint_nvfp4_svd_branch_applies_low_rank_residual() -> Result<()> {
+        let dev = default_cuda_device()?;
+        let pid = std::process::id();
+        let (rows, cols, rank) = (128usize, 64usize, 4usize);
+        let svd_path =
+            std::env::temp_dir().join(format!("anima_qload_nvfp4_svd_{pid}.safetensors"));
+
+        // Zero NVFP4 residual so forward output isolates the SVD branch `x @ down_t @ up_t`.
+        let qw = vec![0u8; rows * (cols / 2)];
+        let qs = vec![0u8; rows * (cols / 16)];
+        let s2 = 1.0f32.to_le_bytes().to_vec();
+        let cq = br#"{"format":"nvfp4"}"#.to_vec();
+
+        let mut down_f32 = vec![0.0f32; cols * rank];
+        for r in 0..rank {
+            down_f32[r * rank + r] = 1.0;
+        }
+        let mut up_f32 = vec![0.0f32; rank * rows];
+        for r in 0..rank {
+            up_f32[r * rows + r] = 2.0;
+        }
+        let down_bytes: Vec<u8> = down_f32
+            .iter()
+            .flat_map(|&v| half::bf16::from_f32(v).to_le_bytes())
+            .collect();
+        let up_bytes: Vec<u8> = up_f32
+            .iter()
+            .flat_map(|&v| half::bf16::from_f32(v).to_le_bytes())
+            .collect();
+
+        let mut views = HashMap::new();
+        views.insert(
+            "blocks.0.proj.weight".to_string(),
+            TensorView::new(safetensors::Dtype::U8, vec![rows, cols / 2], &qw)?,
+        );
+        views.insert(
+            "blocks.0.proj.weight_scale".to_string(),
+            TensorView::new(safetensors::Dtype::F8_E4M3, vec![rows, cols / 16], &qs)?,
+        );
+        views.insert(
+            "blocks.0.proj.weight_scale_2".to_string(),
+            TensorView::new(safetensors::Dtype::F32, Vec::new(), &s2)?,
+        );
+        views.insert(
+            "blocks.0.proj.comfy_quant".to_string(),
+            TensorView::new(safetensors::Dtype::U8, vec![cq.len()], &cq)?,
+        );
+        views.insert(
+            "blocks.0.proj.svd_down".to_string(),
+            TensorView::new(safetensors::Dtype::BF16, vec![cols, rank], &down_bytes)?,
+        );
+        views.insert(
+            "blocks.0.proj.svd_up".to_string(),
+            TensorView::new(safetensors::Dtype::BF16, vec![rank, rows], &up_bytes)?,
+        );
+        std::fs::write(&svd_path, safetensors::serialize(&views, None)?)?;
+
+        let ckpt = load_native_checkpoint(&svd_path, &dev, DType::BF16, None)?;
+        let layer = ckpt
+            .quant_layers
+            .get("blocks.0.proj")
+            .expect("missing nvfp4 svd layer");
+        assert!(matches!(layer, NativeLinearLayer::SvdBranch { .. }));
+        assert!(
+            layer.nvfp4_parts().is_none(),
+            "fused nvfp4 fast-path must not bypass SvdBranch"
+        );
+
+        let x_vals: Vec<f32> = (0..cols).map(|i| (i as f32) + 1.0).collect();
+        let x = Tensor::from_slice(&x_vals, (1, 1, cols), &dev)?.to_dtype(DType::BF16)?;
+        let y = layer.forward(&x)?.to_dtype(DType::F32)?.to_vec1::<f32>()?;
+        for (r, &val) in y.iter().enumerate().take(rank) {
+            let expected = 2.0 * ((r as f32) + 1.0);
+            assert!(
+                (val - expected).abs() < 1e-2,
+                "y[{r}]={val} expected={expected}",
+            );
+        }
+        for (i, &val) in y.iter().enumerate().skip(rank) {
+            assert!(val.abs() < 1e-2, "y[{i}]={val} expected 0");
+        }
+        let _ = std::fs::remove_file(&svd_path);
+
+        // Fail-fast on incomplete SVD pair (.svd_down without .svd_up).
+        let bad_path = std::env::temp_dir().join(format!("anima_qload_bad_svd_{pid}.safetensors"));
+        views.remove("blocks.0.proj.svd_up");
+        std::fs::write(&bad_path, safetensors::serialize(&views, None)?)?;
+        let err = load_native_checkpoint(&bad_path, &dev, DType::BF16, None)
+            .err()
+            .expect("incomplete SVD branch must fail");
+        assert!(err.to_string().contains("incomplete SVD branch"));
+        let _ = std::fs::remove_file(&bad_path);
         Ok(())
     }
 }
