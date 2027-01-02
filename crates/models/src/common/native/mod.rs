@@ -1,9 +1,11 @@
 pub mod embed;
 pub mod linear;
+pub mod lora;
 pub mod metrics;
 pub mod quant_loader;
 pub mod qwen3;
 pub mod sampler;
+pub mod upscale;
 pub mod vae;
 pub mod vae_nhwc;
 
@@ -14,15 +16,22 @@ use anyhow::{Result, anyhow};
 
 pub use self::embed::{native_embed_nd_rope, native_timestep_embedding};
 pub use self::linear::NativeLinearLayer;
+pub use self::lora::{NativeLoraAdapterEntry, NativeLoraBypass};
 pub use self::metrics::{
     native_compute_mae, native_compute_mse, native_compute_psnr, native_compute_ssim,
     native_evaluate_rgb_u8, native_rgb_u8_to_nchw_f32,
 };
 pub use self::quant_loader::{NativeCheckpoint, load_native_checkpoint};
-pub use self::qwen3::{NativeQwen3Attn, NativeQwen3Backbone, NativeQwen3Block};
+pub use self::qwen3::{
+    NativeQwen3Attn, NativeQwen3Backbone, NativeQwen3Block, NativeQwen3TextEncoder,
+};
 pub use self::sampler::{
     NativeMaskedBlend, NativeSamplerKind, NativeSamplerOptions, native_cfg_blend,
     native_integrate_flow_matching, native_seeded_latent, prepare_native_flow_init,
+};
+pub use self::upscale::{
+    NativeRrdbNet, NativeSrvggNet, NativeUpscaler, native_leaky_relu, native_pixel_shuffle_nhwc,
+    native_prelu_nhwc, native_upsample_nearest_nhwc,
 };
 pub use self::vae::{
     NativeFlux1VaeDecoder, NativeVaeAttnBlock, NativeVaeMidBlock, NativeVaeResnetBlock,

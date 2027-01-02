@@ -5,9 +5,10 @@ use anima_core::TilingConfig;
 use anima_core::native::{NativeAutoEncoder, NativeConditioningEntry, NativeLatentTensor};
 use anima_models::anima::dit::native_dit::NativeAnimaDiT;
 use anima_models::common::native::{
-    NativeFlux1VaeDecoder, NativeSamplerKind, NativeSamplerOptions, native_cfg_blend,
-    native_integrate_flow_matching, prepare_native_flow_init,
+    NativeFlux1VaeDecoder, NativeQwen3TextEncoder, NativeSamplerKind, NativeSamplerOptions,
+    native_cfg_blend, native_integrate_flow_matching, prepare_native_flow_init,
 };
+use anima_models::common::{Qwen3OutputMode, Qwen3PromptProfile};
 use anima_models::flux3::native_dit::NativeFlux3DiT;
 use anima_models::moss::native_dit::NativeMossImageDiT;
 use anima_models::zimage::native_dit::NativeZImageDiT;
@@ -317,10 +318,40 @@ impl super::ModelPool {
         Ok(vae)
     }
 
-    /// Drop cached zero-Candle DiT and VAE handles.
+    /// Load (or fetch from 1-slot cache) a zero-Candle Qwen3/Qwen3-VL text encoder.
+    pub fn get_or_load_native_te(
+        &self,
+        path: &Path,
+        tok_dir: &Path,
+        output_mode: Qwen3OutputMode,
+        prompt_profile: Qwen3PromptProfile,
+        device: &Device,
+        dtype: DType,
+    ) -> Result<Arc<RwLock<NativeQwen3TextEncoder>>> {
+        let mut slot = self.native_te.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((cached_path, cached)) = slot.as_ref()
+            && cached_path == path
+        {
+            return Ok(Arc::clone(cached));
+        }
+        *slot = None;
+        let te = Arc::new(RwLock::new(NativeQwen3TextEncoder::load(
+            path,
+            tok_dir,
+            output_mode,
+            prompt_profile,
+            device,
+            dtype,
+        )?));
+        *slot = Some((path.to_path_buf(), Arc::clone(&te)));
+        Ok(te)
+    }
+
+    /// Drop cached zero-Candle DiT, VAE, and TE handles.
     pub fn clear_native_cache(&self) {
         *self.native_dit.lock().unwrap_or_else(|e| e.into_inner()) = None;
         *self.native_vae.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.native_te.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
 

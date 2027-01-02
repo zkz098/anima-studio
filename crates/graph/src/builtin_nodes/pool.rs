@@ -47,6 +47,13 @@ pub struct ModelPool {
             Arc<anima_models::common::native::NativeFlux1VaeDecoder>,
         )>,
     >,
+    #[cfg(feature = "cuda")]
+    pub(super) native_te: Mutex<
+        Option<(
+            PathBuf,
+            Arc<RwLock<anima_models::common::native::NativeQwen3TextEncoder>>,
+        )>,
+    >,
 }
 
 impl Default for ModelPool {
@@ -61,6 +68,8 @@ impl Default for ModelPool {
             native_dit: Mutex::new(None),
             #[cfg(feature = "cuda")]
             native_vae: Mutex::new(None),
+            #[cfg(feature = "cuda")]
+            native_te: Mutex::new(None),
         }
     }
 }

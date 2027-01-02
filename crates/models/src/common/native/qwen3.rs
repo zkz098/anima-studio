@@ -416,6 +416,107 @@ impl NativeQwen3Backbone {
     }
 }
 
+/// Zero-Candle Qwen3 / Qwen3-VL text encoder wrapping [`NativeQwen3Backbone`] + tokenizer.
+pub struct NativeQwen3TextEncoder {
+    backbone: NativeQwen3Backbone,
+    prompt_profile: crate::common::Qwen3PromptProfile,
+    tokenizer: tokenizers::Tokenizer,
+    on_gpu: bool,
+}
+
+impl NativeQwen3TextEncoder {
+    pub fn from_backbone(
+        backbone: NativeQwen3Backbone,
+        prompt_profile: crate::common::Qwen3PromptProfile,
+        tokenizer: tokenizers::Tokenizer,
+        on_gpu: bool,
+    ) -> Self {
+        Self {
+            backbone,
+            prompt_profile,
+            tokenizer,
+            on_gpu,
+        }
+    }
+
+    pub fn load(
+        path: &std::path::Path,
+        tok_dir: &std::path::Path,
+        output_mode: Qwen3OutputMode,
+        prompt_profile: crate::common::Qwen3PromptProfile,
+        device: &Device,
+        dtype: DType,
+    ) -> Result<Self> {
+        let tokenizer = crate::common::qwen3::load_qwen_tokenizer_from_dir(tok_dir)?;
+        let ckpt = super::load_native_checkpoint(path, device, dtype, None)?;
+        let keys = ckpt.store.names();
+        let (prefix, cfg) = crate::common::qwen3::detect_qwen3_prefix_and_config(&keys, &|name| {
+            ckpt.store
+                .load_tensor(name, None, None)
+                .ok()
+                .map(|t| t.dims().to_vec())
+        })?;
+        let root = ckpt.var_prefix().pp(prefix.trim_end_matches('.'));
+        let backbone = NativeQwen3Backbone::from_var_prefix(cfg, output_mode, &root)?;
+        Ok(Self::from_backbone(
+            backbone,
+            prompt_profile,
+            tokenizer,
+            device.is_cuda(),
+        ))
+    }
+
+    pub fn encode_text(&self, text: &str, device: &Device) -> Result<Tensor> {
+        let formatted = crate::common::qwen3::format_qwen3_prompt(text, self.prompt_profile);
+        let enc = self
+            .tokenizer
+            .encode(formatted, false)
+            .map_err(|e| anyhow::anyhow!("Qwen3 tokenization failed: {e}"))?;
+        let (ids, mask, pos_ids) = crate::common::qwen3::build_qwen3_token_inputs(
+            enc.get_ids().to_vec(),
+            self.prompt_profile,
+        );
+        self.backbone.forward_tokens(&ids, &mask, &pos_ids, device)
+    }
+}
+
+impl anima_core::native::NativeOffloadable for NativeQwen3TextEncoder {
+    fn name(&self) -> &str {
+        self.backbone.config.name
+    }
+
+    fn estimated_bytes(&self) -> usize {
+        self.backbone.estimated_bytes()
+    }
+
+    fn is_on_gpu(&self) -> bool {
+        self.on_gpu
+    }
+
+    fn move_to_device(&mut self, device: &Device) -> Result<()> {
+        self.backbone.move_to_device(device)?;
+        self.on_gpu = device.is_cuda();
+        Ok(())
+    }
+}
+
+impl anima_core::native::NativeTextEncoder for NativeQwen3TextEncoder {
+    fn name(&self) -> &str {
+        self.backbone.config.name
+    }
+
+    fn encode(
+        &self,
+        prompt: &anima_core::ParsedPrompt,
+        device: &Device,
+    ) -> Result<Vec<anima_core::native::NativeConditioningEntry>> {
+        let embeds = self.encode_text(&prompt.raw, device)?;
+        Ok(vec![anima_core::native::NativeConditioningEntry::new(
+            embeds,
+        )])
+    }
+}
+
 #[cfg(all(test, feature = "cuda"))]
 mod tests {
     use std::collections::HashMap;

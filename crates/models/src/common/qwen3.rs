@@ -130,7 +130,7 @@ pub enum Qwen3PromptProfile {
     Qwen3VLInstruct,
 }
 
-fn load_qwen_tokenizer_from_dir(tok_dir: &Path) -> Result<Tokenizer> {
+pub(super) fn load_qwen_tokenizer_from_dir(tok_dir: &Path) -> Result<Tokenizer> {
     let candidates = [
         tok_dir.join("qwen25_tokenizer"),
         tok_dir.join("qwen"),
@@ -175,7 +175,7 @@ fn load_qwen_tokenizer_from_dir(tok_dir: &Path) -> Result<Tokenizer> {
     );
 }
 
-fn detect_qwen3_prefix_and_config(
+pub(super) fn detect_qwen3_prefix_and_config(
     keys: &[String],
     tensor_shape: &dyn Fn(&str) -> Option<Vec<usize>>,
 ) -> Result<(String, Qwen3VariantConfig)> {

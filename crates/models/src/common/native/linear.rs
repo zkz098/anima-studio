@@ -5,10 +5,11 @@ use anima_tensor::{CudaContext, Device, Tensor, VarPrefix};
 use anyhow::{Result, bail};
 
 use super::import_candle_tensor;
+use super::lora::NativeLoraBypass;
 use crate::common::LinearLayer;
 
-/// Zero-Candle linear layer supporting dense BF16/F32 (cuBLASLt) and Blackwell
-/// quantized MXFP8, NVFP4, and INT8 (+ ConvRot) weights.
+/// Zero-Candle linear layer supporting dense BF16/F32 (cuBLASLt), Blackwell
+/// quantized MXFP8, NVFP4, INT8 (+ ConvRot) weights, and runtime LoRA bypass.
 #[derive(Clone)]
 pub enum NativeLinearLayer {
     Dense(Linear),
@@ -25,6 +26,10 @@ pub enum NativeLinearLayer {
         weight: Tensor,
         scale: Tensor,
         convrot_groupsize: usize,
+    },
+    Bypass {
+        base: Box<NativeLinearLayer>,
+        lora: NativeLoraBypass,
     },
 }
 
@@ -113,6 +118,21 @@ impl NativeLinearLayer {
                 scale,
                 *convrot_groupsize,
             )?),
+            Self::Bypass { base, lora } => {
+                let base_out = base.forward(x)?;
+                lora.apply(x, &base_out, None)
+            }
+        }
+    }
+
+    pub fn update_lora_strengths(&mut self, strengths: &[f32]) -> Result<bool> {
+        match self {
+            Self::Bypass { base, lora } => {
+                let a = base.update_lora_strengths(strengths)?;
+                let b = lora.update_strengths(strengths)?;
+                Ok(a && b)
+            }
+            _ => Ok(true),
         }
     }
 
@@ -138,6 +158,10 @@ impl NativeLinearLayer {
                 *weight = weight.to_device(dev)?;
                 *scale = scale.to_device(dev)?;
             }
+            Self::Bypass { base, lora } => {
+                base.move_to_device(dev)?;
+                lora.move_to_device(dev)?;
+            }
         }
         Ok(())
     }
@@ -154,6 +178,10 @@ impl NativeLinearLayer {
             | Self::Int8Rowwise { weight, scale, .. } => {
                 *weight = weight.to_pinned()?;
                 *scale = scale.to_pinned()?;
+            }
+            Self::Bypass { base, lora } => {
+                base.to_pinned()?;
+                lora.to_pinned()?;
             }
         }
         Ok(())
@@ -188,6 +216,10 @@ impl NativeLinearLayer {
                 scale: scale.to_device_async(dev)?,
                 convrot_groupsize: *convrot_groupsize,
             },
+            Self::Bypass { base, lora } => Self::Bypass {
+                base: Box::new(base.clone_to_gpu_async(dev)?),
+                lora: lora.clone_to_gpu_async(dev)?,
+            },
         })
     }
 
@@ -197,6 +229,7 @@ impl NativeLinearLayer {
             Self::Mxfp8 { weight, scale }
             | Self::Nvfp4 { weight, scale, .. }
             | Self::Int8Rowwise { weight, scale, .. } => weight.nbytes() + scale.nbytes(),
+            Self::Bypass { base, lora } => base.estimated_bytes() + lora.estimated_bytes(),
         }
     }
 }
