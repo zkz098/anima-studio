@@ -798,3 +798,18 @@ msgstr "Workflow name..."
 
 msgid "{} nodes"
 msgstr "{} nodes"
+
+msgid "Auto Layout"
+msgstr "Auto Layout"
+
+msgid "Auto layout applied"
+msgstr "Auto layout applied"
+
+msgid "Empty"
+msgstr "Empty"
+
+msgid "Fit View"
+msgstr "Fit View"
+
+msgid "Minimap"
+msgstr "Minimap"

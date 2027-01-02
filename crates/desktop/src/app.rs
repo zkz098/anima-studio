@@ -39,6 +39,7 @@ use crate::ui_kit::{self, TabItem};
 use crate::updater::UpdaterPanelState;
 use crate::worker::DesktopBackend;
 use crate::workflow_io::{self, DroppedAction};
+use crate::workflow_layout::{self, MinimapState};
 use crate::workflow_panel::WorkflowLibraryPanelState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -79,6 +80,7 @@ pub struct AnimaDesktopApp {
     progress: HashMap<String, NodeProgress>,
     previews: HashMap<String, TextureHandle>,
     node_sizes: HashMap<String, egui::Vec2>,
+    rendered_node_sizes: HashMap<String, egui::Vec2>,
     status_text: String,
     is_running: bool,
     pending_jobs: usize,
@@ -111,6 +113,10 @@ pub struct AnimaDesktopApp {
     history: HistoryStack,
     clipboard: NodeClipboard,
     last_snarl_transform: TSTransform,
+    pending_transform: Option<TSTransform>,
+    pending_auto_fit: u8,
+    last_canvas_rect: egui::Rect,
+    minimap: MinimapState,
 }
 
 impl AnimaDesktopApp {
@@ -152,6 +158,7 @@ impl AnimaDesktopApp {
             progress: HashMap::new(),
             previews: HashMap::new(),
             node_sizes: HashMap::new(),
+            rendered_node_sizes: HashMap::new(),
             status_text,
             is_running: false,
             pending_jobs: 0,
@@ -184,6 +191,10 @@ impl AnimaDesktopApp {
             history,
             clipboard: NodeClipboard::default(),
             last_snarl_transform: TSTransform::IDENTITY,
+            pending_transform: None,
+            pending_auto_fit: 2,
+            last_canvas_rect: egui::Rect::NOTHING,
+            minimap: MinimapState::default(),
         })
     }
 
@@ -315,6 +326,8 @@ impl AnimaDesktopApp {
         self.progress.clear();
         self.previews.clear();
         self.node_sizes.clear();
+        self.rendered_node_sizes.clear();
+        self.pending_auto_fit = 2;
         self.workflow_panel.clear_active();
         self.status_text = tr("Workflow reset", self.lang).to_string();
     }
@@ -336,16 +349,24 @@ impl AnimaDesktopApp {
         self.run_states.clear();
         self.progress.clear();
         self.node_sizes.clear();
+        self.rendered_node_sizes.clear();
+        self.pending_auto_fit = 2;
         self.active_tab = WorkspaceTab::Workflow;
         self.status_text = tr_fmt("Loaded {}", self.lang, &[&label]);
     }
 
     fn set_or_spawn_load_image(&mut self, path: &std::path::Path) {
+        let spawn_pos = workflow_layout::find_open_node_pos(
+            &self.snarl,
+            self.last_snarl_transform,
+            self.last_canvas_rect,
+        );
         set_or_spawn_load_image_node(
             &mut self.snarl,
             &self.schema_map,
             &mut self.next_node_seq,
             path,
+            spawn_pos,
         );
         self.active_tab = WorkspaceTab::Workflow;
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("image");

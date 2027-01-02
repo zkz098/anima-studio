@@ -29,10 +29,12 @@ pub struct AnimaSnarlViewer<'a> {
     pub progress: &'a HashMap<String, NodeProgress>,
     pub previews: &'a HashMap<String, TextureHandle>,
     pub node_sizes: &'a mut HashMap<String, Vec2>,
+    pub rendered_node_sizes: &'a mut HashMap<String, Vec2>,
     pub output_max_y: HashMap<NodeId, f32>,
     pub next_node_seq: &'a mut u64,
     pub groups: &'a mut Vec<WorkflowGroup>,
     pub to_global: TSTransform,
+    pub pending_transform: &'a mut Option<TSTransform>,
     pub pending_action: Option<ViewerAction>,
     pub dark_mode: bool,
     pub lang: Language,
@@ -188,6 +190,9 @@ impl SnarlViewer<UiNode> for AnimaSnarlViewer<'_> {
     }
 
     fn current_transform(&mut self, to_global: &mut TSTransform, _snarl: &mut Snarl<UiNode>) {
+        if let Some(target) = self.pending_transform.take() {
+            *to_global = target;
+        }
         self.to_global = *to_global;
     }
 
@@ -503,6 +508,10 @@ impl SnarlViewer<UiNode> for AnimaSnarlViewer<'_> {
         else {
             return;
         };
+        if rect.width() >= 24.0 && rect.height() >= 24.0 {
+            self.rendered_node_sizes
+                .insert(node_id.clone(), rect.size());
+        }
         let category = self
             .schemas
             .get(&node_type)
@@ -620,6 +629,17 @@ impl SnarlViewer<UiNode> for AnimaSnarlViewer<'_> {
     }
 
     fn show_graph_menu(&mut self, pos: Pos2, ui: &mut Ui, snarl: &mut Snarl<UiNode>) {
+        if ui.button(tr("Auto Layout", self.lang)).clicked() {
+            self.pending_action = Some(ViewerAction::AutoLayout);
+            ui.close();
+            return;
+        }
+        if ui.button(tr("Fit View", self.lang)).clicked() {
+            self.pending_action = Some(ViewerAction::FitView);
+            ui.close();
+            return;
+        }
+        ui.separator();
         if ui.button(tr("Add Group", self.lang)).clicked() {
             let group = annotations::new_group_at(
                 pos,

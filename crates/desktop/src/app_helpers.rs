@@ -350,6 +350,7 @@ pub(crate) fn set_or_spawn_load_image_node(
     schema_map: &foldhash::HashMap<String, NodeSchema>,
     next_node_seq: &mut u64,
     path: &std::path::Path,
+    spawn_pos: egui::Pos2,
 ) {
     let path_str = path.to_string_lossy().to_string();
     let mut updated = false;
@@ -368,7 +369,7 @@ pub(crate) fn set_or_spawn_load_image_node(
         let mut node = new_node_from_schema(schema, id);
         node.params
             .insert("image_path".into(), serde_json::json!(path_str));
-        snarl.insert_node(egui::Pos2::new(60.0, 420.0), node);
+        snarl.insert_node(spawn_pos, node);
     }
 }
 

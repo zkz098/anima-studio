@@ -798,3 +798,18 @@ msgstr "工作流名称..."
 
 msgid "{} nodes"
 msgstr "{} 个节点"
+
+msgid "Auto Layout"
+msgstr "自动排布"
+
+msgid "Auto layout applied"
+msgstr "已自动排布节点"
+
+msgid "Empty"
+msgstr "空画布"
+
+msgid "Fit View"
+msgstr "居中适配视图"
+
+msgid "Minimap"
+msgstr "小地图"

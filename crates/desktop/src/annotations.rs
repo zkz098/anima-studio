@@ -17,6 +17,8 @@ pub enum ViewerAction {
     CopyNode(NodeId),
     DuplicateNode(NodeId),
     GroupSelected,
+    AutoLayout,
+    FitView,
 }
 
 pub const GROUP_COLOR_PRESETS: [[u8; 3]; 6] = [
@@ -169,6 +171,7 @@ pub fn execute_viewer_action(
         ViewerAction::GroupSelected => {
             execute_shortcut(egui_ctx, ShortcutAction::GroupSelected, ed);
         }
+        ViewerAction::AutoLayout | ViewerAction::FitView => {}
     }
 }
 

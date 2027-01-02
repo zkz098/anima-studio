@@ -30,6 +30,7 @@ mod viewer;
 mod widgets;
 mod worker;
 mod workflow_io;
+mod workflow_layout;
 mod workflow_panel;
 mod workflow_store;
 

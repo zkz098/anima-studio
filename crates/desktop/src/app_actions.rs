@@ -1,12 +1,12 @@
 use std::path::PathBuf;
 
-use egui::{Context, Pos2};
+use egui::Context;
 use egui_remixicon::icons;
 use egui_snarl::ui::SnarlWidget;
 use foldhash::{HashMap, HashMapExt};
 
 use super::{AnimaDesktopApp, WorkspaceTab, sync_backend_perf};
-use crate::annotations::{self, EditorActionCtx};
+use crate::annotations::{self, EditorActionCtx, ViewerAction};
 use crate::app_helpers::{build_snarl_style, render_workflow_io_contents};
 use crate::canvas_shader;
 use crate::command_palette::PaletteCommand;
@@ -19,6 +19,7 @@ use crate::settings_panel::SettingsAction;
 use crate::theme::{self, Palette};
 use crate::viewer::AnimaSnarlViewer;
 use crate::workflow_io::{self, DroppedAction};
+use crate::workflow_layout::{self, MinimapAction};
 use crate::workflow_panel::WorkflowPanelAction;
 
 impl AnimaDesktopApp {
@@ -45,12 +46,53 @@ impl AnimaDesktopApp {
         annotations::apply_redo(&mut ed);
     }
 
+    pub(super) fn request_fit_view(&mut self, ctx: &Context) {
+        self.pending_auto_fit = 1;
+        ctx.request_repaint();
+    }
+
+    pub(super) fn auto_layout_workflow(&mut self, ctx: &Context) {
+        let count = workflow_layout::auto_layout_snarl(
+            &mut self.snarl,
+            &self.schema_map,
+            &self.rendered_node_sizes,
+            &self.node_sizes,
+        );
+        if count > 0 {
+            self.history.push_if_changed(snarl_to_workflow(
+                &self.snarl,
+                &self.schema_map,
+                &self.groups,
+            ));
+            self.pending_auto_fit = 2;
+            ctx.request_repaint();
+            self.status_text = tr("Auto layout applied", self.lang).to_string();
+        }
+    }
+
     pub(super) fn render_workflow_canvas(&mut self, ui: &mut egui::Ui) {
         if let Some(action) = annotations::poll_workflow_shortcut(ui.ctx()) {
             let mut ed = self.editor_ctx();
             annotations::execute_shortcut(ui.ctx(), action, &mut ed);
         }
         let canvas_rect = ui.available_rect_before_wrap();
+        self.last_canvas_rect = canvas_rect;
+        if self.pending_auto_fit > 0 && canvas_rect.width() > 64.0 && canvas_rect.height() > 64.0 {
+            if let Some(bounds) = workflow_layout::compute_graph_bounds(
+                &self.snarl,
+                &self.groups,
+                &self.schema_map,
+                &self.rendered_node_sizes,
+                &self.node_sizes,
+            ) {
+                self.pending_transform =
+                    Some(workflow_layout::compute_fit_transform(bounds, canvas_rect));
+            }
+            self.pending_auto_fit -= 1;
+            if self.pending_auto_fit > 0 {
+                ui.ctx().request_repaint();
+            }
+        }
         let dark_mode = ui.visuals().dark_mode;
         let mut viewer = AnimaSnarlViewer {
             schemas: &self.schema_map,
@@ -59,10 +101,12 @@ impl AnimaDesktopApp {
             progress: &self.progress,
             previews: &self.previews,
             node_sizes: &mut self.node_sizes,
+            rendered_node_sizes: &mut self.rendered_node_sizes,
             output_max_y: HashMap::new(),
             next_node_seq: &mut self.next_node_seq,
             groups: &mut self.groups,
             to_global: self.last_snarl_transform,
+            pending_transform: &mut self.pending_transform,
             pending_action: None,
             dark_mode,
             lang: self.lang,
@@ -90,8 +134,36 @@ impl AnimaDesktopApp {
             self.lang,
         );
         if let Some(action) = pending {
-            let mut ed = self.editor_ctx();
-            annotations::execute_viewer_action(ui.ctx(), action, &mut ed);
+            match action {
+                ViewerAction::AutoLayout => self.auto_layout_workflow(ui.ctx()),
+                ViewerAction::FitView => self.request_fit_view(ui.ctx()),
+                other => {
+                    let mut ed = self.editor_ctx();
+                    annotations::execute_viewer_action(ui.ctx(), other, &mut ed);
+                }
+            }
+        }
+        match workflow_layout::render_minimap(
+            ui,
+            canvas_rect,
+            &self.snarl,
+            &self.groups,
+            &self.schema_map,
+            &self.run_states,
+            &self.rendered_node_sizes,
+            &self.node_sizes,
+            self.last_snarl_transform,
+            &mut self.minimap,
+            self.lang,
+        ) {
+            MinimapAction::None => {}
+            MinimapAction::PanToTransform(tf) => {
+                self.pending_transform = Some(tf);
+                self.pending_auto_fit = 0;
+                ui.ctx().request_repaint();
+            }
+            MinimapAction::FitView => self.request_fit_view(ui.ctx()),
+            MinimapAction::AutoLayout => self.auto_layout_workflow(ui.ctx()),
         }
         if !ui.ctx().input(|i| i.pointer.any_down()) {
             self.history.push_if_changed(snarl_to_workflow(
@@ -119,10 +191,23 @@ impl AnimaDesktopApp {
                 if let Some(schema) = self.schema_map.get(&id) {
                     let nid = format!("n_{}", self.next_node_seq);
                     self.next_node_seq += 1;
+                    let pos = workflow_layout::find_open_node_pos(
+                        &self.snarl,
+                        self.last_snarl_transform,
+                        self.last_canvas_rect,
+                    );
                     self.snarl
-                        .insert_node(Pos2::new(220.0, 220.0), new_node_from_schema(schema, nid));
+                        .insert_node(pos, new_node_from_schema(schema, nid));
                     self.active_tab = WorkspaceTab::Workflow;
                 }
+            }
+            PaletteCommand::AutoLayout => {
+                self.auto_layout_workflow(ctx);
+                self.active_tab = WorkspaceTab::Workflow;
+            }
+            PaletteCommand::FitView => {
+                self.request_fit_view(ctx);
+                self.active_tab = WorkspaceTab::Workflow;
             }
             PaletteCommand::RunWorkflow if !self.is_running => self.submit_workflow(),
             PaletteCommand::CancelWorkflow if self.is_running => {
