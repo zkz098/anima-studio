@@ -1,3 +1,4 @@
+pub mod embed;
 pub mod linear;
 pub mod vae_nhwc;
 
@@ -6,6 +7,7 @@ use std::sync::{Arc, OnceLock};
 use anima_tensor::{CudaContext, Device, Tensor};
 use anyhow::{Result, anyhow};
 
+pub use self::embed::{native_embed_nd_rope, native_timestep_embedding};
 pub use self::linear::NativeLinearLayer;
 pub use self::vae_nhwc::{NativeVaeConv2d, NativeVaeGroupNorm};
 
