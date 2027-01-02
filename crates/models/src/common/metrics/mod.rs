@@ -1,8 +1,70 @@
 pub mod lpips;
 
+use std::path::Path;
+
 use candle_core::{DType, Device, Result, Tensor};
 
 pub use self::lpips::LpipsAlexNet;
+
+/// Self-contained image quality evaluator wrapping device selection and optional LPIPS weights
+/// so downstream UI crates need no direct `candle-core` dependency.
+pub struct QualityEvaluator {
+    device: Device,
+    device_label: String,
+    lpips: Option<LpipsAlexNet>,
+}
+
+impl QualityEvaluator {
+    pub fn new(lpips_path: Option<&Path>, force_cpu: bool) -> anyhow::Result<Self> {
+        #[cfg(feature = "cuda")]
+        let (device, device_label) = if !force_cpu && let Ok(dev) = Device::new_cuda(0) {
+            (dev, "cuda:0".to_string())
+        } else {
+            (Device::Cpu, "cpu".to_string())
+        };
+        #[cfg(not(feature = "cuda"))]
+        let (device, device_label) = {
+            let _ = force_cpu;
+            (Device::Cpu, "cpu".to_string())
+        };
+        let lpips = match lpips_path {
+            Some(p) if p.exists() => Some(LpipsAlexNet::from_safetensors(p, &device)?),
+            _ => None,
+        };
+        Ok(Self {
+            device,
+            device_label,
+            lpips,
+        })
+    }
+
+    pub fn device_label(&self) -> &str {
+        &self.device_label
+    }
+
+    pub fn uses_lpips(&self) -> bool {
+        self.lpips.is_some()
+    }
+
+    pub fn evaluate_rgb_u8(
+        &self,
+        ref_rgb: &[u8],
+        cand_rgb: &[u8],
+        ref_h: usize,
+        ref_w: usize,
+        cand_h: usize,
+        cand_w: usize,
+    ) -> anyhow::Result<ImageQualityReport> {
+        let ref_t = rgb_u8_to_nchw_f32(ref_rgb, ref_h, ref_w, &self.device)?;
+        let cand_t = rgb_u8_to_nchw_f32(cand_rgb, cand_h, cand_w, &self.device)?;
+        let report = evaluate_image_pair(&ref_t, &cand_t, self.lpips.as_ref())?;
+        #[cfg(feature = "cuda")]
+        if self.device.is_cuda() {
+            self.device.synchronize()?;
+        }
+        Ok(report)
+    }
+}
 
 /// Summary of full-reference image quality metrics between a reference and candidate image.
 #[derive(Debug, Clone, Copy)]

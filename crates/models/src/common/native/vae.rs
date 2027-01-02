@@ -331,6 +331,42 @@ impl NativeFlux1VaeDecoder {
     }
 }
 
+impl anima_core::native::NativeOffloadable for NativeFlux1VaeDecoder {
+    fn name(&self) -> &str {
+        "flux1-vae-decoder"
+    }
+
+    fn estimated_bytes(&self) -> usize {
+        self.estimated_bytes()
+    }
+
+    fn is_on_gpu(&self) -> bool {
+        self.dec_conv_in.estimated_bytes() > 0
+    }
+
+    fn move_to_device(&mut self, device: &Device) -> Result<()> {
+        self.move_to_device(device)
+    }
+}
+
+impl anima_core::native::NativeAutoEncoder for NativeFlux1VaeDecoder {
+    fn latent_channels(&self) -> usize {
+        self.z_channels
+    }
+
+    fn downscale_factor(&self) -> usize {
+        8
+    }
+
+    fn encode(&self, _image: &Tensor, _tiling: Option<anima_core::TilingConfig>) -> Result<Tensor> {
+        bail!("NativeFlux1VaeDecoder is decode-only")
+    }
+
+    fn decode(&self, latent: &Tensor, _tiling: Option<anima_core::TilingConfig>) -> Result<Tensor> {
+        self.decode_raw(latent)
+    }
+}
+
 #[cfg(all(test, feature = "cuda"))]
 mod tests {
     use std::collections::HashMap;

@@ -422,6 +422,43 @@ impl NativeFlux3DiT {
     }
 }
 
+impl anima_core::native::NativeOffloadable for NativeFlux3DiT {
+    fn name(&self) -> &str {
+        "flux3-image-klein"
+    }
+
+    fn estimated_bytes(&self) -> usize {
+        self.estimated_bytes()
+    }
+
+    fn is_on_gpu(&self) -> bool {
+        self.resident_blocks > 0
+    }
+
+    fn move_to_device(&mut self, device: &Device) -> Result<()> {
+        self.move_to_device(device)
+    }
+}
+
+impl anima_core::native::NativeDenoiserModel for NativeFlux3DiT {
+    fn name(&self) -> &str {
+        "flux3-image-klein"
+    }
+
+    fn forward(
+        &self,
+        latent: &Tensor,
+        timestep: &[f32],
+        cond: &[anima_core::native::NativeConditioningEntry],
+        _hooks: &mut anima_core::ForwardHooks,
+    ) -> Result<Tensor> {
+        let entry = cond
+            .first()
+            .ok_or_else(|| anyhow::anyhow!("NativeFlux3DiT requires at least one conditioning"))?;
+        self.forward_flux3(latent, timestep, None, &entry.embeds, &[], None)
+    }
+}
+
 #[cfg(all(test, feature = "cuda"))]
 mod tests {
     use std::collections::HashMap;

@@ -458,6 +458,43 @@ impl NativeMossImageDiT {
     }
 }
 
+impl anima_core::native::NativeOffloadable for NativeMossImageDiT {
+    fn name(&self) -> &str {
+        "moss-image"
+    }
+
+    fn estimated_bytes(&self) -> usize {
+        self.estimated_bytes()
+    }
+
+    fn is_on_gpu(&self) -> bool {
+        self.resident_blocks > 0
+    }
+
+    fn move_to_device(&mut self, device: &Device) -> Result<()> {
+        self.move_to_device(device)
+    }
+}
+
+impl anima_core::native::NativeDenoiserModel for NativeMossImageDiT {
+    fn name(&self) -> &str {
+        "moss-image"
+    }
+
+    fn forward(
+        &self,
+        latent: &Tensor,
+        timestep: &[f32],
+        cond: &[anima_core::native::NativeConditioningEntry],
+        _hooks: &mut anima_core::ForwardHooks,
+    ) -> Result<Tensor> {
+        let entry = cond.first().ok_or_else(|| {
+            anyhow::anyhow!("NativeMossImageDiT requires at least one conditioning")
+        })?;
+        self.forward_image(latent, timestep, &entry.embeds, &[])
+    }
+}
+
 #[cfg(all(test, feature = "cuda"))]
 mod tests {
     use std::collections::HashMap;

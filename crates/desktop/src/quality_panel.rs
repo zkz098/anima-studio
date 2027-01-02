@@ -3,11 +3,8 @@ use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 use std::time::Instant;
 
-use anima_models::common::{
-    ImageQualityReport, LpipsAlexNet, evaluate_image_pair, rgb_u8_to_nchw_f32,
-};
+use anima_models::common::{ImageQualityReport, QualityEvaluator};
 use anyhow::{Context, Result};
-use candle_core::Device;
 use egui::{ColorImage, TextureHandle, TextureOptions, Ui};
 
 use crate::i18n::{Language, tr, tr_fmt};
@@ -527,15 +524,6 @@ impl QualityPanelState {
     }
 }
 
-fn select_eval_device(force_cpu: bool) -> (Device, String) {
-    #[cfg(feature = "cuda")]
-    if !force_cpu && let Ok(dev) = Device::new_cuda(0) {
-        return (dev, "cuda:0".to_string());
-    }
-    let _ = force_cpu;
-    (Device::Cpu, "cpu".to_string())
-}
-
 fn load_source_rgb(src: &ImageSource) -> Result<(String, Arc<Vec<u8>>, usize, usize)> {
     match src {
         ImageSource::File(p) => {
@@ -568,29 +556,17 @@ fn run_quality_worker(
     ctx: egui::Context,
 ) {
     let res = (|| -> Result<QualityEvent> {
-        let (device, device_label) = select_eval_device(force_cpu);
-        let lpips = if !lpips_path.is_empty() && Path::new(&lpips_path).exists() {
-            Some(LpipsAlexNet::from_safetensors(
-                Path::new(&lpips_path),
-                &device,
-            )?)
-        } else {
-            None
-        };
-        let used_lpips = lpips.is_some();
+        let lpips_opt = (!lpips_path.is_empty()).then(|| Path::new(&lpips_path));
+        let evaluator = QualityEvaluator::new(lpips_opt, force_cpu)?;
+        let device_label = evaluator.device_label().to_string();
+        let used_lpips = evaluator.uses_lpips();
         let (_ref_label, ref_rgb, ref_w, ref_h) = load_source_rgb(&reference)?;
-        let ref_t = rgb_u8_to_nchw_f32(&ref_rgb, ref_h, ref_w, &device)?;
 
         let mut rows = Vec::with_capacity(candidates.len());
         for cand in &candidates {
             let (label, cand_rgb, cw, ch) = load_source_rgb(cand)?;
-            let cand_t = rgb_u8_to_nchw_f32(&cand_rgb, ch, cw, &device)?;
             let t0 = Instant::now();
-            let report = evaluate_image_pair(&ref_t, &cand_t, lpips.as_ref())?;
-            #[cfg(feature = "cuda")]
-            if device.is_cuda() {
-                device.synchronize()?;
-            }
+            let report = evaluator.evaluate_rgb_u8(&ref_rgb, &cand_rgb, ref_h, ref_w, ch, cw)?;
             rows.push(QualityEvalRow {
                 label,
                 report,
@@ -715,9 +691,8 @@ mod tests {
         let (w, h) = (16usize, 16usize);
         let ref_rgb = vec![128u8; w * h * 3];
         let cand_rgb = vec![128u8; w * h * 3];
-        let ref_t = rgb_u8_to_nchw_f32(&ref_rgb, h, w, &Device::Cpu)?;
-        let cand_t = rgb_u8_to_nchw_f32(&cand_rgb, h, w, &Device::Cpu)?;
-        let report = evaluate_image_pair(&ref_t, &cand_t, None)?;
+        let evaluator = QualityEvaluator::new(None, true)?;
+        let report = evaluator.evaluate_rgb_u8(&ref_rgb, &cand_rgb, h, w, h, w)?;
         assert!(report.psnr_db.is_infinite());
         assert!((report.ssim - 1.0).abs() < 1e-4);
         assert_eq!(report.mae_255, 0.0);

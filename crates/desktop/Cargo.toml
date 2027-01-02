@@ -7,7 +7,7 @@ license.workspace = true
 [features]
 default = ["mimalloc"]
 mimalloc = ["dep:mimalloc"]
-cuda = ["anima-core/cuda", "anima-weights/cuda", "anima-models/cuda", "anima-graph/cuda", "candle-core/cuda"]
+cuda = ["anima-core/cuda", "anima-weights/cuda", "anima-models/cuda", "anima-graph/cuda"]
 
 [dependencies]
 anima-core.workspace = true
@@ -15,7 +15,6 @@ anima-cuda-ops.workspace = true
 anima-weights.workspace = true
 anima-models.workspace = true
 anima-graph.workspace = true
-candle-core.workspace = true
 egui.workspace = true
 egui-remixicon.workspace = true
 eframe.workspace = true

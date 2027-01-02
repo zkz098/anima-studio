@@ -357,6 +357,43 @@ impl NativeAnimaDiT {
     }
 }
 
+impl anima_core::native::NativeOffloadable for NativeAnimaDiT {
+    fn name(&self) -> &str {
+        "anima-dit"
+    }
+
+    fn estimated_bytes(&self) -> usize {
+        self.estimated_bytes()
+    }
+
+    fn is_on_gpu(&self) -> bool {
+        self.x_embedder.estimated_bytes() > 0
+    }
+
+    fn move_to_device(&mut self, device: &Device) -> Result<()> {
+        self.move_to_device(device)
+    }
+}
+
+impl anima_core::native::NativeDenoiserModel for NativeAnimaDiT {
+    fn name(&self) -> &str {
+        "anima-dit"
+    }
+
+    fn forward(
+        &self,
+        latent: &Tensor,
+        timestep: &[f32],
+        cond: &[anima_core::native::NativeConditioningEntry],
+        _hooks: &mut anima_core::ForwardHooks,
+    ) -> Result<Tensor> {
+        let entry = cond
+            .first()
+            .ok_or_else(|| anyhow::anyhow!("NativeAnimaDiT requires at least one conditioning"))?;
+        self.forward_video(latent, timestep, &entry.embeds, None)
+    }
+}
+
 #[cfg(all(test, feature = "cuda"))]
 mod tests {
     use std::collections::HashMap;
