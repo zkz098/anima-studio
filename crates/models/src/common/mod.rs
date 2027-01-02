@@ -1,7 +1,6 @@
 pub mod flux1_vae;
 pub mod latent;
 pub mod metrics;
-#[cfg(feature = "cuda")]
 pub mod native;
 pub mod norm;
 pub mod quant;

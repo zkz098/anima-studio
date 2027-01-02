@@ -29,6 +29,13 @@ fn find_next_sigma(sigmas: &[f32], cur: f32) -> f32 {
     sigmas[(best_i + 1).min(sigmas.len() - 1)]
 }
 
+/// Cached zero-Candle text encoder handle covering Qwen3/Qwen3-VL and Qwen3.5.
+#[derive(Clone)]
+pub enum LoadedNativeTe {
+    Qwen3(Arc<RwLock<NativeQwen3TextEncoder>>),
+    Qwen35(Arc<RwLock<anima_models::moss::NativeQwen35TextEncoder>>),
+}
+
 /// Zero-Candle loaded DiT handle wrapping any of the four native architectures.
 #[derive(Clone)]
 pub enum LoadedNativeDit {
@@ -329,7 +336,7 @@ impl super::ModelPool {
         Ok(vae)
     }
 
-    /// Load (or fetch from 1-slot cache) a zero-Candle Qwen3/Qwen3-VL text encoder.
+    /// Load (or fetch from 1-slot cache) a zero-Candle Qwen3/Qwen3-VL or Qwen3.5 text encoder.
     pub fn get_or_load_native_te(
         &self,
         path: &Path,
@@ -338,23 +345,36 @@ impl super::ModelPool {
         prompt_profile: Qwen3PromptProfile,
         device: &Device,
         dtype: DType,
-    ) -> Result<Arc<RwLock<NativeQwen3TextEncoder>>> {
+    ) -> Result<LoadedNativeTe> {
         let mut slot = self.native_te.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((cached_path, cached)) = slot.as_ref()
             && cached_path == path
         {
-            return Ok(Arc::clone(cached));
+            return Ok(cached.clone());
         }
         *slot = None;
-        let te = Arc::new(RwLock::new(NativeQwen3TextEncoder::load(
-            path,
-            tok_dir,
-            output_mode,
-            prompt_profile,
-            device,
-            dtype,
-        )?));
-        *slot = Some((path.to_path_buf(), Arc::clone(&te)));
+        let arch = inspect_safetensors(path, "text_encoders")
+            .map(|i| i.architecture)
+            .unwrap_or(ModelArchitecture::Qwen3TextEncoder);
+        let te = match arch {
+            ModelArchitecture::Qwen35TextEncoder => LoadedNativeTe::Qwen35(Arc::new(RwLock::new(
+                anima_models::moss::NativeQwen35TextEncoder::load(
+                    path,
+                    tok_dir.exists().then_some(tok_dir),
+                    device,
+                    dtype,
+                )?,
+            ))),
+            _ => LoadedNativeTe::Qwen3(Arc::new(RwLock::new(NativeQwen3TextEncoder::load(
+                path,
+                tok_dir,
+                output_mode,
+                prompt_profile,
+                device,
+                dtype,
+            )?))),
+        };
+        *slot = Some((path.to_path_buf(), te.clone()));
         Ok(te)
     }
 

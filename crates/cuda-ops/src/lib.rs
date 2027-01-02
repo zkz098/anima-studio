@@ -7,6 +7,10 @@ mod api_vae_nhwc;
 mod cuda_impl;
 #[cfg(feature = "cuda")]
 pub mod native;
+#[cfg(not(feature = "cuda"))]
+pub mod native_stubs;
+#[cfg(not(feature = "cuda"))]
+pub use self::native_stubs as native;
 
 use candle_core::{DType, Result, Tensor};
 

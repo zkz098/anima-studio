@@ -8,6 +8,8 @@ pub mod error;
 pub mod nn;
 pub mod ops;
 pub mod ops_linalg;
+#[cfg(not(feature = "cuda"))]
+mod ops_stubs;
 pub mod shape;
 pub mod storage;
 pub mod tensor;

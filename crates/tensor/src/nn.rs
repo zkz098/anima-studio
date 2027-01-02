@@ -52,6 +52,13 @@ impl Linear {
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
         x.linear(&self.weight, self.bias.as_ref())
     }
+
+    #[cfg(not(feature = "cuda"))]
+    pub fn forward(&self, _x: &Tensor) -> Result<Tensor> {
+        Err(Error::Unsupported(
+            "anima-tensor compiled without `cuda` feature".to_string(),
+        ))
+    }
 }
 
 #[derive(Clone)]
@@ -141,6 +148,13 @@ impl RmsNorm {
         check_op("anima_op_rmsnorm", rc)?;
         Ok(out)
     }
+
+    #[cfg(not(feature = "cuda"))]
+    pub fn forward(&self, _x: &Tensor) -> Result<Tensor> {
+        Err(Error::Unsupported(
+            "anima-tensor compiled without `cuda` feature".to_string(),
+        ))
+    }
 }
 
 #[derive(Clone)]
@@ -229,6 +243,13 @@ impl LayerNorm {
         };
         check_op("anima_op_layernorm", rc)?;
         Ok(out)
+    }
+
+    #[cfg(not(feature = "cuda"))]
+    pub fn forward(&self, _x: &Tensor) -> Result<Tensor> {
+        Err(Error::Unsupported(
+            "anima-tensor compiled without `cuda` feature".to_string(),
+        ))
     }
 }
 
@@ -343,6 +364,13 @@ impl GroupNorm {
         check_op("anima_op_groupnorm_nchw", rc)?;
         Ok(out)
     }
+
+    #[cfg(not(feature = "cuda"))]
+    pub fn forward(&self, _x: &Tensor) -> Result<Tensor> {
+        Err(Error::Unsupported(
+            "anima-tensor compiled without `cuda` feature".to_string(),
+        ))
+    }
 }
 
 #[derive(Clone)]
@@ -373,5 +401,12 @@ impl Embedding {
     #[cfg(feature = "cuda")]
     pub fn forward(&self, ids: &Tensor) -> Result<Tensor> {
         self.weight.index_select(ids, 0)
+    }
+
+    #[cfg(not(feature = "cuda"))]
+    pub fn forward(&self, _ids: &Tensor) -> Result<Tensor> {
+        Err(Error::Unsupported(
+            "anima-tensor compiled without `cuda` feature".to_string(),
+        ))
     }
 }

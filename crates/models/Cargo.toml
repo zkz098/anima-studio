@@ -10,7 +10,6 @@ cuda = [
     "anima-core/cuda",
     "anima-cuda-ops/cuda",
     "anima-cuda-ops/candle-interop",
-    "dep:anima-tensor",
     "anima-tensor/candle-cuda",
     "anima-weights/cuda",
     "candle-core/cuda",
@@ -21,7 +20,7 @@ cuda = [
 [dependencies]
 anima-core.workspace = true
 anima-cuda-ops.workspace = true
-anima-tensor = { workspace = true, optional = true }
+anima-tensor.workspace = true
 anima-weights.workspace = true
 candle-core.workspace = true
 candle-nn.workspace = true

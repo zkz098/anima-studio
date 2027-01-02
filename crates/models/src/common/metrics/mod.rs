@@ -6,34 +6,39 @@ use candle_core::{DType, Device, Result, Tensor};
 
 pub use self::lpips::LpipsAlexNet;
 
-/// Self-contained image quality evaluator wrapping device selection and optional LPIPS weights
-/// so downstream UI crates need no direct `candle-core` dependency.
+/// Self-contained zero-Candle image quality evaluator backed by `anima-tensor`.
 pub struct QualityEvaluator {
-    device: Device,
+    device: anima_tensor::Device,
     device_label: String,
-    lpips: Option<LpipsAlexNet>,
+    #[cfg(feature = "cuda")]
+    lpips: Option<crate::common::native::NativeLpipsAlexNet>,
 }
 
 impl QualityEvaluator {
     pub fn new(lpips_path: Option<&Path>, force_cpu: bool) -> anyhow::Result<Self> {
         #[cfg(feature = "cuda")]
-        let (device, device_label) = if !force_cpu && let Ok(dev) = Device::new_cuda(0) {
-            (dev, "cuda:0".to_string())
-        } else {
-            (Device::Cpu, "cpu".to_string())
-        };
+        let (device, device_label) =
+            if !force_cpu && let Ok(dev) = crate::common::native::default_cuda_device() {
+                (dev, "cuda:0".to_string())
+            } else {
+                (anima_tensor::Device::Cpu, "cpu".to_string())
+            };
         #[cfg(not(feature = "cuda"))]
         let (device, device_label) = {
-            let _ = force_cpu;
-            (Device::Cpu, "cpu".to_string())
+            let _ = (lpips_path, force_cpu);
+            (anima_tensor::Device::Cpu, "cpu".to_string())
         };
+        #[cfg(feature = "cuda")]
         let lpips = match lpips_path {
-            Some(p) if p.exists() => Some(LpipsAlexNet::from_safetensors(p, &device)?),
+            Some(p) if p.exists() && device.is_cuda() => Some(
+                crate::common::native::NativeLpipsAlexNet::from_safetensors(p, &device)?,
+            ),
             _ => None,
         };
         Ok(Self {
             device,
             device_label,
+            #[cfg(feature = "cuda")]
             lpips,
         })
     }
@@ -43,7 +48,14 @@ impl QualityEvaluator {
     }
 
     pub fn uses_lpips(&self) -> bool {
-        self.lpips.is_some()
+        #[cfg(feature = "cuda")]
+        {
+            self.lpips.is_some()
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            false
+        }
     }
 
     pub fn evaluate_rgb_u8(
@@ -55,13 +67,37 @@ impl QualityEvaluator {
         cand_h: usize,
         cand_w: usize,
     ) -> anyhow::Result<ImageQualityReport> {
-        let ref_t = rgb_u8_to_nchw_f32(ref_rgb, ref_h, ref_w, &self.device)?;
-        let cand_t = rgb_u8_to_nchw_f32(cand_rgb, cand_h, cand_w, &self.device)?;
-        let report = evaluate_image_pair(&ref_t, &cand_t, self.lpips.as_ref())?;
-        #[cfg(feature = "cuda")]
-        if self.device.is_cuda() {
-            self.device.synchronize()?;
+        if ref_h != cand_h || ref_w != cand_w {
+            anyhow::bail!("image size mismatch: ({ref_w}x{ref_h}) vs ({cand_w}x{cand_h})");
         }
+        #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
+        let mut report =
+            crate::common::native::native_evaluate_rgb_u8(ref_rgb, cand_rgb, ref_h, ref_w)?;
+        #[cfg(feature = "cuda")]
+        if let Some(lp) = &self.lpips
+            && ref_h >= 64
+            && ref_w >= 64
+        {
+            let r_t = crate::common::native::native_rgb_u8_to_nchw_f32(
+                ref_rgb,
+                ref_h,
+                ref_w,
+                &self.device,
+            )?
+            .affine(2.0, -1.0)?;
+            let c_t = crate::common::native::native_rgb_u8_to_nchw_f32(
+                cand_rgb,
+                cand_h,
+                cand_w,
+                &self.device,
+            )?
+            .affine(2.0, -1.0)?;
+            report.lpips = Some(lp.forward(&r_t, &c_t)?);
+            if let Some(ctx) = self.device.cuda_context() {
+                ctx.sync_compute()?;
+            }
+        }
+        let _ = &self.device;
         Ok(report)
     }
 }
