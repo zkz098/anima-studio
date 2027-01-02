@@ -37,7 +37,7 @@ fn positive_median(vals: &[f64]) -> Option<f64> {
     Some(pos[pos.len() / 2])
 }
 
-pub(super) fn tempered_diag_weights(calib: &LayerCalibration) -> Vec<f32> {
+pub(crate) fn tempered_diag_weights(calib: &LayerCalibration) -> Vec<f32> {
     let rms: Vec<f64> = calib
         .channel_rms_sq()
         .into_iter()
@@ -92,7 +92,7 @@ fn jacobi_rotate(a: &mut [f64], v: &mut [f64], n: usize, p: usize, q: usize) {
 }
 
 /// Symmetric Jacobi eigendecomposition returning `(eigenvalues_desc, eigenvectors_col_major)`.
-pub(super) fn jacobi_eigen_desc(src: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
+pub(crate) fn jacobi_eigen_desc(src: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
     let mut a = src.to_vec();
     let mut v = vec![0.0f64; n * n];
     for i in 0..n {

@@ -4,10 +4,13 @@ pub mod lora;
 pub mod lpips;
 pub mod metrics;
 pub mod quant_loader;
+pub mod quantize_gpu;
 pub mod qwen3;
 pub mod sampler;
 pub mod upscale;
+pub mod upscale_plksr;
 pub mod upscale_span;
+pub mod upscale_swinir;
 pub mod vae;
 pub mod vae_nhwc;
 
@@ -25,6 +28,10 @@ pub use self::metrics::{
     native_evaluate_rgb_u8, native_rgb_u8_to_nchw_f32,
 };
 pub use self::quant_loader::{NativeCheckpoint, load_native_checkpoint};
+pub use self::quantize_gpu::{
+    native_decompose_svd_alternating_nvfp4_gpu, native_quantize_mxfp8_f32_gpu,
+    native_quantize_nvfp4_f32_gpu,
+};
 pub use self::qwen3::{
     NativeQwen3Attn, NativeQwen3Backbone, NativeQwen3Block, NativeQwen3TextEncoder,
 };
@@ -36,7 +43,9 @@ pub use self::upscale::{
     NativeRrdbNet, NativeSrvggNet, NativeUpscaler, native_leaky_relu, native_pixel_shuffle_nhwc,
     native_prelu_nhwc, native_upsample_nearest_nhwc,
 };
+pub use self::upscale_plksr::NativePlksrNet;
 pub use self::upscale_span::NativeSpanNet;
+pub use self::upscale_swinir::NativeSwinIrNet;
 pub use self::vae::{
     NativeFlux1VaeDecoder, NativeVaeAttnBlock, NativeVaeMidBlock, NativeVaeResnetBlock,
     NativeVaeUpStage,

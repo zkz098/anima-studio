@@ -1,7 +1,7 @@
 mod calibrate;
 mod convrot;
 mod dequant;
-mod gptq;
+pub(crate) mod gptq;
 mod linear;
 mod loader;
 mod lora;
@@ -12,7 +12,7 @@ mod quantize;
 mod quantize_gpu;
 mod quantize_ops;
 mod quantize_report;
-mod svdquant;
+pub(crate) mod svdquant;
 
 use candle_core::{DType, Device, Tensor};
 

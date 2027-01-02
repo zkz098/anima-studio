@@ -122,6 +122,33 @@ impl WeightStore {
         }
     }
 
+    pub fn load_tensor_native_dtype(&self, name: &str) -> Result<Tensor> {
+        let raw = match &self.backing {
+            StoreBacking::Mmap(mmaps) => {
+                let &shard = self
+                    .index
+                    .get(name)
+                    .ok_or_else(|| Error::InvalidArg(format!("missing tensor '{name}'")))?;
+                let st = SafeTensors::deserialize(&mmaps[shard])
+                    .map_err(|e| Error::InvalidArg(format!("safetensors error: {e}")))?;
+                let view = st
+                    .tensor(name)
+                    .map_err(|e| Error::InvalidArg(format!("missing tensor '{name}': {e}")))?;
+                let file_dt = from_safetensors_dtype(view.dtype())?;
+                let shape = Shape::from_dims(view.shape());
+                Tensor::from_bytes(view.data().to_vec(), shape, file_dt, &Device::Cpu)?
+            }
+            StoreBacking::Memory(map) => map
+                .get(name)
+                .ok_or_else(|| Error::InvalidArg(format!("missing tensor '{name}'")))?
+                .clone(),
+        };
+        if self.device.is_cpu() && self.load_pinned {
+            return raw.to_pinned();
+        }
+        raw.to_device(&self.device)
+    }
+
     pub fn load_tensor(
         &self,
         name: &str,
@@ -258,5 +285,11 @@ impl VarPrefix {
     pub fn get_raw(&self, name: &str) -> Result<Tensor> {
         let full = self.full_name(name);
         self.store.load_tensor(&full, None, None)
+    }
+
+    /// Load a tensor preserving its original stored dtype (essential for integer index buffers).
+    pub fn get_native_dtype(&self, name: &str) -> Result<Tensor> {
+        let full = self.full_name(name);
+        self.store.load_tensor_native_dtype(&full)
     }
 }
