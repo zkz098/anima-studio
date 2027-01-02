@@ -182,16 +182,8 @@ impl TextEncoder for PooledNativeTe {
             super::native_nodes::LoadedNativeTe::Qwen3(m) => {
                 let te = m.read().unwrap_or_else(|e| e.into_inner());
                 if let Some(tok) = &self.anima_tok {
-                    let (qwen_ids, t5_ids, t5_weights) = tok.encode(&prompt.raw)?;
-                    let embeds = te.encode_token_ids(&qwen_ids, device)?;
-                    let mut entry = ConditioningEntry::new(embeds);
-                    entry.t5xxl_ids =
-                        Some(Tensor::from_slice(&t5_ids, (t5_ids.len(),), &Device::Cpu)?);
-                    entry.t5xxl_weights = Some(Tensor::from_slice(
-                        &t5_weights,
-                        (t5_weights.len(),),
-                        &Device::Cpu,
-                    )?);
+                    let entry =
+                        anima_models::anima::encode_anima_prompt(&te, tok, &prompt.raw, device)?;
                     Ok(vec![entry])
                 } else {
                     let embeds = te.encode_text(&prompt.raw, device)?;
@@ -205,29 +197,6 @@ impl TextEncoder for PooledNativeTe {
             }
         }
     }
-}
-
-#[cfg(feature = "cuda")]
-fn prepare_anima_context(
-    dit: &anima_models::anima::dit::native_dit::NativeAnimaDiT,
-    entry: &ConditioningEntry,
-    device: &Device,
-) -> Result<Tensor> {
-    let embeds = entry.embeds.to_device(device)?.to_dtype(DType::BF16)?;
-    if let Some(ids_t) = &entry.t5xxl_ids {
-        let t5_ids = ids_t.to_device(&Device::Cpu)?.to_vec1::<u32>()?;
-        let t5_weights = entry
-            .t5xxl_weights
-            .as_ref()
-            .map(|w| -> Result<Vec<f32>> {
-                Ok(w.to_device(&Device::Cpu)?
-                    .to_dtype(DType::F32)?
-                    .to_vec1::<f32>()?)
-            })
-            .transpose()?;
-        return dit.preprocess_text_embeds(&embeds, &t5_ids, t5_weights.as_deref());
-    }
-    Ok(embeds)
 }
 
 pub(super) struct LoadTextEncoderNode {
@@ -496,11 +465,9 @@ impl NodeExecutor for KSamplerNode {
         {
             use std::str::FromStr;
 
+            use anima_models::anima::sample_anima_flow;
             use anima_models::common::SchedulerKind;
-            use anima_models::common::native::{
-                NativeSamplerKind, NativeSamplerOptions, native_cfg_blend,
-                native_integrate_flow_matching, prepare_native_flow_init,
-            };
+            use anima_models::common::native::{NativeSamplerKind, NativeSamplerOptions};
 
             use super::native_nodes::{
                 LoadedNativeDit, execute_native_flux3_ksampler, execute_native_moss_ksampler,
@@ -595,77 +562,24 @@ impl NodeExecutor for KSamplerNode {
                 }
                 LoadedNativeDit::Anima(m) => {
                     let guard = m.read().unwrap_or_else(|e| e.into_inner());
-                    let (sigmas, x_init, blend, done) =
-                        prepare_native_flow_init(16, lh, lw, &opts, &self.device)?;
-                    if done {
-                        LatentTensor::new(x_init, 16, 8)
-                    } else {
-                        let pos_ctx = prepare_anima_context(&guard, positive, &self.device)?;
-                        let neg_ctx = negative
-                            .map(|n| prepare_anima_context(&guard, n, &self.device))
-                            .transpose()?;
-                        let use_cfg = neg_ctx.is_some() && (opts.cfg - 1.0).abs() > 1e-4;
-                        let pos_cache = guard.prepare_run_cache(
-                            1,
-                            1,
-                            lh,
-                            lw,
-                            None,
-                            Some(&pos_ctx),
-                            &self.device,
-                        )?;
-                        let neg_cache = if use_cfg {
-                            neg_ctx
-                                .as_ref()
-                                .map(|nc| {
-                                    guard.prepare_run_cache(
-                                        1,
-                                        1,
-                                        lh,
-                                        lw,
-                                        None,
-                                        Some(nc),
-                                        &self.device,
-                                    )
-                                })
-                                .transpose()?
-                        } else {
-                            None
-                        };
-                        let sampled = native_integrate_flow_matching(
-                            x_init,
-                            &sigmas,
-                            opts.sampler,
-                            blend.as_ref(),
-                            |x_cur, sigma_val, _| {
-                                let x5 = x_cur.to_dtype(DType::BF16)?.unsqueeze(2)?;
-                                let v_pos = guard
-                                    .forward_video_cached(&x5, &[sigma_val], &pos_ctx, &pos_cache)?
-                                    .squeeze(2)?;
-                                if use_cfg
-                                    && let Some(neg_c) = &neg_ctx
-                                    && let Some(nc) = &neg_cache
-                                {
-                                    let v_neg = guard
-                                        .forward_video_cached(&x5, &[sigma_val], neg_c, nc)?
-                                        .squeeze(2)?;
-                                    return native_cfg_blend(&v_pos, &v_neg, opts.cfg);
-                                }
-                                Ok(v_pos.to_dtype(DType::F32)?)
-                            },
-                            |step, total, it_per_sec, _| {
-                                ctx.emit_event(ServerEvent::StepProgress {
-                                    job_id: ctx.job_id.to_string(),
-                                    node_id: ctx.node_id.to_string(),
-                                    step,
-                                    total_steps: total,
-                                    it_per_sec,
-                                });
-                                !ctx.is_cancelled()
-                            },
-                        )?;
-                        LatentTensor::new(sampled.unsqueeze(2)?, 16, 8)
-                    }
+                    let sampled = sample_anima_flow(
+                        &guard,
+                        positive,
+                        negative,
+                        &opts,
+                        &self.device,
+                        |step, total, it_per_sec, _| {
+                            ctx.emit_event(ServerEvent::StepProgress {
+                                job_id: ctx.job_id.to_string(),
+                                node_id: ctx.node_id.to_string(),
+                                step,
+                                total_steps: total,
+                                it_per_sec,
+                            });
+                            !ctx.is_cancelled()
+                        },
+                    )?;
+                    LatentTensor::new(sampled.unsqueeze(2)?, 16, 8)
                 }
             };
             Ok(HashMap::from([(

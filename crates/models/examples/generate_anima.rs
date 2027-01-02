@@ -6,12 +6,12 @@ mod cli {
     use std::time::Instant;
 
     use anima_core::native::NativeAutoEncoder;
-    use anima_models::anima::AnimaTokenizer;
-    use anima_models::anima::dit::native_dit::NativeAnimaDiT;
+    use anima_models::anima::dit::native_dit::{AnimaContext, NativeAnimaDiT};
     use anima_models::anima::vae::NativeWan21VaeDecoder;
+    use anima_models::anima::{AnimaTokenizer, encode_anima_prompt, sample_anima_flow};
     use anima_models::common::native::{
         NativeQwen3TextEncoder, NativeSamplerKind, NativeSamplerOptions, default_cuda_device,
-        native_cfg_blend, native_integrate_flow_matching, prepare_native_flow_init,
+        prepare_native_flow_init,
     };
     use anima_models::common::{
         Qwen3OutputMode, Qwen3PromptProfile, SchedulerKind, Wan21LatentFormat,
@@ -161,14 +161,14 @@ mod cli {
         dit: &NativeAnimaDiT,
         x_init: Tensor,
         sigmas: &[f32],
-        pos_ctx: &Tensor,
-        neg_ctx: &Tensor,
+        pos_ctx: &AnimaContext,
+        neg_ctx: &AnimaContext,
         lh: usize,
         lw: usize,
         cli: &CliArgs,
         device: &Device,
     ) -> Result<Tensor> {
-        let ctx_b2 = Tensor::cat(&[pos_ctx, neg_ctx], 0)?;
+        let ctx_b2 = AnimaContext::cat_batch(&[pos_ctx, neg_ctx])?;
         let cache = dit.prepare_run_cache(2, 1, lh, lw, None, Some(&ctx_b2), device)?;
         let cuda_ctx = device
             .cuda_context()
@@ -244,9 +244,6 @@ mod cli {
         let t0 = Instant::now();
 
         let tokenizer = AnimaTokenizer::from_dir(&cli.tok_dir)?;
-        let (pos_qwen_ids, pos_t5_ids, pos_t5_w) = tokenizer.encode(&cli.prompt)?;
-        let (neg_qwen_ids, neg_t5_ids, neg_t5_w) = tokenizer.encode(&cli.neg)?;
-
         let te = NativeQwen3TextEncoder::load(
             &cli.te_path,
             &cli.tok_dir,
@@ -255,17 +252,13 @@ mod cli {
             &device,
             DType::BF16,
         )?;
-        let pos_qwen = te.encode_token_ids(&pos_qwen_ids, &device)?;
-        let neg_qwen = te.encode_token_ids(&neg_qwen_ids, &device)?;
+        let pos_cond = encode_anima_prompt(&te, &tokenizer, &cli.prompt, &device)?;
+        let neg_cond = encode_anima_prompt(&te, &tokenizer, &cli.neg, &device)?;
         drop(te);
         anima_models::release_gpu_scratch();
         let _ = anima_models::cuda_mempool_trim(0);
 
         let dit = NativeAnimaDiT::load(&cli.dit_path, &device, DType::BF16, None)?;
-        let pos_ctx = dit.preprocess_text_embeds(&pos_qwen, &pos_t5_ids, Some(&pos_t5_w))?;
-        let neg_ctx = dit.preprocess_text_embeds(&neg_qwen, &neg_t5_ids, Some(&neg_t5_w))?;
-        drop(pos_qwen);
-        drop(neg_qwen);
 
         let lh = (cli.height / 8).max(1);
         let lw = (cli.width / 8).max(1);
@@ -280,43 +273,29 @@ mod cli {
             scheduler: SchedulerKind::Simple,
             ..Default::default()
         };
-        let (sigmas, x_init, blend, _done) = prepare_native_flow_init(16, lh, lw, &opts, &device)?;
         let use_cfg = (cli.cfg - 1.0).abs() > 1e-4;
         let use_batched = use_cfg
             && cli.batched_cfg
-            && blend.is_none()
             && matches!(
                 cli.sampler,
                 NativeSamplerKind::Euler | NativeSamplerKind::DpmPlusPlus2M
             );
         let t_samp = Instant::now();
         let latent = if use_batched {
+            let pos_ctx = dit.prepare_conditioning(&pos_cond, &device)?;
+            let neg_ctx = dit.prepare_conditioning(&neg_cond, &device)?;
+            let (sigmas, x_init, _blend, _done) =
+                prepare_native_flow_init(16, lh, lw, &opts, &device)?;
             run_batched_cfg(
                 &dit, x_init, &sigmas, &pos_ctx, &neg_ctx, lh, lw, &cli, &device,
             )?
         } else {
-            let pos_cache = dit.prepare_run_cache(1, 1, lh, lw, None, Some(&pos_ctx), &device)?;
-            let neg_cache = use_cfg
-                .then(|| dit.prepare_run_cache(1, 1, lh, lw, None, Some(&neg_ctx), &device))
-                .transpose()?;
-            let out = native_integrate_flow_matching(
-                x_init,
-                &sigmas,
-                cli.sampler,
-                blend.as_ref(),
-                |x_cur, sigma_val, _| {
-                    let x5 = x_cur.to_dtype(DType::BF16)?.unsqueeze(2)?;
-                    let v_pos = dit
-                        .forward_video_cached(&x5, &[sigma_val], &pos_ctx, &pos_cache)?
-                        .squeeze(2)?;
-                    if use_cfg && let Some(ref nc) = neg_cache {
-                        let v_neg = dit
-                            .forward_video_cached(&x5, &[sigma_val], &neg_ctx, nc)?
-                            .squeeze(2)?;
-                        return native_cfg_blend(&v_pos, &v_neg, cli.cfg);
-                    }
-                    Ok(v_pos.to_dtype(DType::F32)?)
-                },
+            let out = sample_anima_flow(
+                &dit,
+                &pos_cond,
+                use_cfg.then_some(&neg_cond),
+                &opts,
+                &device,
                 |step, total, ips, _| {
                     println!("step {step}/{total} ({ips:.2} it/s)");
                     true

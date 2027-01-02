@@ -10,6 +10,29 @@ use crate::common::native::NativeLinearLayer;
 const NORM_EPS: f32 = 1e-6;
 const BASE_FPS: f64 = 24.0;
 
+/// Cross-attention conditioning tensor guaranteed to have passed through
+/// `NativeAnimaDiT::preprocess_text_embeds` or `NativeAnimaDiT::prepare_conditioning`.
+///
+/// Keeping the inner `Tensor` private prevents callers at compile time from
+/// passing raw Qwen3-0.6B embeddings (which share the 1024-dim width of Anima's
+/// cross-attention) directly into `NativeAnimaDiT::forward_video*` without
+/// running `NativeLLMAdapter`.
+#[derive(Debug, Clone)]
+pub struct AnimaContext(Tensor);
+
+impl AnimaContext {
+    /// Read-only view of the underlying `[B, seq, crossattn_emb_channels]` tensor.
+    pub fn tensor(&self) -> &Tensor {
+        &self.0
+    }
+
+    /// Concatenate multiple validated contexts along the batch dimension (e.g. for batched CFG).
+    pub fn cat_batch(contexts: &[&Self]) -> Result<Self> {
+        let tensors: Vec<&Tensor> = contexts.iter().map(|c| &c.0).collect();
+        Ok(Self(Tensor::cat(&tensors, 0)?))
+    }
+}
+
 /// Zero-Candle timestep embedding MLP matching `block::TimestepEmbedding`.
 #[derive(Clone)]
 pub struct NativeTimestepEmbedding {
@@ -218,11 +241,43 @@ impl NativeAnimaDiT {
         qwen_embeds: &Tensor,
         t5_ids: &[u32],
         t5_weights: Option<&[f32]>,
-    ) -> Result<Tensor> {
-        match &self.llm_adapter {
-            Some(adapter) => adapter.preprocess_text_embeds(qwen_embeds, t5_ids, t5_weights),
-            None => Ok(qwen_embeds.clone()),
+    ) -> Result<AnimaContext> {
+        let adapted = match &self.llm_adapter {
+            Some(adapter) => adapter.preprocess_text_embeds(qwen_embeds, t5_ids, t5_weights)?,
+            None => qwen_embeds.clone(),
+        };
+        Ok(AnimaContext(adapted))
+    }
+
+    /// Convert a `NativeConditioningEntry` into a validated `AnimaContext`,
+    /// failing fast if the checkpoint contains an `LLMAdapter` but `t5xxl_ids`
+    /// is missing (preventing silent pass-through of raw Qwen3 embeddings).
+    pub fn prepare_conditioning(
+        &self,
+        entry: &anima_core::native::NativeConditioningEntry,
+        device: &Device,
+    ) -> Result<AnimaContext> {
+        let embeds = entry.embeds.to_device(device)?.to_dtype(DType::BF16)?;
+        if let Some(ids_t) = &entry.t5xxl_ids {
+            let t5_ids = ids_t.to_device(&Device::Cpu)?.to_vec1::<u32>()?;
+            let t5_weights = entry
+                .t5xxl_weights
+                .as_ref()
+                .map(|w| -> Result<Vec<f32>> {
+                    Ok(w.to_device(&Device::Cpu)?
+                        .to_dtype(DType::F32)?
+                        .to_vec1::<f32>()?)
+                })
+                .transpose()?;
+            return self.preprocess_text_embeds(&embeds, &t5_ids, t5_weights.as_deref());
         }
+        if self.has_llm_adapter() {
+            bail!(
+                "Anima DiT checkpoint requires LLMAdapter preprocessing, but ConditioningEntry \
+                 is missing `t5xxl_ids` (encode prompts via `anima_models::anima::encode_anima_prompt`)"
+            );
+        }
+        Ok(AnimaContext(embeds))
     }
 
     pub fn load(
@@ -257,7 +312,7 @@ impl NativeAnimaDiT {
         orig_h: usize,
         orig_w: usize,
         fps: Option<f64>,
-        crossattn_emb: Option<&Tensor>,
+        crossattn_emb: Option<&AnimaContext>,
         dev: &Device,
     ) -> Result<NativeAnimaRunCache> {
         let tp = orig_t / self.cfg.patch_temporal;
@@ -277,7 +332,7 @@ impl NativeAnimaDiT {
             Some(ctx) => {
                 let mut kvs = Vec::with_capacity(self.blocks.len());
                 for blk in &self.blocks {
-                    kvs.push(blk.precompute_cross_kv(ctx)?);
+                    kvs.push(blk.precompute_cross_kv(ctx.tensor())?);
                 }
                 kvs
             }
@@ -309,7 +364,7 @@ impl NativeAnimaDiT {
         &self,
         x: &Tensor,
         t_sin: &Tensor,
-        crossattn_emb: &Tensor,
+        crossattn_emb: &AnimaContext,
         cache: &NativeAnimaRunCache,
     ) -> Result<Tensor> {
         let (b, orig_c, orig_t, orig_h, orig_w) = x.dims5()?;
@@ -349,7 +404,7 @@ impl NativeAnimaDiT {
                 &hidden,
                 &t_emb_silu,
                 &adaln_lora,
-                crossattn_emb,
+                crossattn_emb.tensor(),
                 cache.cross_kv.get(i),
                 &cache.rope,
             )?;
@@ -375,7 +430,7 @@ impl NativeAnimaDiT {
         &self,
         x: &Tensor,
         timesteps: &[f32],
-        crossattn_emb: &Tensor,
+        crossattn_emb: &AnimaContext,
         cache: &NativeAnimaRunCache,
     ) -> Result<Tensor> {
         let t_sin = self.encode_timesteps(timesteps, &x.device())?;
@@ -386,7 +441,7 @@ impl NativeAnimaDiT {
         &self,
         x: &Tensor,
         timesteps: &[f32],
-        crossattn_emb: &Tensor,
+        crossattn_emb: &AnimaContext,
         fps: Option<f64>,
     ) -> Result<Tensor> {
         let (b, _c, t, h, w) = x.dims5()?;
@@ -457,6 +512,7 @@ impl anima_core::native::NativeDenoiserModel for NativeAnimaDiT {
         let entry = cond
             .first()
             .ok_or_else(|| anyhow::anyhow!("NativeAnimaDiT requires at least one conditioning"))?;
-        self.forward_video(latent, timestep, &entry.embeds, None)
+        let ctx = self.prepare_conditioning(entry, &latent.device())?;
+        self.forward_video(latent, timestep, &ctx, None)
     }
 }

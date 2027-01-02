@@ -229,16 +229,20 @@ fn encode_calib_prompts_cuda(
     cfg: &TeaCacheCalibConfig,
     device: &anima_tensor::Device,
     cancel: &AtomicBool,
-) -> Result<(anima_tensor::Tensor, Vec<(anima_tensor::Tensor, u64)>)> {
+) -> Result<(
+    anima_core::native::NativeConditioningEntry,
+    Vec<(anima_core::native::NativeConditioningEntry, u64)>,
+)> {
     use std::sync::atomic::Ordering;
 
     use anima_tensor::DType;
 
-    use crate::anima::AnimaTokenizer;
+    use crate::anima::{AnimaTokenizer, encode_anima_prompt};
     use crate::common::native::NativeQwen3TextEncoder;
     use crate::common::{Qwen3OutputMode, Qwen3PromptProfile};
 
     let tok_dir = AnimaTokenizer::resolve_dir(Some(&cfg.models_dir));
+    let tokenizer = AnimaTokenizer::from_dir(&tok_dir)?;
     let te = NativeQwen3TextEncoder::load(
         &cfg.te_path,
         &tok_dir,
@@ -247,28 +251,28 @@ fn encode_calib_prompts_cuda(
         device,
         DType::BF16,
     )?;
-    let neg_ctx = te.encode_text(&cfg.negative_prompt, device)?;
+    let neg_cond = encode_anima_prompt(&te, &tokenizer, &cfg.negative_prompt, device)?;
     let mut encoded = Vec::with_capacity(cfg.prompts.len());
     for (idx, prompt) in cfg.prompts.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             bail!("TeaCache calibration cancelled");
         }
         encoded.push((
-            te.encode_text(prompt, device)?,
+            encode_anima_prompt(&te, &tokenizer, prompt, device)?,
             cfg.seed.wrapping_add(idx as u64),
         ));
     }
     drop(te);
     let _ = anima_cuda_ops::cuda_mempool_trim(0);
-    Ok((neg_ctx, encoded))
+    Ok((neg_cond, encoded))
 }
 
 #[cfg(feature = "cuda")]
 #[allow(clippy::too_many_arguments)]
 fn collect_prompt_samples_cuda<F>(
     dit: &crate::anima::dit::native_dit::NativeAnimaDiT,
-    pos_ctx: &anima_tensor::Tensor,
-    neg_ctx: &anima_tensor::Tensor,
+    pos_ctx: &crate::anima::dit::native_dit::AnimaContext,
+    neg_ctx: &crate::anima::dit::native_dit::AnimaContext,
     p_seed: u64,
     sigmas: &[f32],
     cfg_scale: f32,
@@ -398,14 +402,16 @@ where
 
     let dit = NativeAnimaDiT::load(&cfg.dit_path, &device, DType::BF16, None)?;
     let num_blocks = dit.cfg.num_blocks;
+    let neg_ctx = dit.prepare_conditioning(&neg_ctx, &device)?;
     let sigmas = FlowMatchingSchedule::new(1.0, cfg.shift).timesteps(cfg.steps);
     let mut raw_samples: Vec<(usize, f32, f64, f64)> = Vec::new();
     let (lh, lw) = (cfg.height / 8, cfg.width / 8);
 
-    for (p_idx, (pos_ctx, p_seed)) in encoded.iter().enumerate() {
+    for (p_idx, (pos_cond, p_seed)) in encoded.iter().enumerate() {
+        let pos_ctx = dit.prepare_conditioning(pos_cond, &device)?;
         collect_prompt_samples_cuda(
             &dit,
-            pos_ctx,
+            &pos_ctx,
             &neg_ctx,
             *p_seed,
             &sigmas,

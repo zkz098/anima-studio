@@ -6,8 +6,8 @@ fn run() -> Result<()> {
     use std::time::Instant;
 
     use anima_core::NoiseSchedule;
-    use anima_models::anima::AnimaTokenizer;
     use anima_models::anima::dit::native_dit::NativeAnimaDiT;
+    use anima_models::anima::{AnimaTokenizer, encode_anima_prompt};
     use anima_models::common::native::{
         NativeQwen3TextEncoder, default_cuda_device, native_seeded_latent,
     };
@@ -52,6 +52,7 @@ fn run() -> Result<()> {
     let te_path = models_dir.join("text_encoders").join(&te_name);
     let dit_path = models_dir.join("diffusion_models").join(&dit_name);
 
+    let tokenizer = AnimaTokenizer::from_dir(&tok_dir)?;
     let te = NativeQwen3TextEncoder::load(
         &te_path,
         &tok_dir,
@@ -60,7 +61,9 @@ fn run() -> Result<()> {
         &device,
         DType::BF16,
     )?;
-    let ctx = te.encode_text(
+    let cond = encode_anima_prompt(
+        &te,
+        &tokenizer,
         "photograph of a sunlit forest trail in autumn, golden leaves, volumetric light",
         &device,
     )?;
@@ -68,6 +71,7 @@ fn run() -> Result<()> {
     anima_models::release_gpu_scratch();
 
     let dit = NativeAnimaDiT::load(&dit_path, &device, DType::BF16, None)?;
+    let ctx = dit.prepare_conditioning(&cond, &device)?;
     let sigmas = FlowMatchingSchedule::new(1.0, shift).timesteps(steps);
     let mut ds = CalibrationDataset::new();
     let x = native_seeded_latent(

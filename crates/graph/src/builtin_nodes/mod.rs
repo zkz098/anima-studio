@@ -1,3 +1,5 @@
+#[cfg(all(test, feature = "cuda"))]
+mod anima_e2e_tests;
 mod image_nodes;
 mod image_schemas;
 #[cfg(feature = "cuda")]
