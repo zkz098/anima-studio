@@ -1,10 +1,11 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::time::Instant;
 
 use anima_core::{
     EdgeBinding, NodeInstance, NodeMode, NodeSchema, ServerEvent, Value, WorkflowGraph,
 };
 use anyhow::{Context, Result, bail};
+use foldhash::{HashMap as FastMap, HashMapExt as _, HashSet as FastSet};
 use petgraph::algo::toposort;
 use petgraph::stable_graph::{NodeIndex, StableDiGraph};
 use petgraph::visit::EdgeRef;
@@ -63,7 +64,7 @@ impl DagExecutor {
         graph: &StableDiGraph<NodeInstance, EdgeBinding>,
         order: &[NodeIndex],
     ) -> Vec<Vec<NodeIndex>> {
-        let mut depth: HashMap<NodeIndex, usize> = HashMap::with_capacity(order.len());
+        let mut depth: FastMap<NodeIndex, usize> = FastMap::with_capacity(order.len());
         let mut max_depth = 0usize;
         for &idx in order {
             let d = graph
@@ -87,7 +88,7 @@ impl DagExecutor {
         workflow: &WorkflowGraph,
     ) -> Result<(StableDiGraph<NodeInstance, EdgeBinding>, Vec<NodeIndex>)> {
         let mut graph = StableDiGraph::new();
-        let mut id_to_idx: HashMap<&str, NodeIndex> = HashMap::with_capacity(workflow.nodes.len());
+        let mut id_to_idx: FastMap<&str, NodeIndex> = FastMap::with_capacity(workflow.nodes.len());
 
         for node in &workflow.nodes {
             if !self.registry.contains(&node.node_type) {
@@ -204,7 +205,7 @@ impl DagExecutor {
         graph: &StableDiGraph<NodeInstance, EdgeBinding>,
         idx: NodeIndex,
         schema: &NodeSchema,
-        muted: &HashSet<NodeIndex>,
+        muted: &FastSet<NodeIndex>,
     ) -> bool {
         graph
             .edges_directed(idx, petgraph::Direction::Incoming)
@@ -504,9 +505,9 @@ struct PendingNode {
 
 #[derive(Default)]
 struct RunState {
-    runtime_outputs: HashMap<NodeIndex, HashMap<String, Value>>,
-    node_cache_keys: HashMap<NodeIndex, CacheKey>,
-    muted_nodes: HashSet<NodeIndex>,
+    runtime_outputs: FastMap<NodeIndex, HashMap<String, Value>>,
+    node_cache_keys: FastMap<NodeIndex, CacheKey>,
+    muted_nodes: FastSet<NodeIndex>,
     executed_nodes: usize,
     cached_nodes: usize,
     skipped_nodes: usize,

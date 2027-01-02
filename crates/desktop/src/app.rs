@@ -1,7 +1,6 @@
 #[path = "app_actions.rs"]
 mod actions;
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -11,6 +10,7 @@ use egui::Context;
 use egui::TextureHandle;
 use egui::emath::TSTransform;
 use egui_snarl::Snarl;
+use foldhash::{HashMap, HashMapExt};
 
 use crate::app_helpers::{
     apply_preview_event, apply_seed_policy_to_snarl, icon_pill_button, render_sidebar_panel,

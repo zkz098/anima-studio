@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use anima_core::{ConditioningEntry, LatentTensor, Value};
 use candle_core::{Device, Tensor};
+use foldhash::{HashMap as FastMap, HashMapExt as _};
 
 /// Deterministic content-addressed cache key computed via BLAKE3.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -177,7 +178,7 @@ pub struct ExecutionCache {
     max_bytes: usize,
     total_bytes: usize,
     tick: u64,
-    entries: HashMap<CacheKey, CacheEntry>,
+    entries: FastMap<CacheKey, CacheEntry>,
 }
 
 impl Default for ExecutionCache {
@@ -201,7 +202,7 @@ impl ExecutionCache {
             max_bytes,
             total_bytes: 0,
             tick: 0,
-            entries: HashMap::new(),
+            entries: FastMap::new(),
         }
     }
 

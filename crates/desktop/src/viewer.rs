@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::time::Duration;
 
 use anima_core::{NodeMode, NodeSchema, WorkflowGroup};
@@ -9,6 +8,7 @@ use egui::{
 };
 use egui_snarl::ui::{BackgroundPattern, PinInfo, SnarlStyle, SnarlViewer};
 use egui_snarl::{InPin, NodeId, OutPin, Snarl};
+use foldhash::HashMap;
 
 use crate::annotations::{self, ViewerAction};
 use crate::graph::{NodeProgress, NodeRunState, UiNode, new_node_from_schema, port_color};

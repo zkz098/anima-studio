@@ -5,7 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = []
+default = ["mimalloc"]
+mimalloc = ["dep:mimalloc"]
 cuda = ["anima-core/cuda", "anima-weights/cuda", "anima-models/cuda", "anima-graph/cuda", "candle-core/cuda"]
 
 [dependencies]
@@ -34,6 +35,8 @@ sigilup.workspace = true
 rfd.workspace = true
 ureq.workspace = true
 sha2.workspace = true
+foldhash.workspace = true
+mimalloc = { workspace = true, optional = true }
 
 [lints]
 workspace = true

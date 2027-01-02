@@ -1,9 +1,10 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fs::File;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use candle_core::{DType, Device, Tensor};
+use foldhash::HashSet as FastSet;
 use memmap2::MmapOptions;
 use safetensors::SafeTensors;
 
@@ -177,7 +178,7 @@ where
         .filter(|n| keep_key(n))
         .map(str::to_string)
         .collect();
-    let quant_bases: HashSet<String> = names
+    let quant_bases: FastSet<String> = names
         .iter()
         .filter_map(|n| n.strip_suffix(".comfy_quant").map(str::to_string))
         .collect();
@@ -209,7 +210,7 @@ where
 fn load_native_blackwell_sequential(
     st: &SafeTensors<'_>,
     names: &[String],
-    quant_bases: &HashSet<String>,
+    quant_bases: &FastSet<String>,
     device: &Device,
     dtype: DType,
     resident_blocks: Option<usize>,
@@ -293,11 +294,12 @@ fn load_native_blackwell_sequential(
 
 #[cfg(feature = "cuda")]
 mod cuda_loader {
-    use std::collections::{HashMap, HashSet};
+    use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use anyhow::{Context, Result};
     use candle_core::{DType, Device, Tensor};
+    use foldhash::HashSet as FastSet;
     use safetensors::SafeTensors;
 
     use super::{
@@ -661,7 +663,7 @@ mod cuda_loader {
     pub(super) fn load_native_blackwell_cuda(
         st: &SafeTensors<'_>,
         names: &[String],
-        quant_bases: &HashSet<String>,
+        quant_bases: &FastSet<String>,
         device: &Device,
         dtype: DType,
         resident_blocks: Option<usize>,

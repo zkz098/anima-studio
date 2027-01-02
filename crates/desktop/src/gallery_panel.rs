@@ -1,9 +1,9 @@
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 use anima_core::WorkflowGraph;
 use egui::{Color32, ColorImage, CornerRadius, Stroke, TextureHandle, TextureOptions, Ui, Vec2};
+use foldhash::{HashMap, HashMapExt};
 use image::imageops::FilterType;
 
 use crate::i18n::{Language, tr, tr_fmt};

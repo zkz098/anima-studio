@@ -1,5 +1,7 @@
 use std::collections::HashMap;
 
+use foldhash::{HashMap as FastMap, HashMapExt as _};
+
 use anima_core::{
     EdgeBinding, NodeInstance, NodeMode, NodeSchema, PortType, WidgetConfig, WorkflowGraph,
     WorkflowGroup,
@@ -228,10 +230,10 @@ pub fn default_workflow() -> WorkflowGraph {
 
 pub fn workflow_to_snarl(
     workflow: &WorkflowGraph,
-    schemas: &HashMap<String, NodeSchema>,
+    schemas: &FastMap<String, NodeSchema>,
 ) -> Snarl<UiNode> {
     let mut snarl = Snarl::new();
-    let mut id_map: HashMap<&str, NodeId> = HashMap::new();
+    let mut id_map: FastMap<&str, NodeId> = FastMap::new();
 
     for inst in &workflow.nodes {
         let ui_node = UiNode {
@@ -296,7 +298,7 @@ pub fn workflow_to_snarl(
 
 pub fn snarl_to_workflow(
     snarl: &Snarl<UiNode>,
-    schemas: &HashMap<String, NodeSchema>,
+    schemas: &FastMap<String, NodeSchema>,
     groups: &[WorkflowGroup],
 ) -> WorkflowGraph {
     let mut nodes = Vec::new();
@@ -354,7 +356,7 @@ mod tests {
     use anima_core::PortSchema;
     use std::collections::HashSet;
 
-    fn test_schemas() -> HashMap<String, NodeSchema> {
+    fn test_schemas() -> FastMap<String, NodeSchema> {
         let list = vec![
             NodeSchema {
                 id: "anima.LoadDiffusionModel".into(),
@@ -533,7 +535,7 @@ mod tests {
         assert_eq!(roundtripped.nodes.len(), original.nodes.len());
         assert_eq!(roundtripped.edges.len(), original.edges.len());
 
-        let orig_nodes: HashMap<&str, &NodeInstance> =
+        let orig_nodes: FastMap<&str, &NodeInstance> =
             original.nodes.iter().map(|n| (n.id.as_str(), n)).collect();
         for node in &roundtripped.nodes {
             let expected = orig_nodes.get(node.id.as_str()).expect("node exists");

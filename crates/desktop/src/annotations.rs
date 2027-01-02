@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use anima_core::{NodeMode, NodeSchema, WorkflowGroup};
 use egui::emath::TSTransform;
 use egui::{
@@ -8,6 +6,7 @@ use egui::{
 };
 use egui_snarl::ui::get_selected_nodes;
 use egui_snarl::{NodeId, Snarl};
+use foldhash::HashMap;
 
 use crate::graph::{UiNode, workflow_to_snarl};
 use crate::history::{HistoryStack, NodeClipboard, duplicate_nodes};

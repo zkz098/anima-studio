@@ -347,7 +347,7 @@ pub(crate) fn apply_seed_policy_to_snarl(snarl: &mut Snarl<UiNode>, randomize: b
 
 pub(crate) fn set_or_spawn_load_image_node(
     snarl: &mut Snarl<UiNode>,
-    schema_map: &std::collections::HashMap<String, NodeSchema>,
+    schema_map: &foldhash::HashMap<String, NodeSchema>,
     next_node_seq: &mut u64,
     path: &std::path::Path,
 ) {
@@ -417,7 +417,7 @@ pub(crate) fn apply_preview_event(
     ctx: &egui::Context,
     event: anima_core::ServerEvent,
     latest_preview_rgb: &mut Option<crate::quality_panel::PreviewRgb>,
-    previews: &mut std::collections::HashMap<String, egui::TextureHandle>,
+    previews: &mut foldhash::HashMap<String, egui::TextureHandle>,
 ) {
     match event {
         anima_core::ServerEvent::ImagePreview {

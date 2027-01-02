@@ -1,8 +1,9 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::path::Path;
 
 use anyhow::{Context, Result};
+use foldhash::{HashMap, HashMapExt};
 use memmap2::MmapOptions;
 use safetensors::tensor::SafeTensors;
 use serde::{Deserialize, Serialize};

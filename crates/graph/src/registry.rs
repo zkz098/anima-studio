@@ -3,6 +3,7 @@ use std::sync::Arc;
 
 use anima_core::{NodeSchema, ServerEvent, Value};
 use anyhow::Result;
+use foldhash::HashMap as FastMap;
 use tokio_util::sync::CancellationToken;
 
 /// Context provided to each node during execution.
@@ -51,7 +52,7 @@ pub trait NodeExecutor: Send + Sync {
 /// Registry holding all available node schemas and executors.
 #[derive(Clone, Default)]
 pub struct NodeRegistry {
-    executors: HashMap<String, Arc<dyn NodeExecutor>>,
+    executors: FastMap<String, Arc<dyn NodeExecutor>>,
     order: Vec<String>,
 }
 

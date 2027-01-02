@@ -1,9 +1,9 @@
-use std::collections::HashMap;
 use std::path::PathBuf;
 
 use egui::{Context, Pos2};
 use egui_remixicon::icons;
 use egui_snarl::ui::SnarlWidget;
+use foldhash::{HashMap, HashMapExt};
 
 use super::{AnimaDesktopApp, WorkspaceTab, sync_backend_perf};
 use crate::annotations::{self, EditorActionCtx};
