@@ -50,7 +50,13 @@ fn compile_cuda_source(
     if let Some(cc) = ccbin {
         cmd.arg("-ccbin").arg(cc);
     }
-    if !is_windows {
+    if is_windows {
+        let crt_flag = env::var("CARGO_CFG_TARGET_FEATURE")
+            .ok()
+            .filter(|f| f.split(',').any(|item| item == "crt-static"))
+            .map_or("/MD", |_| "/MT");
+        cmd.arg("-Xcompiler").arg(crt_flag);
+    } else {
         cmd.arg("-Xcompiler").arg("-fPIC");
     }
 

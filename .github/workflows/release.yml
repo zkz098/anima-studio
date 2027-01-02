@@ -222,7 +222,13 @@ jobs:
             throw "Expected MiSans VF font missing at $env:ANIMA_MISANS_FONT"
           }
           cargo build --release -p anima-desktop --features cuda
+          if ($LASTEXITCODE -ne 0) {
+            throw "cargo build failed for anima-desktop with exit code $LASTEXITCODE"
+          }
           cargo build --release -p anima-launcher
+          if ($LASTEXITCODE -ne 0) {
+            throw "cargo build failed for anima-launcher with exit code $LASTEXITCODE"
+          }
 
       - name: Stage slim installer and CUDA runtime archive
         shell: pwsh
