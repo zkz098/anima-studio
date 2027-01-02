@@ -18,12 +18,15 @@ use candle_core::{DType, Device, Tensor};
 pub use self::calibrate::{CalibrationDataset, HESSIAN_TILE, LayerCalibration};
 pub use self::dequant::{
     FP4_E2M1_LUT, dequantize_mxfp8, dequantize_nvfp4, e8m0_to_f32, f32_to_e8m0_scale,
-    f32_to_fp4_e2m1, f32_to_fp8_e4m3, fp8_e4m3_to_f32, from_blocked, to_blocked,
+    f32_to_fp4_e2m1, f32_to_fp8_e4m3, fp8_e4m3_to_f32, from_blocked, to_blocked, view_to_tensor,
 };
 pub use self::gptq::{quantize_mxfp8_f32_calibrated, quantize_nvfp4_f32_calibrated};
-pub use self::linear::{LinearLayer, NativeQuantWeights};
+pub use self::linear::{
+    LinearLayer, NativeQuantWeights, apply_convrot_activation, dequant_int8_rowwise,
+};
 pub use self::loader::{
-    load_native_blackwell_weights, load_native_blackwell_weights_ex, tensor_block_index,
+    load_native_blackwell_weights, load_native_blackwell_weights_ex,
+    load_native_blackwell_weights_filtered, tensor_block_index,
 };
 pub use self::lora::{
     apply_lora_patches, apply_text_encoder_lora_patches, load_native_blackwell_weights_with_lora,

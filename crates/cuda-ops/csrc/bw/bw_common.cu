@@ -655,3 +655,27 @@ extern "C" void anima_nvfp4_clear_delayed_amax_cache() {
     }
     st.delayed_amax_cache.clear();
 }
+
+__global__ void dequant_int8_rowwise_bf16_kernel(const int8_t* __restrict__ w_i8,
+                                                 const float* __restrict__ w_scale_f32,
+                                                 __nv_bfloat16* __restrict__ out_bf16, int N, int K) {
+    size_t idx = static_cast<size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    size_t total = static_cast<size_t>(N) * static_cast<size_t>(K);
+    if (idx >= total) return;
+    int row = static_cast<int>(idx / static_cast<size_t>(K));
+    float val = static_cast<float>(w_i8[idx]) * w_scale_f32[row];
+    out_bf16[idx] = __float2bfloat16(val);
+}
+
+extern "C" int anima_dequant_int8_rowwise_bf16(const void* w_i8, const void* w_scale_f32, void* out_bf16, int N, int K,
+                                               void* stream_ptr) {
+    if (N <= 0 || K <= 0) return -1;
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    size_t total = static_cast<size_t>(N) * static_cast<size_t>(K);
+    int threads = 256;
+    int blocks = static_cast<int>((total + threads - 1) / threads);
+    dequant_int8_rowwise_bf16_kernel<<<blocks, threads, 0, stream>>>(reinterpret_cast<const int8_t*>(w_i8),
+                                                                     reinterpret_cast<const float*>(w_scale_f32),
+                                                                     reinterpret_cast<__nv_bfloat16*>(out_bf16), N, K);
+    return (cudaGetLastError() == cudaSuccess) ? 0 : -2;
+}

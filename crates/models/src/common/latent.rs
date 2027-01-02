@@ -102,3 +102,79 @@ impl Wan21LatentFormat {
         rgb.clamp(0.0f32, 1.0f32)
     }
 }
+
+/// FLUX.2 / MOSS-Image 128-channel patchified latent format matching
+/// `/home/zkz098/ComfyUI/comfy/latent_formats.py`.
+#[derive(Debug, Clone, Default)]
+pub struct Flux2LatentFormat;
+
+impl Flux2LatentFormat {
+    pub const LATENT_CHANNELS: usize = 128;
+    pub const BASE_CHANNELS: usize = 32;
+    pub const SPATIAL_DOWNSCALE: usize = 16;
+
+    pub const RGB_FACTORS: [[f32; 3]; 32] = [
+        [0.0058, 0.0113, 0.0073],
+        [0.0495, 0.0443, 0.0836],
+        [-0.0099, 0.0096, 0.0644],
+        [0.2144, 0.3009, 0.3652],
+        [0.0166, -0.0039, -0.0054],
+        [0.0157, 0.0103, -0.0160],
+        [-0.0398, 0.0902, -0.0235],
+        [-0.0052, 0.0095, 0.0109],
+        [-0.3527, -0.2712, -0.1666],
+        [-0.0301, -0.0356, -0.0180],
+        [-0.0107, 0.0078, 0.0013],
+        [0.0746, 0.0090, -0.0941],
+        [0.0156, 0.0169, 0.0070],
+        [-0.0034, -0.0040, -0.0114],
+        [0.0032, 0.0181, 0.0080],
+        [-0.0939, -0.0008, 0.0186],
+        [0.0018, 0.0043, 0.0104],
+        [0.0284, 0.0056, -0.0127],
+        [-0.0024, -0.0022, -0.0030],
+        [0.1207, -0.0026, 0.0065],
+        [0.0128, 0.0101, 0.0142],
+        [0.0137, -0.0072, -0.0007],
+        [0.0095, 0.0092, -0.0059],
+        [0.0000, -0.0077, -0.0049],
+        [-0.0465, -0.0204, -0.0312],
+        [0.0095, 0.0012, -0.0066],
+        [0.0290, -0.0034, 0.0025],
+        [0.0220, 0.0169, -0.0048],
+        [-0.0332, -0.0457, -0.0468],
+        [-0.0085, 0.0389, 0.0609],
+        [-0.0076, 0.0003, -0.0043],
+        [-0.0111, -0.0460, -0.0614],
+    ];
+
+    pub const RGB_FACTORS_BIAS: [f32; 3] = [-0.0329, -0.0718, -0.0851];
+
+    /// Fast linear projection from `[B, 128, H, W]` or `[128, H, W]` to `[2*H, 2*W, 3]` RGB in `[0, 1]`.
+    pub fn latent_to_rgb_preview(&self, latent: &Tensor) -> Result<Tensor> {
+        let l = match latent.rank() {
+            4 => latent.narrow(0, 0, 1)?,
+            3 => latent.unsqueeze(0)?,
+            r => candle_core::bail!("expected Flux2 latent rank 3 or 4 for preview, got {r}"),
+        };
+        let (b, c, h, w) = l.dims4()?;
+        if c != Self::LATENT_CHANNELS {
+            candle_core::bail!("expected 128 Flux2 latent channels, got {c}");
+        }
+        // Unpatchify: [B, 32, 2, 2, H, W] -> permute(0,1,4,2,5,3) -> [B, 32, 2*H, 2*W]
+        let un = l
+            .reshape((b, Self::BASE_CHANNELS, 2, 2, h, w))?
+            .permute([0, 1, 4, 2, 5, 3])?
+            .contiguous()?
+            .reshape((Self::BASE_CHANNELS, h * 2, w * 2))?;
+        let flat = un
+            .to_dtype(DType::F32)?
+            .reshape((Self::BASE_CHANNELS, h * 2 * w * 2))?
+            .t()?;
+        let weights_flat: Vec<f32> = Self::RGB_FACTORS.iter().flat_map(|r| *r).collect();
+        let factors = Tensor::from_slice(&weights_flat, (Self::BASE_CHANNELS, 3), l.device())?;
+        let bias = Tensor::from_slice(&Self::RGB_FACTORS_BIAS, (1, 3), l.device())?;
+        let rgb = flat.matmul(&factors)?.broadcast_add(&bias)?;
+        rgb.reshape((h * 2, w * 2, 3))?.clamp(0.0f32, 1.0f32)
+    }
+}

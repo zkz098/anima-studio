@@ -424,33 +424,42 @@ pub fn load_safetensors_with_quant_and_lora(
         if let Some(base) = name.strip_suffix(".weight")
             && quant_bases.contains(base)
         {
-            let (is_mxfp8, scale_2) = parse_quant_format(&st, base)?;
+            let fmt = parse_quant_format(&st, base)?;
             let w_view = st.tensor(name)?;
             let s_view = st.tensor(&format!("{base}.weight_scale"))?;
             let rows = w_view.shape()[0];
-            let mut deq = if is_mxfp8 {
-                let cols = w_view.shape()[1];
-                dequantize_mxfp8(
-                    w_view.data(),
-                    s_view.data(),
-                    rows,
-                    cols,
-                    true,
-                    device,
-                    dtype,
-                )?
-            } else {
-                let cols = w_view.shape()[1] * 2;
-                dequantize_nvfp4(
-                    w_view.data(),
-                    s_view.data(),
-                    scale_2,
-                    rows,
-                    cols,
-                    true,
-                    device,
-                    dtype,
-                )?
+            let mut deq = match fmt {
+                super::loader::QuantFormat::Mxfp8 => {
+                    let cols = w_view.shape()[1];
+                    dequantize_mxfp8(
+                        w_view.data(),
+                        s_view.data(),
+                        rows,
+                        cols,
+                        true,
+                        device,
+                        dtype,
+                    )?
+                }
+                super::loader::QuantFormat::Nvfp4 { scale_2 } => {
+                    let cols = w_view.shape()[1] * 2;
+                    dequantize_nvfp4(
+                        w_view.data(),
+                        s_view.data(),
+                        scale_2,
+                        rows,
+                        cols,
+                        true,
+                        device,
+                        dtype,
+                    )?
+                }
+                super::loader::QuantFormat::Int8Rowwise { .. } => {
+                    let w_u8 =
+                        Tensor::from_raw_buffer(w_view.data(), DType::U8, w_view.shape(), device)?;
+                    let s_f32 = super::dequant::view_to_tensor(&s_view, device, DType::F32)?;
+                    super::linear::dequant_int8_rowwise(&w_u8, &s_f32, dtype)?
+                }
             };
             if let (Ok(d_view), Ok(u_view)) = (
                 st.tensor(&format!("{base}.svd_down")),

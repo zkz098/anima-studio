@@ -103,6 +103,18 @@ pub use cuda_impl::{
     cutile_vae_attn_d384_qkv_bf16_into, cutile_vae_attn_d384_qkv_bf16_tuned_into,
 };
 
+pub fn dequant_int8_rowwise_bf16(w_u8: &Tensor, scale_f32: &Tensor) -> Result<Tensor> {
+    #[cfg(feature = "cuda")]
+    {
+        cuda_impl::dequant_int8_rowwise_bf16(w_u8, scale_f32)
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (w_u8, scale_f32);
+        candle_core::bail!("anima-cuda-ops compiled without `cuda` feature")
+    }
+}
+
 pub fn clear_nvfp4_delayed_amax_cache() {
     #[cfg(feature = "cuda")]
     {

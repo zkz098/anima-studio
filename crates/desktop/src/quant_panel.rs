@@ -709,9 +709,10 @@ fn run_quant_worker(
 }
 
 fn pick_default_diffusion_model(models: &[ModelInfo]) -> String {
-    if let Some(m) = models.iter().find(|m| {
-        m.category == "diffusion_models" && !m.anima_meta.as_ref().is_some_and(|a| a.is_quantized)
-    }) {
+    if let Some(m) = models
+        .iter()
+        .find(|m| m.category == "diffusion_models" && !m.is_quantized())
+    {
         return m.path.clone();
     }
     models

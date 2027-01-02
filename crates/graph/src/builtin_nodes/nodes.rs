@@ -11,13 +11,13 @@ use anima_models::anima::{
     AnimaTokenizer, FBCacheConfig, SamplerKind, SamplerOptions, TeaCacheConfig,
     sample_flow_matching,
 };
-use anima_weights::{LoraPatch, ModelPatcher};
+use anima_weights::{LoraPatch, ModelArchitecture, ModelPatcher, inspect_safetensors};
 use anyhow::{Context, Result, bail};
 use candle_core::{DType, Device, Tensor};
 use image::{Rgb, RgbImage};
 
 use super::image_nodes::{PendingImageSave, SaveImageFormat, enqueue_image_save};
-use super::pool::{ManagedTe, ManagedVae, ModelPool};
+use super::pool::{LoadedDit, ManagedTe, ManagedVae, ModelPool};
 use super::vram_budget::{
     estimate_sampler_peak_bytes, estimate_vae_decode_peak_bytes, plan_auto_sampler_options,
 };
@@ -79,7 +79,12 @@ impl NodeExecutor for LoadDiffusionModelNode {
         if !path.exists() {
             bail!("diffusion model not found: {}", path.display());
         }
-        let patcher = Arc::new(ModelPatcher::new("anima", &path));
+        let arch_name = match inspect_safetensors(&path, "diffusion_models").map(|i| i.architecture)
+        {
+            Ok(ModelArchitecture::MossImageDiT) => "moss_image",
+            _ => "anima",
+        };
+        let patcher = Arc::new(ModelPatcher::new(arch_name, &path));
         Ok(HashMap::from([("model".into(), Value::Model(patcher))]))
     }
 }
@@ -212,7 +217,19 @@ impl NodeExecutor for LoadTextEncoderNode {
             .and_then(|v| v.as_str())
             .unwrap_or("qwen_3_06b_base.safetensors");
         let path = self.models_dir.join("text_encoders").join(name);
-        let tok_dir = AnimaTokenizer::resolve_dir(Some(&self.models_dir));
+        let arch = inspect_safetensors(&path, "text_encoders")
+            .map(|i| i.architecture)
+            .unwrap_or(ModelArchitecture::Qwen3TextEncoder);
+        let tok_dir = if arch == ModelArchitecture::Qwen35TextEncoder {
+            let local = self.models_dir.join("qwen35_tokenizer");
+            if local.exists() {
+                local
+            } else {
+                PathBuf::from("/home/zkz098/ComfyUI/comfy/text_encoders/qwen35_tokenizer")
+            }
+        } else {
+            AnimaTokenizer::resolve_dir(Some(&self.models_dir))
+        };
         let inner = self
             .pool
             .get_or_load_te(&path, &tok_dir, &self.device, self.dtype)?;
@@ -348,7 +365,7 @@ pub(super) struct KSamplerNode {
 impl KSamplerNode {
     fn prepare_dit_and_sampler_opts(
         &self,
-        dit_lock: &Arc<std::sync::RwLock<anima_models::anima::AnimaDiT>>,
+        dit_lock: &LoadedDit,
         lw: usize,
         lh: usize,
         base_opts: &mut SamplerOptions,
@@ -452,24 +469,45 @@ impl NodeExecutor for KSamplerNode {
             r => bail!("unexpected latent rank {r}"),
         };
 
-        let dit_lock = self.pool.get_or_load_dit(
+        let dit_handle = self.pool.get_or_load_dit(
             std::path::Path::new(model_path),
             patches,
             &self.device,
             self.dtype,
         )?;
-        let num_blocks = dit_lock
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .total_block_count();
+        let num_blocks = dit_handle.total_block_count();
+        let ds = latent_in.downscale_factor;
+        let pixel_w = lw * ds;
+        let pixel_h = lh * ds;
+
+        if let LoadedDit::Moss(moss_lock) = &dit_handle {
+            self.pool.ensure_dit_ready(&dit_handle, &self.device)?;
+            return super::moss_node::execute_moss_ksampler(
+                ctx,
+                moss_lock,
+                positive,
+                negative,
+                latent_in,
+                params,
+                batch_size,
+                pixel_w,
+                pixel_h,
+                &self.device,
+                self.dtype,
+            );
+        }
+
+        let LoadedDit::Anima(dit_lock) = &dit_handle else {
+            unreachable!()
+        };
         let latent_fmt = anima_models::common::Wan21LatentFormat::default();
         let custom_teacache = anima_models::anima::lookup_teacache_coeffs(
             &self.models_dir,
             std::path::Path::new(model_path),
         );
         let mut base_opts =
-            parse_base_sampler_opts(params, lw * 8, lh * 8, num_blocks, custom_teacache);
-        self.prepare_dit_and_sampler_opts(&dit_lock, lw, lh, &mut base_opts)?;
+            parse_base_sampler_opts(params, pixel_w, pixel_h, num_blocks, custom_teacache);
+        self.prepare_dit_and_sampler_opts(&dit_handle, lw, lh, &mut base_opts)?;
         let dit_guard = dit_lock.read().unwrap_or_else(|e| e.into_inner());
         let dit = &*dit_guard;
         let use_init = base_opts.denoise < 1.0 - 1e-6 || latent_in.noise_mask.is_some();
@@ -643,7 +681,7 @@ fn build_item_sampler_opts(
     Ok(opts)
 }
 
-fn drain_preview_events(
+pub(super) fn drain_preview_events(
     ctx: &ExecutionContext<'_>,
     result_rx: &std::sync::mpsc::Receiver<(usize, usize, Arc<Vec<u8>>)>,
 ) {

@@ -261,7 +261,7 @@ pub(super) fn st_dtype_to_candle(dt: StDtype) -> Option<DType> {
     }
 }
 
-pub(super) fn view_to_tensor(
+pub fn view_to_tensor(
     view: &safetensors::tensor::TensorView<'_>,
     device: &Device,
     target_dtype: DType,

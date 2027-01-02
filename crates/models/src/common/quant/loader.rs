@@ -10,12 +10,20 @@ use safetensors::SafeTensors;
 use super::dequant::view_to_tensor;
 use super::linear::{LinearLayer, NativeQuantWeights};
 
-/// Parse the transformer block index from a tensor name (e.g. `net.blocks.12.mlp.layer1.weight` -> `Some(12)`).
+/// Parse the transformer block index from a tensor name
+/// (e.g. `net.blocks.12.mlp.layer1.weight` -> `Some(12)`, `layers.7.proj.o.weight` -> `Some(7)`).
 pub fn tensor_block_index(name: &str) -> Option<usize> {
-    let pos = name.find("blocks.")?;
-    let rest = &name[pos + 7..];
-    let dot = rest.find('.')?;
-    rest[..dot].parse::<usize>().ok()
+    for needle in ["blocks.", "layers."] {
+        if let Some(pos) = name.find(needle) {
+            let rest = &name[pos + needle.len()..];
+            if let Some(dot) = rest.find('.')
+                && let Ok(idx) = rest[..dot].parse::<usize>()
+            {
+                return Some(idx);
+            }
+        }
+    }
+    None
 }
 
 pub(super) fn is_quant_meta_key(name: &str) -> bool {
@@ -25,14 +33,24 @@ pub(super) fn is_quant_meta_key(name: &str) -> bool {
         || name.ends_with(".input_scale")
         || name.ends_with(".svd_down")
         || name.ends_with(".svd_up")
+        || name.ends_with(".comfy_attention.config")
+        || name == "rope.bands"
+        || name.ends_with(".rope.bands")
 }
 
-/// Returns `(is_mxfp8, scale_2)` for a `.comfy_quant` layer base name.
-pub(super) fn parse_quant_format(st: &SafeTensors<'_>, base: &str) -> Result<(bool, f32)> {
+#[derive(Debug, Clone, Copy)]
+pub(super) enum QuantFormat {
+    Mxfp8,
+    Nvfp4 { scale_2: f32 },
+    Int8Rowwise { convrot_groupsize: usize },
+}
+
+/// Parse quantization format metadata for a `.comfy_quant` layer base name.
+pub(super) fn parse_quant_format(st: &SafeTensors<'_>, base: &str) -> Result<QuantFormat> {
     let cq_view = st.tensor(&format!("{base}.comfy_quant"))?;
     let cq_json = std::str::from_utf8(cq_view.data()).unwrap_or("{}");
     if cq_json.contains("\"mxfp8\"") {
-        return Ok((true, 1.0));
+        return Ok(QuantFormat::Mxfp8);
     }
     if cq_json.contains("\"nvfp4\"") {
         let s2_view = st.tensor(&format!("{base}.weight_scale_2"))?;
@@ -40,7 +58,25 @@ pub(super) fn parse_quant_format(st: &SafeTensors<'_>, base: &str) -> Result<(bo
             .data()
             .try_into()
             .context("weight_scale_2 is not 4 bytes (F32)")?;
-        return Ok((false, f32::from_le_bytes(s2_bytes)));
+        return Ok(QuantFormat::Nvfp4 {
+            scale_2: f32::from_le_bytes(s2_bytes),
+        });
+    }
+    if cq_json.contains("\"int8_tensorwise\"") {
+        let parsed: serde_json::Value = serde_json::from_str(cq_json).unwrap_or_default();
+        let convrot = parsed
+            .get("convrot")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let convrot_groupsize = if convrot {
+            parsed
+                .get("convrot_groupsize")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(256) as usize
+        } else {
+            0
+        };
+        return Ok(QuantFormat::Int8Rowwise { convrot_groupsize });
     }
     bail!("unsupported comfy_quant format for {base}: {cq_json}");
 }
@@ -86,6 +122,21 @@ pub fn load_native_blackwell_weights_ex(
     dtype: DType,
     resident_blocks: Option<usize>,
 ) -> Result<LoadedBlackwellWeights> {
+    load_native_blackwell_weights_filtered(path, device, dtype, resident_blocks, |_| true)
+}
+
+/// Same as `load_native_blackwell_weights_ex`, skipping any tensor for which `keep_key(name)` is `false`
+/// before allocating GPU/CPU buffers.
+pub fn load_native_blackwell_weights_filtered<F>(
+    path: &Path,
+    device: &Device,
+    dtype: DType,
+    resident_blocks: Option<usize>,
+    keep_key: F,
+) -> Result<LoadedBlackwellWeights>
+where
+    F: Fn(&str) -> bool,
+{
     let file = File::open(path)
         .with_context(|| format!("failed to open checkpoint {}", path.display()))?;
     // SAFETY: read-only memory mapping of local safetensors file.
@@ -96,7 +147,12 @@ pub fn load_native_blackwell_weights_ex(
     let st = SafeTensors::deserialize(&mmap)
         .with_context(|| format!("failed to deserialize checkpoint {}", path.display()))?;
 
-    let names: Vec<String> = st.names().into_iter().map(str::to_string).collect();
+    let names: Vec<String> = st
+        .names()
+        .into_iter()
+        .filter(|n| keep_key(n))
+        .map(str::to_string)
+        .collect();
     let quant_bases: HashSet<String> = names
         .iter()
         .filter_map(|n| n.strip_suffix(".comfy_quant").map(str::to_string))
@@ -139,21 +195,36 @@ fn load_native_blackwell_sequential(
         if let Some(base) = name.strip_suffix(".weight")
             && quant_bases.contains(base)
         {
-            let (is_mxfp8, scale_2) = parse_quant_format(st, base)?;
+            let fmt = parse_quant_format(st, base)?;
             let w_view = st.tensor(name)?;
             let s_view = st.tensor(&format!("{base}.weight_scale"))?;
             let weight =
                 Tensor::from_raw_buffer(w_view.data(), DType::U8, w_view.shape(), target_dev)?;
-            let scale =
-                Tensor::from_raw_buffer(s_view.data(), DType::U8, s_view.shape(), target_dev)?;
-            let mut layer = if is_mxfp8 {
-                LinearLayer::Mxfp8 { weight, scale }
-            } else {
-                LinearLayer::Nvfp4 {
+            let mut layer = match fmt {
+                QuantFormat::Mxfp8 => LinearLayer::Mxfp8 {
                     weight,
-                    scale,
+                    scale: Tensor::from_raw_buffer(
+                        s_view.data(),
+                        DType::U8,
+                        s_view.shape(),
+                        target_dev,
+                    )?,
+                },
+                QuantFormat::Nvfp4 { scale_2 } => LinearLayer::Nvfp4 {
+                    weight,
+                    scale: Tensor::from_raw_buffer(
+                        s_view.data(),
+                        DType::U8,
+                        s_view.shape(),
+                        target_dev,
+                    )?,
                     scale_2,
-                }
+                },
+                QuantFormat::Int8Rowwise { convrot_groupsize } => LinearLayer::Int8Rowwise {
+                    weight,
+                    scale: view_to_tensor(&s_view, target_dev, DType::F32)?,
+                    convrot_groupsize,
+                },
             };
             if let (Ok(d_view), Ok(u_view)) = (
                 st.tensor(&format!("{base}.svd_down")),
@@ -195,7 +266,9 @@ mod cuda_loader {
     use candle_core::{DType, Device, Tensor};
     use safetensors::SafeTensors;
 
-    use super::{LoadedBlackwellWeights, is_cpu_target, is_quant_meta_key, parse_quant_format};
+    use super::{
+        LoadedBlackwellWeights, QuantFormat, is_cpu_target, is_quant_meta_key, parse_quant_format,
+    };
     use crate::common::quant::dequant::{st_dtype_to_candle, view_to_tensor};
     use crate::common::quant::linear::{LinearLayer, NativeQuantWeights};
 
@@ -224,8 +297,7 @@ mod cuda_loader {
 
     struct PendingQuant {
         base: String,
-        is_mxfp8: bool,
-        scale_2: f32,
+        format: QuantFormat,
         weight_gpu: Option<Tensor>,
         scale_gpu: Option<Tensor>,
         svd_down_gpu: Option<Tensor>,
@@ -311,10 +383,14 @@ mod cuda_loader {
         work: &mut Vec<WorkItem<'a>>,
         pending_quants: &mut Vec<PendingQuant>,
     ) -> Result<()> {
-        let (is_mxfp8, scale_2) = parse_quant_format(st, base)?;
+        let format = parse_quant_format(st, base)?;
         let w_view = st.tensor(name)?;
         let s_view = st.tensor(&format!("{base}.weight_scale"))?;
         let (svd_down_gpu, svd_up_gpu) = enqueue_svd_pair(st, base, to_cpu, device, dtype, work)?;
+        let scale_dt = match format {
+            QuantFormat::Int8Rowwise { .. } => DType::F32,
+            QuantFormat::Mxfp8 | QuantFormat::Nvfp4 { .. } => DType::U8,
+        };
 
         if to_cpu {
             work.push(WorkItem::CpuRaw {
@@ -329,12 +405,11 @@ mod cuda_loader {
                 key: base.to_string(),
                 src: s_view.data(),
                 shape: s_view.shape().to_vec(),
-                dtype: DType::U8,
+                dtype: scale_dt,
             });
             pending_quants.push(PendingQuant {
                 base: base.to_string(),
-                is_mxfp8,
-                scale_2,
+                format,
                 weight_gpu: None,
                 scale_gpu: None,
                 svd_down_gpu,
@@ -349,7 +424,7 @@ mod cuda_loader {
             device,
         )?;
         let (s_t, s_ptr) = anima_cuda_ops::ParallelUploadPool::alloc_uninit_tensor(
-            DType::U8,
+            scale_dt,
             s_view.shape(),
             device,
         )?;
@@ -363,8 +438,7 @@ mod cuda_loader {
         });
         pending_quants.push(PendingQuant {
             base: base.to_string(),
-            is_mxfp8,
-            scale_2,
+            format,
             weight_gpu: Some(w_t),
             scale_gpu: Some(s_t),
             svd_down_gpu,
@@ -520,14 +594,18 @@ mod cuda_loader {
                     (w, s)
                 }
             };
-            let mut layer = if pq.is_mxfp8 {
-                LinearLayer::Mxfp8 { weight, scale }
-            } else {
-                LinearLayer::Nvfp4 {
+            let mut layer = match pq.format {
+                QuantFormat::Mxfp8 => LinearLayer::Mxfp8 { weight, scale },
+                QuantFormat::Nvfp4 { scale_2 } => LinearLayer::Nvfp4 {
                     weight,
                     scale,
-                    scale_2: pq.scale_2,
-                }
+                    scale_2,
+                },
+                QuantFormat::Int8Rowwise { convrot_groupsize } => LinearLayer::Int8Rowwise {
+                    weight,
+                    scale,
+                    convrot_groupsize,
+                },
             };
             let svd_down = pq.svd_down_gpu.or_else(|| cpu_svd_down.remove(&pq.base));
             let svd_up = pq.svd_up_gpu.or_else(|| cpu_svd_up.remove(&pq.base));

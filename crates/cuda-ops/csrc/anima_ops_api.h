@@ -20,6 +20,8 @@ int anima_mxfp8_linear_add_bf16(const void* x_bf16, const void* w_fp8, const voi
                                 int M, int N, int K, void* stream_ptr);
 int anima_nvfp4_linear_add_bf16(const void* x_bf16, const void* w_fp4, const void* w_scale_blocked, float w_scale_2,
                                 void* y_inout_bf16, int M, int N, int K, void* stream_ptr);
+int anima_dequant_int8_rowwise_bf16(const void* w_i8, const void* w_scale_f32, void* out_bf16, int N, int K,
+                                    void* stream_ptr);
 void anima_nvfp4_clear_delayed_amax_cache(void);
 
 /* bw_cudnn.cu */

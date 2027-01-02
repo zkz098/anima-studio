@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
 use anima_core::{
@@ -6,7 +6,8 @@ use anima_core::{
     ParsedPrompt, TextEncoder, TilingConfig, VramStrategy,
 };
 use anima_models::anima::{AnimaDiT, Qwen3TextEncoder, Wan21VaeDecoder};
-use anima_weights::LoraPatch;
+use anima_models::moss::{Flux2Vae, MossImageDiT, Qwen35TextEncoder};
+use anima_weights::{LoraPatch, ModelArchitecture, inspect_safetensors};
 use anyhow::Result;
 use candle_core::{DType, Device, Tensor};
 
@@ -16,22 +17,24 @@ use super::vram_budget::{
     default_vram_budget_percent, default_vram_strategy,
 };
 
+pub use super::pool_handles::{LoadedDit, LoadedTe, LoadedVae};
+
 struct CachedDitEntry {
     base_path: PathBuf,
     lora_paths: Vec<PathBuf>,
     timestep_ranges: Vec<Option<(f32, f32)>>,
     nonzero_mask: Vec<bool>,
-    model: Arc<RwLock<AnimaDiT>>,
+    model: LoadedDit,
 }
 
-/// ComfyUI-style smart model pool with 1-slot-per-family warm CPU RAM cache,
+/// ComfyUI-style smart multi-architecture model pool with 1-slot-per-family warm CPU RAM cache,
 /// `cudaMemGetInfo` budget checks, automatic idle model offloading, and `LowVram`
-/// block-level streaming for `AnimaDiT`.
+/// block-level streaming for `AnimaDiT` and `MossImageDiT`.
 pub struct ModelPool {
     strategy: RwLock<VramStrategy>,
     budget_percent: RwLock<u8>,
-    te: Mutex<Option<(String, Arc<RwLock<Qwen3TextEncoder>>)>>,
-    vae: Mutex<Option<(PathBuf, Arc<RwLock<Wan21VaeDecoder>>)>>,
+    te: Mutex<Option<(String, LoadedTe)>>,
+    vae: Mutex<Option<(PathBuf, LoadedVae)>>,
     dit: Mutex<Option<CachedDitEntry>>,
 }
 
@@ -53,19 +56,18 @@ pub(super) struct ManagedTe {
     pub(super) tok_dir: PathBuf,
     pub(super) patches: Vec<LoraPatch>,
     pub(super) dtype: DType,
-    pub(super) inner: Arc<RwLock<Qwen3TextEncoder>>,
+    pub(super) inner: LoadedTe,
     pub(super) device: Device,
 }
 
 impl TextEncoder for ManagedTe {
     fn name(&self) -> &str {
-        "qwen3-0.6b-anima"
+        self.inner.name()
     }
 
     fn encode(&self, prompt: &ParsedPrompt, device: &Device) -> Result<Vec<ConditioningEntry>> {
         self.pool.ensure_te_on_gpu(&self.inner, &self.device)?;
-        let te = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        te.encode(prompt, device)
+        self.inner.encode(prompt, device)
     }
 
     fn as_any(&self) -> Option<&dyn std::any::Any> {
@@ -75,29 +77,27 @@ impl TextEncoder for ManagedTe {
 
 pub(super) struct ManagedVae {
     pub(super) pool: Arc<ModelPool>,
-    pub(super) inner: Arc<RwLock<Wan21VaeDecoder>>,
+    pub(super) inner: LoadedVae,
     pub(super) device: Device,
 }
 
 impl AutoEncoder for ManagedVae {
     fn latent_channels(&self) -> usize {
-        16
+        self.inner.latent_channels()
     }
 
     fn downscale_factor(&self) -> usize {
-        8
+        self.inner.downscale_factor()
     }
 
     fn encode(&self, image: &Tensor, tiling: Option<TilingConfig>) -> Result<Tensor> {
         self.pool.ensure_vae_on_gpu(&self.inner, &self.device)?;
-        let vae = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        vae.encode(image, tiling)
+        self.inner.encode(image, tiling)
     }
 
     fn decode(&self, latent: &Tensor, tiling: Option<TilingConfig>) -> Result<Tensor> {
         self.pool.ensure_vae_on_gpu(&self.inner, &self.device)?;
-        let vae = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        vae.decode(latent, tiling)
+        self.inner.decode(latent, tiling)
     }
 
     fn decode_rgb_u8(
@@ -106,9 +106,24 @@ impl AutoEncoder for ManagedVae {
         tiling: Option<TilingConfig>,
     ) -> Result<(usize, usize, Vec<u8>)> {
         self.pool.ensure_vae_on_gpu(&self.inner, &self.device)?;
-        let vae = self.inner.read().unwrap_or_else(|e| e.into_inner());
-        vae.decode_rgb_u8(latent, tiling)
+        self.inner.decode_rgb_u8(latent, tiling)
     }
+}
+
+fn estimate_moss_lowvram_blocks(path: &Path, budget_bytes: usize) -> Option<usize> {
+    let info = inspect_safetensors(path, "diffusion_models").ok()?;
+    let meta = info.moss_meta?;
+    if meta.num_layers == 0 {
+        return Some(0);
+    }
+    let total = info.file_size_bytes as usize;
+    let non_block = (total / 10).max(256 * 1024 * 1024);
+    let per_block = total.saturating_sub(non_block) / meta.num_layers;
+    if per_block == 0 {
+        return Some(meta.num_layers);
+    }
+    let avail = budget_bytes.saturating_sub(non_block);
+    Some((avail / per_block).min(meta.num_layers))
 }
 
 impl ModelPool {
@@ -176,48 +191,39 @@ impl ModelPool {
     }
 
     fn offload_te_if_gpu(&self) {
-        if let Some((_, te)) = self.te.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            let mut guard = te.write().unwrap_or_else(|e| e.into_inner());
-            if guard.is_on_gpu() {
-                let _ = guard.move_to_device(&Device::Cpu);
-                let _ = anima_models::cuda_mempool_trim(0);
-            }
+        if let Some((_, te)) = self.te.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+            && te.is_on_gpu()
+        {
+            let _ = te.move_to_device(&Device::Cpu);
+            let _ = anima_models::cuda_mempool_trim(0);
         }
     }
 
     fn offload_vae_if_gpu(&self) {
-        if let Some((_, vae)) = self.vae.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            let mut guard = vae.write().unwrap_or_else(|e| e.into_inner());
-            if guard.is_on_gpu() {
-                let _ = guard.move_to_device(&Device::Cpu);
-                let _ = anima_models::cuda_mempool_trim(0);
-            }
+        if let Some((_, vae)) = self.vae.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+            && vae.is_on_gpu()
+        {
+            let _ = vae.move_to_device(&Device::Cpu);
+            let _ = anima_models::cuda_mempool_trim(0);
         }
     }
 
     fn offload_dit_if_gpu(&self) {
-        if let Some(entry) = self.dit.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            let mut guard = entry.model.write().unwrap_or_else(|e| e.into_inner());
-            if guard.is_on_gpu() || guard.is_streaming_offload() {
-                anima_models::clear_nvfp4_delayed_amax_cache();
-                let _ = guard.move_to_device(&Device::Cpu);
-                let _ = anima_models::cuda_mempool_trim(0);
-            }
+        if let Some(entry) = self.dit.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+            && (entry.model.is_on_gpu() || entry.model.is_streaming_offload())
+        {
+            anima_models::clear_nvfp4_delayed_amax_cache();
+            let _ = entry.model.move_to_device(&Device::Cpu);
+            let _ = anima_models::cuda_mempool_trim(0);
         }
     }
 
-    pub(super) fn ensure_te_on_gpu(
-        &self,
-        inner: &Arc<RwLock<Qwen3TextEncoder>>,
-        device: &Device,
-    ) -> Result<()> {
+    pub(super) fn ensure_te_on_gpu(&self, inner: &LoadedTe, device: &Device) -> Result<()> {
         if !device.is_cuda() {
             return Ok(());
         }
-        let (is_on_gpu, need) = {
-            let guard = inner.read().unwrap_or_else(|e| e.into_inner());
-            (guard.is_on_gpu(), guard.estimated_bytes())
-        };
+        let is_on_gpu = inner.is_on_gpu();
+        let need = inner.estimated_bytes();
         let strategy = self.vram_strategy();
         match strategy {
             VramStrategy::HighVram => {
@@ -228,7 +234,7 @@ impl ModelPool {
                     tracing::warn!(
                         free_mb = free / (1024 * 1024),
                         need_mb = need / (1024 * 1024),
-                        "HighVram OOM guard: insufficient free VRAM to move text encoder to GPU; offloading idle VAE/DiT"
+                        "HighVram OOM guard: offloading idle VAE/DiT before moving text encoder to GPU"
                     );
                     self.offload_vae_if_gpu();
                     self.offload_dit_if_gpu();
@@ -258,25 +264,18 @@ impl ModelPool {
                 }
             }
         }
-        let mut guard = inner.write().unwrap_or_else(|e| e.into_inner());
-        if !guard.is_on_gpu() {
-            guard.move_to_device(device)?;
+        if !inner.is_on_gpu() {
+            inner.move_to_device(device)?;
         }
         Ok(())
     }
 
-    pub(super) fn ensure_vae_on_gpu(
-        &self,
-        inner: &Arc<RwLock<Wan21VaeDecoder>>,
-        device: &Device,
-    ) -> Result<()> {
+    pub(super) fn ensure_vae_on_gpu(&self, inner: &LoadedVae, device: &Device) -> Result<()> {
         if !device.is_cuda() {
             return Ok(());
         }
-        let (is_on_gpu, need) = {
-            let guard = inner.read().unwrap_or_else(|e| e.into_inner());
-            (guard.is_on_gpu(), guard.estimated_bytes())
-        };
+        let is_on_gpu = inner.is_on_gpu();
+        let need = inner.estimated_bytes();
         let strategy = self.vram_strategy();
         match strategy {
             VramStrategy::HighVram => {
@@ -287,7 +286,7 @@ impl ModelPool {
                     tracing::warn!(
                         free_mb = free / (1024 * 1024),
                         need_mb = need / (1024 * 1024),
-                        "HighVram OOM guard: insufficient free VRAM to move VAE to GPU; offloading idle TE/DiT"
+                        "HighVram OOM guard: offloading idle TE/DiT before moving VAE to GPU"
                     );
                     self.offload_te_if_gpu();
                     self.offload_dit_if_gpu();
@@ -317,38 +316,28 @@ impl ModelPool {
                 }
             }
         }
-        let mut guard = inner.write().unwrap_or_else(|e| e.into_inner());
-        if !guard.is_on_gpu() {
-            guard.move_to_device(device)?;
+        if !inner.is_on_gpu() {
+            inner.move_to_device(device)?;
         }
         Ok(())
     }
 
-    pub(super) fn ensure_dit_ready(
-        &self,
-        inner: &Arc<RwLock<AnimaDiT>>,
-        device: &Device,
-    ) -> Result<()> {
+    pub(super) fn ensure_dit_ready(&self, inner: &LoadedDit, device: &Device) -> Result<()> {
         self.ensure_dit_ready_with_peak(inner, device, VRAM_HEADROOM_BYTES)
     }
 
     pub(super) fn ensure_dit_ready_with_peak(
         &self,
-        inner: &Arc<RwLock<AnimaDiT>>,
+        inner: &LoadedDit,
         device: &Device,
         peak_bytes: usize,
     ) -> Result<()> {
         if !device.is_cuda() {
             return Ok(());
         }
-        let (is_on_gpu, is_streaming, need) = {
-            let guard = inner.read().unwrap_or_else(|e| e.into_inner());
-            (
-                guard.is_on_gpu(),
-                guard.is_streaming_offload(),
-                guard.estimated_bytes(),
-            )
-        };
+        let is_on_gpu = inner.is_on_gpu();
+        let is_streaming = inner.is_streaming_offload();
+        let need = inner.estimated_bytes();
         match self.vram_strategy() {
             VramStrategy::AutoBudget => self.ensure_dit_ready_auto_budget(
                 inner,
@@ -365,9 +354,29 @@ impl ModelPool {
         }
     }
 
+    fn apply_dit_block_budget(inner: &LoadedDit, budget: usize, device: &Device) -> Result<()> {
+        match inner {
+            LoadedDit::Anima(m) => {
+                let mut guard = m.write().unwrap_or_else(|e| e.into_inner());
+                let _ = guard.configure_lowvram_budget(budget, device)?;
+            }
+            LoadedDit::Moss(m) => {
+                let mut guard = m.write().unwrap_or_else(|e| e.into_inner());
+                let per_block = guard.estimated_block_bytes().max(1);
+                let total = guard.estimated_bytes();
+                let total_blocks = guard.total_block_count();
+                let non_block = total.saturating_sub(per_block * total_blocks);
+                let keep = budget.saturating_sub(non_block) / per_block;
+                guard.load_all_blocks_to_gpu(device)?;
+                guard.offload_blocks_from(keep.min(total_blocks))?;
+            }
+        }
+        Ok(())
+    }
+
     fn ensure_dit_ready_auto_budget(
         &self,
-        inner: &Arc<RwLock<AnimaDiT>>,
+        inner: &LoadedDit,
         device: &Device,
         is_on_gpu: bool,
         is_streaming: bool,
@@ -378,58 +387,29 @@ impl ModelPool {
             if let Some(budget_free) = self.budget_free_vram_bytes()
                 && budget_free < need + peak_bytes
             {
-                tracing::info!(
-                    budget_free_mb = budget_free / (1024 * 1024),
-                    need_mb = need / (1024 * 1024),
-                    peak_mb = peak_bytes / (1024 * 1024),
-                    budget_percent = self.vram_budget_percent(),
-                    "AutoBudget: offloading idle TE/VAE before preparing DiT"
-                );
                 self.offload_te_if_gpu();
                 self.offload_vae_if_gpu();
             }
-            let mut guard = inner.write().unwrap_or_else(|e| e.into_inner());
             if let Some(budget_free) = self.budget_free_vram_bytes()
                 && budget_free < need + peak_bytes
             {
                 let block_budget = budget_free.saturating_sub(peak_bytes);
-                tracing::info!(
-                    budget_free_mb = budget_free / (1024 * 1024),
-                    need_mb = need / (1024 * 1024),
-                    peak_mb = peak_bytes / (1024 * 1024),
-                    block_budget_mb = block_budget / (1024 * 1024),
-                    budget_percent = self.vram_budget_percent(),
-                    "AutoBudget: configuring DiT streaming block budget"
-                );
-                let _ = guard.configure_lowvram_budget(block_budget, device)?;
+                Self::apply_dit_block_budget(inner, block_budget, device)?;
             } else {
-                guard.move_to_device(device)?;
+                inner.move_to_device(device)?;
             }
             return Ok(());
         }
         if let Some(budget_free) = self.budget_free_vram_bytes()
             && budget_free < peak_bytes
         {
-            tracing::info!(
-                budget_free_mb = budget_free / (1024 * 1024),
-                peak_mb = peak_bytes / (1024 * 1024),
-                budget_percent = self.vram_budget_percent(),
-                "AutoBudget: offloading idle TE/VAE to free sampling headroom"
-            );
             self.offload_te_if_gpu();
             self.offload_vae_if_gpu();
             if let Some(after_free) = self.budget_free_vram_bytes()
                 && after_free < peak_bytes
             {
                 let dit_weight_budget = need.saturating_add(after_free).saturating_sub(peak_bytes);
-                tracing::info!(
-                    after_free_mb = after_free / (1024 * 1024),
-                    peak_mb = peak_bytes / (1024 * 1024),
-                    dit_weight_budget_mb = dit_weight_budget / (1024 * 1024),
-                    "AutoBudget: reducing resident DiT blocks to satisfy VRAM budget"
-                );
-                let mut guard = inner.write().unwrap_or_else(|e| e.into_inner());
-                let _ = guard.configure_lowvram_budget(dit_weight_budget, device)?;
+                Self::apply_dit_block_budget(inner, dit_weight_budget, device)?;
             }
         }
         Ok(())
@@ -437,7 +417,7 @@ impl ModelPool {
 
     fn ensure_dit_ready_high_vram(
         &self,
-        inner: &Arc<RwLock<AnimaDiT>>,
+        inner: &LoadedDit,
         device: &Device,
         is_on_gpu: bool,
         is_streaming: bool,
@@ -447,36 +427,20 @@ impl ModelPool {
             if let Some(free) = Self::free_vram_bytes()
                 && free < need + HIGHVRAM_DIT_EMERGENCY_HEADROOM_BYTES
             {
-                tracing::warn!(
-                    free_mb = free / (1024 * 1024),
-                    need_mb = need / (1024 * 1024),
-                    "HighVram OOM guard: insufficient free VRAM for full DiT; offloading idle TE/VAE"
-                );
                 self.offload_te_if_gpu();
                 self.offload_vae_if_gpu();
             }
-            let mut guard = inner.write().unwrap_or_else(|e| e.into_inner());
             if let Some(free) = Self::free_vram_bytes()
                 && free < need + HIGHVRAM_DIT_EMERGENCY_HEADROOM_BYTES
             {
                 let budget = free.saturating_sub(HIGHVRAM_DIT_EMERGENCY_HEADROOM_BYTES);
-                tracing::warn!(
-                    free_mb = free / (1024 * 1024),
-                    need_mb = need / (1024 * 1024),
-                    budget_mb = budget / (1024 * 1024),
-                    "HighVram OOM guard: still insufficient VRAM after offloading TE/VAE; falling back to streaming offload"
-                );
-                let _ = guard.configure_lowvram_budget(budget, device)?;
+                Self::apply_dit_block_budget(inner, budget, device)?;
             } else {
-                guard.move_to_device(device)?;
+                inner.move_to_device(device)?;
             }
         } else if let Some(free) = Self::free_vram_bytes()
             && free < HIGHVRAM_DIT_EMERGENCY_HEADROOM_BYTES
         {
-            tracing::warn!(
-                free_mb = free / (1024 * 1024),
-                "HighVram OOM guard: low free VRAM before sampling; offloading idle TE/VAE"
-            );
             self.offload_te_if_gpu();
             self.offload_vae_if_gpu();
         }
@@ -485,7 +449,7 @@ impl ModelPool {
 
     fn ensure_dit_ready_standard(
         &self,
-        inner: &Arc<RwLock<AnimaDiT>>,
+        inner: &LoadedDit,
         device: &Device,
         strategy: VramStrategy,
         need: usize,
@@ -496,43 +460,42 @@ impl ModelPool {
             self.offload_te_if_gpu();
             self.offload_vae_if_gpu();
         }
-        let mut guard = inner.write().unwrap_or_else(|e| e.into_inner());
         if strategy == VramStrategy::LowVram {
             if let Some(free) = Self::free_vram_bytes() {
                 let budget = free.saturating_sub(VRAM_HEADROOM_BYTES);
-                let _ = guard.configure_lowvram_budget(budget, device)?;
+                Self::apply_dit_block_budget(inner, budget, device)?;
             }
         } else if let Some(free) = Self::free_vram_bytes()
-            && !guard.is_on_gpu()
+            && !inner.is_on_gpu()
             && strategy == VramStrategy::NormalVram
             && free < need + VRAM_HEADROOM_BYTES
         {
             let budget = free.saturating_sub(VRAM_HEADROOM_BYTES);
-            let _ = guard.configure_lowvram_budget(budget, device)?;
-        } else if !guard.is_on_gpu() || guard.is_streaming_offload() {
-            guard.move_to_device(device)?;
+            Self::apply_dit_block_budget(inner, budget, device)?;
+        } else if !inner.is_on_gpu() || inner.is_streaming_offload() {
+            inner.move_to_device(device)?;
         }
         Ok(())
     }
 
     pub fn get_or_load_te(
         &self,
-        path: &std::path::Path,
-        tok_dir: &std::path::Path,
+        path: &Path,
+        tok_dir: &Path,
         device: &Device,
         dtype: DType,
-    ) -> Result<Arc<RwLock<Qwen3TextEncoder>>> {
+    ) -> Result<LoadedTe> {
         self.get_or_load_te_with_patches(path, tok_dir, &[], device, dtype)
     }
 
     pub fn get_or_load_te_with_patches(
         &self,
-        path: &std::path::Path,
-        tok_dir: &std::path::Path,
+        path: &Path,
+        tok_dir: &Path,
         patches: &[LoraPatch],
         device: &Device,
         dtype: DType,
-    ) -> Result<Arc<RwLock<Qwen3TextEncoder>>> {
+    ) -> Result<LoadedTe> {
         let mut fp = path.to_string_lossy().into_owned();
         for p in patches {
             if p.strength_clip.abs() >= 1e-6 {
@@ -546,7 +509,7 @@ impl ModelPool {
         if let Some((cached_fp, cached)) = slot.as_ref()
             && cached_fp == &fp
         {
-            return Ok(Arc::clone(cached));
+            return Ok(cached.clone_handle());
         }
         *slot = None;
         if device.is_cuda() {
@@ -556,11 +519,6 @@ impl ModelPool {
                         && let Ok(meta) = std::fs::metadata(path)
                         && free < (meta.len() as usize) + HIGHVRAM_EMERGENCY_HEADROOM_BYTES
                     {
-                        tracing::warn!(
-                            free_mb = free / (1024 * 1024),
-                            file_mb = meta.len() / (1024 * 1024),
-                            "HighVram OOM guard: insufficient free VRAM before loading text encoder; offloading idle VAE/DiT"
-                        );
                         self.offload_vae_if_gpu();
                         self.offload_dit_if_gpu();
                         let _ = anima_models::cuda_mempool_trim(0);
@@ -571,12 +529,6 @@ impl ModelPool {
                         && let Ok(meta) = std::fs::metadata(path)
                         && budget_free < (meta.len() as usize) + AUTO_SMALL_MODEL_HEADROOM_BYTES
                     {
-                        tracing::info!(
-                            budget_free_mb = budget_free / (1024 * 1024),
-                            file_mb = meta.len() / (1024 * 1024),
-                            budget_percent = self.vram_budget_percent(),
-                            "AutoBudget: offloading idle VAE/DiT before loading text encoder"
-                        );
                         self.offload_vae_if_gpu();
                         self.offload_dit_if_gpu();
                         let _ = anima_models::cuda_mempool_trim(0);
@@ -588,24 +540,31 @@ impl ModelPool {
                 }
             }
         }
-        let te = Arc::new(RwLock::new(
-            Qwen3TextEncoder::from_safetensors_with_patches(path, tok_dir, patches, device, dtype)?,
-        ));
-        *slot = Some((fp, Arc::clone(&te)));
+        let arch = inspect_safetensors(path, "text_encoders")
+            .map(|i| i.architecture)
+            .unwrap_or(ModelArchitecture::Qwen3TextEncoder);
+        let te = if arch == ModelArchitecture::Qwen35TextEncoder {
+            let tok_opt = tok_dir.exists().then_some(tok_dir);
+            LoadedTe::Qwen35(Arc::new(RwLock::new(Qwen35TextEncoder::load(
+                path, tok_opt, device, dtype,
+            )?)))
+        } else {
+            LoadedTe::Qwen3(Arc::new(RwLock::new(
+                Qwen3TextEncoder::from_safetensors_with_patches(
+                    path, tok_dir, patches, device, dtype,
+                )?,
+            )))
+        };
+        *slot = Some((fp, te.clone_handle()));
         Ok(te)
     }
 
-    pub fn get_or_load_vae(
-        &self,
-        path: &std::path::Path,
-        device: &Device,
-        dtype: DType,
-    ) -> Result<Arc<RwLock<Wan21VaeDecoder>>> {
+    pub fn get_or_load_vae(&self, path: &Path, device: &Device, dtype: DType) -> Result<LoadedVae> {
         let mut slot = self.vae.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((cached_path, cached)) = slot.as_ref()
             && cached_path == path
         {
-            return Ok(Arc::clone(cached));
+            return Ok(cached.clone_handle());
         }
         *slot = None;
         if device.is_cuda() {
@@ -615,11 +574,6 @@ impl ModelPool {
                         && let Ok(meta) = std::fs::metadata(path)
                         && free < (meta.len() as usize) + HIGHVRAM_EMERGENCY_HEADROOM_BYTES
                     {
-                        tracing::warn!(
-                            free_mb = free / (1024 * 1024),
-                            file_mb = meta.len() / (1024 * 1024),
-                            "HighVram OOM guard: insufficient free VRAM before loading VAE; offloading idle TE/DiT"
-                        );
                         self.offload_te_if_gpu();
                         self.offload_dit_if_gpu();
                         let _ = anima_models::cuda_mempool_trim(0);
@@ -630,12 +584,6 @@ impl ModelPool {
                         && let Ok(meta) = std::fs::metadata(path)
                         && budget_free < (meta.len() as usize) + AUTO_SMALL_MODEL_HEADROOM_BYTES
                     {
-                        tracing::info!(
-                            budget_free_mb = budget_free / (1024 * 1024),
-                            file_mb = meta.len() / (1024 * 1024),
-                            budget_percent = self.vram_budget_percent(),
-                            "AutoBudget: offloading idle TE/DiT before loading VAE"
-                        );
                         self.offload_te_if_gpu();
                         self.offload_dit_if_gpu();
                         let _ = anima_models::cuda_mempool_trim(0);
@@ -647,10 +595,17 @@ impl ModelPool {
                 }
             }
         }
-        let vae = Arc::new(RwLock::new(Wan21VaeDecoder::from_safetensors(
-            path, device, dtype,
-        )?));
-        *slot = Some((path.to_path_buf(), Arc::clone(&vae)));
+        let arch = inspect_safetensors(path, "vae")
+            .map(|i| i.architecture)
+            .unwrap_or(ModelArchitecture::Wan21Vae);
+        let vae = if arch == ModelArchitecture::Flux2Vae {
+            LoadedVae::Flux2(Arc::new(RwLock::new(Flux2Vae::load(path, device, dtype)?)))
+        } else {
+            LoadedVae::Wan21(Arc::new(RwLock::new(Wan21VaeDecoder::from_safetensors(
+                path, device, dtype,
+            )?)))
+        };
+        *slot = Some((path.to_path_buf(), vae.clone_handle()));
         Ok(vae)
     }
 
@@ -661,11 +616,6 @@ impl ModelPool {
                     && let Some(len) = file_len
                     && free < len + HIGHVRAM_DIT_EMERGENCY_HEADROOM_BYTES
                 {
-                    tracing::warn!(
-                        free_mb = free / (1024 * 1024),
-                        file_mb = len / (1024 * 1024),
-                        "HighVram OOM guard: insufficient free VRAM before loading DiT; offloading idle TE/VAE"
-                    );
                     self.offload_te_if_gpu();
                     self.offload_vae_if_gpu();
                     let _ = anima_models::cuda_mempool_trim(0);
@@ -676,12 +626,6 @@ impl ModelPool {
                     && let Some(len) = file_len
                     && budget_free < len + VRAM_HEADROOM_BYTES
                 {
-                    tracing::info!(
-                        budget_free_mb = budget_free / (1024 * 1024),
-                        file_mb = len / (1024 * 1024),
-                        budget_percent = self.vram_budget_percent(),
-                        "AutoBudget: offloading idle TE/VAE before loading DiT"
-                    );
                     self.offload_te_if_gpu();
                     self.offload_vae_if_gpu();
                     let _ = anima_models::cuda_mempool_trim(0);
@@ -698,13 +642,21 @@ impl ModelPool {
     fn compute_dit_resident_blocks(
         &self,
         strategy: VramStrategy,
-        path: &std::path::Path,
+        path: &Path,
+        is_moss: bool,
         file_len: Option<usize>,
     ) -> Option<usize> {
+        let est = |budget: usize| -> Option<usize> {
+            if is_moss {
+                estimate_moss_lowvram_blocks(path, budget)
+            } else {
+                AnimaDiT::estimate_lowvram_blocks(path, budget).ok()
+            }
+        };
         match strategy {
             VramStrategy::LowVram => Self::free_vram_bytes().and_then(|free| {
                 let budget = free.saturating_sub(VRAM_HEADROOM_BYTES);
-                AnimaDiT::estimate_lowvram_blocks(path, budget).ok()
+                est(budget)
             }),
             VramStrategy::AutoBudget => {
                 let budget_free = self.budget_free_vram_bytes()?;
@@ -713,21 +665,14 @@ impl ModelPool {
                     return None;
                 }
                 let budget = budget_free.saturating_sub(VRAM_HEADROOM_BYTES);
-                tracing::info!(
-                    budget_free_mb = budget_free / (1024 * 1024),
-                    file_mb = len / (1024 * 1024),
-                    budget_mb = budget / (1024 * 1024),
-                    budget_percent = self.vram_budget_percent(),
-                    "AutoBudget: loading DiT with streaming block budget"
-                );
-                AnimaDiT::estimate_lowvram_blocks(path, budget).ok()
+                est(budget)
             }
             VramStrategy::NormalVram => {
                 let free = Self::free_vram_bytes()?;
                 let len = file_len?;
                 (free < len + VRAM_HEADROOM_BYTES)
                     .then(|| free.saturating_sub(VRAM_HEADROOM_BYTES))
-                    .and_then(|b| AnimaDiT::estimate_lowvram_blocks(path, b).ok())
+                    .and_then(est)
             }
             VramStrategy::HighVram => {
                 let free = Self::free_vram_bytes()?;
@@ -736,24 +681,18 @@ impl ModelPool {
                     return None;
                 }
                 let budget = free.saturating_sub(HIGHVRAM_DIT_EMERGENCY_HEADROOM_BYTES);
-                tracing::warn!(
-                    free_mb = free / (1024 * 1024),
-                    file_mb = len / (1024 * 1024),
-                    budget_mb = budget / (1024 * 1024),
-                    "HighVram OOM guard: still insufficient VRAM after offloading TE/VAE; enabling streaming block budget"
-                );
-                AnimaDiT::estimate_lowvram_blocks(path, budget).ok()
+                est(budget)
             }
         }
     }
 
     pub fn get_or_load_dit(
         &self,
-        path: &std::path::Path,
+        path: &Path,
         patches: &[LoraPatch],
         device: &Device,
         dtype: DType,
-    ) -> Result<Arc<RwLock<AnimaDiT>>> {
+    ) -> Result<LoadedDit> {
         let lora_paths: Vec<PathBuf> = patches.iter().map(|p| p.path.clone()).collect();
         let timestep_ranges: Vec<Option<(f32, f32)>> =
             patches.iter().map(|p| p.timestep_range).collect();
@@ -771,19 +710,19 @@ impl ModelPool {
             && entry.nonzero_mask == nonzero_mask
         {
             if patches.is_empty() {
-                return Ok(Arc::clone(&entry.model));
+                return Ok(entry.model.clone_handle());
             }
-            let updated = entry
-                .model
-                .write()
-                .unwrap_or_else(|e| e.into_inner())
-                .update_lora_strengths(&strengths)?;
-            if updated {
-                anima_models::clear_nvfp4_delayed_amax_cache();
-                return Ok(Arc::clone(&entry.model));
+            if let LoadedDit::Anima(m) = &entry.model {
+                let updated = m
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .update_lora_strengths(&strengths)?;
+                if updated {
+                    anima_models::clear_nvfp4_delayed_amax_cache();
+                    return Ok(entry.model.clone_handle());
+                }
             }
         }
-        // Drop previous DiT, clear NVFP4 delayed amax cache, and offload idle TE/VAE before loading.
         *slot = None;
         anima_models::clear_nvfp4_delayed_amax_cache();
         let strategy = self.vram_strategy();
@@ -791,23 +730,39 @@ impl ModelPool {
         if device.is_cuda() {
             self.prepare_vram_before_dit_load(strategy, file_len);
         }
+        let arch = inspect_safetensors(path, "diffusion_models")
+            .map(|i| i.architecture)
+            .unwrap_or(ModelArchitecture::AnimaDiT);
+        let is_moss = arch == ModelArchitecture::MossImageDiT;
         let resident_blocks = device
             .is_cuda()
-            .then(|| self.compute_dit_resident_blocks(strategy, path, file_len))
+            .then(|| self.compute_dit_resident_blocks(strategy, path, is_moss, file_len))
             .flatten();
-        let dit = Arc::new(RwLock::new(AnimaDiT::from_safetensors_with_options(
-            path,
-            patches,
-            device,
-            dtype,
-            resident_blocks,
-        )?));
+        let dit = if is_moss {
+            LoadedDit::Moss(Arc::new(RwLock::new(MossImageDiT::load(
+                path,
+                patches,
+                device,
+                dtype,
+                resident_blocks,
+            )?)))
+        } else {
+            LoadedDit::Anima(Arc::new(RwLock::new(
+                AnimaDiT::from_safetensors_with_options(
+                    path,
+                    patches,
+                    device,
+                    dtype,
+                    resident_blocks,
+                )?,
+            )))
+        };
         *slot = Some(CachedDitEntry {
             base_path: path.to_path_buf(),
             lora_paths,
             timestep_ranges,
             nonzero_mask,
-            model: Arc::clone(&dit),
+            model: dit.clone_handle(),
         });
         Ok(dit)
     }

@@ -1,7 +1,9 @@
 mod image_nodes;
 mod image_schemas;
+mod moss_node;
 mod nodes;
 mod pool;
+mod pool_handles;
 mod upscale_node;
 mod vram_budget;
 
@@ -476,6 +478,17 @@ pub fn build_default_registry_with_pool(
                         max: 0.6,
                         step: 0.01,
                         default: 0.0,
+                    }),
+                },
+                PortSchema {
+                    name: "slg_layer".into(),
+                    port_type: PortType::Int,
+                    optional: true,
+                    widget: Some(WidgetConfig::IntSlider {
+                        min: -1,
+                        max: 41,
+                        step: 1,
+                        default: 22,
                     }),
                 },
             ],
