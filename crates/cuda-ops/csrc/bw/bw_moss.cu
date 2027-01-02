@@ -1,18 +1,6 @@
-#include "bw_common.cuh"
+#include "bw_moss.cuh"
 
 namespace {
-
-__device__ __forceinline__ float eval_situ(float h, float g) {
-    float g_sig = 1.0f / (1.0f + expf(-g));
-    float g_cap = 4.0f * tanhf(g * 0.25f) * g_sig;
-    float h_cap = 25.0f * tanhf(h * 0.04f);
-    return g_cap * h_cap;
-}
-
-__device__ __forceinline__ int8_t f32_to_i8_rn(float v) {
-    int q = __float2int_rn(fminf(fmaxf(v, -127.0f), 127.0f));
-    return static_cast<int8_t>(q);
-}
 
 // 1. Fused Modulated RMSNorm: rms_norm(x, weight, eps) * (1 + scale) + shift
 // `scale` and `shift` may be nullptr for plain RMSNorm.
@@ -204,7 +192,7 @@ __global__ void fused_situ_bf16_kernel(const __nv_bfloat16* __restrict__ up_gate
     const __nv_bfloat16* base = up_gate + row * static_cast<size_t>(ffn_dim) * 2;
     float h = __bfloat162float(base[col]);
     float g = __bfloat162float(base[col + ffn_dim]);
-    out[idx] = __float2bfloat16(eval_situ(h, g));
+    out[idx] = __float2bfloat16(moss_eval_situ(h, g));
 }
 
 // 4. Fused MOSS residual gate: out[b, s, d] = x[b, s, d] + y[b, s, d] * gate[b, d].
@@ -258,39 +246,9 @@ __device__ __forceinline__ void load_convrot_group(const __nv_bfloat16* __restri
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         int c = col_base + j * 64;
-        float v = FuseSitu ? eval_situ(__bfloat162float(x_row[c]), __bfloat162float(x_row[c + K]))
+        float v = FuseSitu ? moss_eval_situ(__bfloat162float(x_row[c]), __bfloat162float(x_row[c + K]))
                            : __bfloat162float(x_row[c]);
         smem_row[lane + j * 64] = v;
-    }
-}
-
-__device__ __forceinline__ void fwht256_regular_inplace(float* smem_row, int lane, bool active) {
-#pragma unroll
-    for (int st = 0; st < 4; ++st) {
-        if (active) {
-            int stride = 1 << (st * 2);
-            int low = lane & (stride - 1);
-            int high = lane & ~(stride - 1);
-            int base = (high << 2) | low;
-            float a = smem_row[base];
-            float b = smem_row[base + stride];
-            float c = smem_row[base + 2 * stride];
-            float d = smem_row[base + 3 * stride];
-            float s = a + b + c + d;
-            smem_row[base] = s - 2.0f * d;
-            smem_row[base + stride] = s - 2.0f * c;
-            smem_row[base + 2 * stride] = s - 2.0f * b;
-            smem_row[base + 3 * stride] = s - 2.0f * a;
-        }
-        __syncthreads();
-    }
-}
-
-__device__ __forceinline__ void store_i8_group(int8_t* __restrict__ q_row, const float* vals, int col_base,
-                                               float inv_scale) {
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        q_row[col_base + j * 64] = f32_to_i8_rn(vals[j] * inv_scale);
     }
 }
 
@@ -320,7 +278,7 @@ __global__ void convrot256_quant_i8_rowwise_kernel(const __nv_bfloat16* __restri
             load_convrot_group<FuseSitu>(x_row, smem[sb], g * 256 + lane, lane, K);
         }
         __syncthreads();
-        fwht256_regular_inplace(smem[sb], lane, active);
+        moss_fwht256_regular_inplace(smem[sb], lane, active);
         if (active) {
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
@@ -341,7 +299,7 @@ __global__ void convrot256_quant_i8_rowwise_kernel(const __nv_bfloat16* __restri
     for (int it = 0; it < n_iters; ++it) {
         int g = it * 4 + sb;
         if (g < n_groups) {
-            store_i8_group(q_row, &vals[it * 4], g * 256 + lane, inv_scale);
+            moss_store_i8_group(q_row, &vals[it * 4], g * 256 + lane, inv_scale);
         }
     }
 }
@@ -360,7 +318,7 @@ __global__ void quant_i8_rowwise_kernel(const __nv_bfloat16* __restrict__ src, i
     for (int c = tid; c < K; c += blockDim.x) {
         float v;
         if constexpr (FuseSitu) {
-            v = eval_situ(__bfloat162float(x_row[c]), __bfloat162float(x_row[c + K]));
+            v = moss_eval_situ(__bfloat162float(x_row[c]), __bfloat162float(x_row[c + K]));
         } else {
             v = __bfloat162float(x_row[c]);
         }
@@ -377,11 +335,11 @@ __global__ void quant_i8_rowwise_kernel(const __nv_bfloat16* __restrict__ src, i
     for (int c = tid; c < K; c += blockDim.x) {
         float v;
         if constexpr (FuseSitu) {
-            v = eval_situ(__bfloat162float(x_row[c]), __bfloat162float(x_row[c + K]));
+            v = moss_eval_situ(__bfloat162float(x_row[c]), __bfloat162float(x_row[c + K]));
         } else {
             v = __bfloat162float(x_row[c]);
         }
-        q_row[c] = f32_to_i8_rn(v * inv_scale);
+        q_row[c] = moss_f32_to_i8_rn(v * inv_scale);
     }
 }
 
@@ -437,7 +395,53 @@ void destroy_cached_plan(DeviceState::CachedPlan& plan) {
     plan = DeviceState::CachedPlan{};
 }
 
-int create_int8_rowwise_plan(DeviceState& st, int M, int N, int K, DeviceState::CachedPlan& plan) {
+void autotune_int8_algo(DeviceState& st, DeviceState::CachedPlan& plan,
+                        const cublasLtMatmulHeuristicResult_t* heuristics, int returned, const void* w_i8,
+                        cudaStream_t stream) {
+    plan.algo = heuristics[0].algo;
+    if (returned <= 1) return;
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    if (cudaStreamIsCapturing(stream, &cap_status) != cudaSuccess || cap_status != cudaStreamCaptureStatusNone) {
+        return;
+    }
+    cudaEvent_t ev_start = nullptr;
+    cudaEvent_t ev_stop = nullptr;
+    if (cudaEventCreate(&ev_start) != cudaSuccess || cudaEventCreate(&ev_stop) != cudaSuccess) {
+        if (ev_start) cudaEventDestroy(ev_start);
+        if (ev_stop) cudaEventDestroy(ev_stop);
+        return;
+    }
+    int32_t alpha = 1;
+    int32_t beta = 0;
+    float best_ms = 1e30f;
+    for (int i = 0; i < returned; ++i) {
+        cublasStatus_t ws = cublasLtMatmul(st.handle, plan.op_desc, &alpha, w_i8, plan.a_desc, st.x_q, plan.b_desc,
+                                           &beta, st.y_i32, plan.c_desc, st.y_i32, plan.c_desc, &heuristics[i].algo,
+                                           st.workspace, WORKSPACE_BYTES, stream);
+        if (ws != CUBLAS_STATUS_SUCCESS) continue;
+        cudaEventRecord(ev_start, stream);
+        cublasStatus_t r1 = cublasLtMatmul(st.handle, plan.op_desc, &alpha, w_i8, plan.a_desc, st.x_q, plan.b_desc,
+                                           &beta, st.y_i32, plan.c_desc, st.y_i32, plan.c_desc, &heuristics[i].algo,
+                                           st.workspace, WORKSPACE_BYTES, stream);
+        cublasStatus_t r2 = (r1 == CUBLAS_STATUS_SUCCESS)
+                                ? cublasLtMatmul(st.handle, plan.op_desc, &alpha, w_i8, plan.a_desc, st.x_q,
+                                                 plan.b_desc, &beta, st.y_i32, plan.c_desc, st.y_i32, plan.c_desc,
+                                                 &heuristics[i].algo, st.workspace, WORKSPACE_BYTES, stream)
+                                : r1;
+        cudaEventRecord(ev_stop, stream);
+        if (r2 != CUBLAS_STATUS_SUCCESS || cudaEventSynchronize(ev_stop) != cudaSuccess) continue;
+        float ms = 0.0f;
+        if (cudaEventElapsedTime(&ms, ev_start, ev_stop) == cudaSuccess && ms < best_ms) {
+            best_ms = ms;
+            plan.algo = heuristics[i].algo;
+        }
+    }
+    cudaEventDestroy(ev_start);
+    cudaEventDestroy(ev_stop);
+}
+
+int create_int8_rowwise_plan(DeviceState& st, int M, int N, int K, const void* w_i8, cudaStream_t stream,
+                             DeviceState::CachedPlan& plan) {
     if (cublasLtMatmulDescCreate(&plan.op_desc, CUBLAS_COMPUTE_32I, CUDA_R_32I) != CUBLAS_STATUS_SUCCESS) {
         return -20;
     }
@@ -464,60 +468,26 @@ int create_int8_rowwise_plan(DeviceState& st, int M, int N, int K, DeviceState::
     }
     size_t ws_bytes = WORKSPACE_BYTES;
     cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes, sizeof(ws_bytes));
-    cublasLtMatmulHeuristicResult_t heuristics[8];
+    cublasLtMatmulHeuristicResult_t heuristics[16];
     int returned = 0;
     cublasStatus_t hstat = cublasLtMatmulAlgoGetHeuristic(st.handle, plan.op_desc, plan.a_desc, plan.b_desc,
-                                                         plan.c_desc, plan.c_desc, pref, 8, heuristics, &returned);
+                                                         plan.c_desc, plan.c_desc, pref, 16, heuristics, &returned);
     cublasLtMatmulPreferenceDestroy(pref);
     if (hstat != CUBLAS_STATUS_SUCCESS || returned == 0) {
         destroy_cached_plan(plan);
         return -24;
     }
-    plan.algo = heuristics[0].algo;
+    autotune_int8_algo(st, plan, heuristics, returned, w_i8, stream);
     return 0;
-}
-
-int launch_int32_dual_scale_epilogue(const int32_t* y_i32, const float* x_scale_f32, const float* w_scale_ptr,
-                                     void* y_bf16, int M, int N, int w_scale_len, cudaStream_t stream) {
-    size_t total = static_cast<size_t>(M) * N;
-    bool aligned = ((N & 3) == 0) && ((reinterpret_cast<uintptr_t>(y_bf16) & 7) == 0) &&
-                   (((reinterpret_cast<uintptr_t>(w_scale_ptr) & 15) == 0) || w_scale_len == 1);
-    if (aligned) {
-        size_t total_vec = total >> 2;
-        int grid = static_cast<int>((total_vec + 255) / 256);
-        int32_dual_scale_to_bf16_vec_kernel<<<grid, 256, 0, stream>>>(
-            reinterpret_cast<const int4*>(y_i32), x_scale_f32, w_scale_ptr, reinterpret_cast<uint2*>(y_bf16),
-            total_vec, N >> 2, w_scale_len);
-    } else {
-        int grid = static_cast<int>((total + 255) / 256);
-        int32_dual_scale_to_bf16_scalar_kernel<<<grid, 256, 0, stream>>>(
-            y_i32, x_scale_f32, w_scale_ptr, reinterpret_cast<__nv_bfloat16*>(y_bf16), total, N, w_scale_len);
-    }
-    return (cudaGetLastError() == cudaSuccess) ? 0 : -26;
 }
 
 int run_int8_rowwise_gemm_and_epilogue(DeviceState& st, const void* w_i8, const void* w_scale_f32, void* y_bf16, int M,
                                        int N, int K, int w_scale_len, cudaStream_t stream) {
-    DeviceState::PlanKey key(99, M, N, K, 0, 0);
-    auto it = st.plan_cache.find(key);
-    if (it == st.plan_cache.end()) {
-        DeviceState::CachedPlan plan{};
-        int rc = create_int8_rowwise_plan(st, M, N, K, plan);
-        if (rc != 0) return rc;
-        it = st.plan_cache.emplace(key, plan).first;
-    }
-    const DeviceState::CachedPlan& plan = it->second;
-    int32_t alpha = 1;
-    int32_t beta = 0;
-    cublasStatus_t st_mm =
-        cublasLtMatmul(st.handle, plan.op_desc, &alpha, w_i8, plan.a_desc, st.x_q, plan.b_desc, &beta, st.y_i32,
-                       plan.c_desc, st.y_i32, plan.c_desc, &plan.algo, st.workspace, WORKSPACE_BYTES, stream);
-    if (st_mm != CUBLAS_STATUS_SUCCESS) {
-        return -25;
-    }
-    return launch_int32_dual_scale_epilogue(st.y_i32, reinterpret_cast<const float*>(st.x_scale),
-                                            reinterpret_cast<const float*>(w_scale_f32), y_bf16, M, N, w_scale_len,
-                                            stream);
+    int rc = anima_bw_run_int8_rowwise_gemm_only(st, w_i8, M, N, K, stream);
+    if (rc != 0) return rc;
+    return anima_bw_launch_int32_dual_scale_epilogue(st.y_i32, reinterpret_cast<const float*>(st.x_scale),
+                                                     reinterpret_cast<const float*>(w_scale_f32), y_bf16, M, N,
+                                                     w_scale_len, stream);
 }
 
 template <bool FuseSitu>
@@ -553,6 +523,44 @@ int int8_convrot_linear_impl(const void* x_bf16, const void* w_i8, const void* w
 }
 
 } // namespace
+
+int anima_bw_run_int8_rowwise_gemm_only(DeviceState& st, const void* w_i8, int M, int N, int K, cudaStream_t stream) {
+    DeviceState::PlanKey key(99, M, N, K, 0, 0);
+    auto it = st.plan_cache.find(key);
+    if (it == st.plan_cache.end()) {
+        DeviceState::CachedPlan plan{};
+        int rc = create_int8_rowwise_plan(st, M, N, K, w_i8, stream, plan);
+        if (rc != 0) return rc;
+        it = st.plan_cache.emplace(key, plan).first;
+    }
+    const DeviceState::CachedPlan& plan = it->second;
+    int32_t alpha = 1;
+    int32_t beta = 0;
+    cublasStatus_t st_mm =
+        cublasLtMatmul(st.handle, plan.op_desc, &alpha, w_i8, plan.a_desc, st.x_q, plan.b_desc, &beta, st.y_i32,
+                       plan.c_desc, st.y_i32, plan.c_desc, &plan.algo, st.workspace, WORKSPACE_BYTES, stream);
+    return (st_mm == CUBLAS_STATUS_SUCCESS) ? 0 : -25;
+}
+
+int anima_bw_launch_int32_dual_scale_epilogue(const int32_t* y_i32, const float* x_scale_f32,
+                                              const float* w_scale_ptr, void* y_bf16, int M, int N, int w_scale_len,
+                                              cudaStream_t stream) {
+    size_t total = static_cast<size_t>(M) * N;
+    bool aligned = ((N & 3) == 0) && ((reinterpret_cast<uintptr_t>(y_bf16) & 7) == 0) &&
+                   (((reinterpret_cast<uintptr_t>(w_scale_ptr) & 15) == 0) || w_scale_len == 1);
+    if (aligned) {
+        size_t total_vec = total >> 2;
+        int grid = static_cast<int>((total_vec + 255) / 256);
+        int32_dual_scale_to_bf16_vec_kernel<<<grid, 256, 0, stream>>>(
+            reinterpret_cast<const int4*>(y_i32), x_scale_f32, w_scale_ptr, reinterpret_cast<uint2*>(y_bf16),
+            total_vec, N >> 2, w_scale_len);
+    } else {
+        int grid = static_cast<int>((total + 255) / 256);
+        int32_dual_scale_to_bf16_scalar_kernel<<<grid, 256, 0, stream>>>(
+            y_i32, x_scale_f32, w_scale_ptr, reinterpret_cast<__nv_bfloat16*>(y_bf16), total, N, w_scale_len);
+    }
+    return (cudaGetLastError() == cudaSuccess) ? 0 : -26;
+}
 
 extern "C" {
 

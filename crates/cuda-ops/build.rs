@@ -4,13 +4,14 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::SystemTime;
 
-const BW_SOURCES: [&str; 12] = [
+const BW_SOURCES: [&str; 13] = [
     "csrc/bw/bw_attn.cu",
     "csrc/bw/bw_common.cu",
     "csrc/bw/bw_cudnn.cu",
     "csrc/bw/bw_fbcache.cu",
     "csrc/bw/bw_fused_norm.cu",
     "csrc/bw/bw_moss.cu",
+    "csrc/bw/bw_moss_fused.cu",
     "csrc/bw/bw_mxfp8.cu",
     "csrc/bw/bw_nvfp4_adaln.cu",
     "csrc/bw/bw_nvfp4_gelu.cu",
@@ -18,7 +19,11 @@ const BW_SOURCES: [&str; 12] = [
     "csrc/bw/bw_runtime.cu",
     "csrc/bw/bw_vae.cu",
 ];
-const BW_HEADERS: [&str; 2] = ["csrc/bw/bw_common.cuh", "csrc/anima_ops_api.h"];
+const BW_HEADERS: [&str; 3] = [
+    "csrc/bw/bw_common.cuh",
+    "csrc/bw/bw_moss.cuh",
+    "csrc/anima_ops_api.h",
+];
 
 const SAGE_SOURCE: &str = "csrc/sage/sage_api_bf16.cu";
 const SAGE_HEADERS: [&str; 10] = [

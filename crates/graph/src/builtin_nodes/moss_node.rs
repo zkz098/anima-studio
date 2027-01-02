@@ -3,7 +3,7 @@ use std::str::FromStr;
 use std::sync::{Arc, RwLock};
 
 use anima_core::{ConditioningEntry, LatentTensor, ServerEvent, Value};
-use anima_models::anima::SamplerKind;
+use anima_models::anima::{FBCacheConfig, SamplerKind, TeaCacheConfig};
 use anima_models::common::{Flux2LatentFormat, SchedulerKind};
 use anima_models::moss::{MossImageDiT, MossSamplerOptions, sample_moss_flow_matching};
 use anyhow::{Result, bail};
@@ -63,6 +63,16 @@ fn parse_moss_opts(
     } else {
         None
     };
+    let fbcache_threshold = params
+        .get("fbcache_threshold")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0) as f32;
+    let fbcache = (fbcache_threshold > 0.0).then(|| FBCacheConfig::new(fbcache_threshold));
+    let teacache_threshold = params
+        .get("teacache_threshold")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0) as f32;
+    let teacache = (teacache_threshold > 0.0).then(|| TeaCacheConfig::identity(teacache_threshold));
     Ok(MossSamplerOptions {
         width: pixel_w,
         height: pixel_h,
@@ -73,6 +83,8 @@ fn parse_moss_opts(
         sampler,
         scheduler,
         slg_layer,
+        fbcache,
+        teacache,
         denoise,
         init_latent,
         noise_mask,

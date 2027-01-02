@@ -1,5 +1,7 @@
+mod cache;
 pub mod dit;
 mod dit_ops;
+mod dit_text;
 mod qwen35_attn;
 pub mod sampler;
 pub mod text_encoder;

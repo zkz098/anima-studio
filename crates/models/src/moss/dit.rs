@@ -38,11 +38,17 @@ impl MossImageConfig {
 }
 
 use super::dit_ops::{
-    EPS, cached_moss_rope, modulated_rms_norm, residual_gate, rms_norm_weight, run_moss_attention,
-    run_moss_attention_fused_qkv, situ, timestep_embedding,
+    EPS, cached_moss_rope, modulated_rms_norm, residual_gate, run_moss_attention,
+    run_moss_attention_fused_qkv, timestep_embedding,
 };
+use super::dit_text::MossTextEmbedder;
 
-fn load_dense_linear(vb: VarBuilder, in_dim: usize, out_dim: usize, bias: bool) -> Result<Linear> {
+pub(super) fn load_dense_linear(
+    vb: VarBuilder,
+    in_dim: usize,
+    out_dim: usize,
+    bias: bool,
+) -> Result<Linear> {
     let w = vb.get((out_dim, in_dim), "weight")?;
     let b = if bias {
         vb.get(out_dim, "bias").ok()
@@ -69,11 +75,11 @@ fn load_linear_layer(
     )?))
 }
 
-fn load_rms_norm(vb: VarBuilder, dim: usize) -> Result<RmsNorm> {
+pub(super) fn load_rms_norm(vb: VarBuilder, dim: usize) -> Result<RmsNorm> {
     Ok(RmsNorm::new(vb.get(dim, "weight")?, EPS))
 }
 
-fn linear_to_device(l: &mut Linear, dev: &Device) -> Result<()> {
+pub(super) fn linear_to_device(l: &mut Linear, dev: &Device) -> Result<()> {
     let w = l.weight().to_device(dev)?;
     let b = match l.bias() {
         Some(b) => Some(b.to_device(dev)?),
@@ -83,13 +89,13 @@ fn linear_to_device(l: &mut Linear, dev: &Device) -> Result<()> {
     Ok(())
 }
 
-fn rms_to_device(r: &mut RmsNorm, dev: &Device) -> Result<()> {
+pub(super) fn rms_to_device(r: &mut RmsNorm, dev: &Device) -> Result<()> {
     let w = r.weight().to_device(dev)?;
     *r = RmsNorm::new(w, EPS);
     Ok(())
 }
 
-fn lin_bytes(l: &Linear) -> usize {
+pub(super) fn lin_bytes(l: &Linear) -> usize {
     let wb = l.weight().elem_count() * l.weight().dtype().size_in_bytes();
     let bb = l
         .bias()
@@ -98,143 +104,12 @@ fn lin_bytes(l: &Linear) -> usize {
     wb + bb
 }
 
-fn rms_bytes(r: &RmsNorm) -> usize {
+pub(super) fn rms_bytes(r: &RmsNorm) -> usize {
     r.weight().elem_count() * r.weight().dtype().size_in_bytes()
 }
 
-fn apply_linear_3d(l: &Linear, x: &Tensor) -> Result<Tensor> {
+pub(super) fn apply_linear_3d(l: &Linear, x: &Tensor) -> Result<Tensor> {
     Ok(l.forward(x)?)
-}
-
-#[derive(Debug, Clone)]
-struct MossTextBlock {
-    num_heads: usize,
-    norm1: RmsNorm,
-    norm2: RmsNorm,
-    q_norm: RmsNorm,
-    k_norm: RmsNorm,
-    qkv: Linear,
-    proj: Linear,
-    ffn_gate: Linear,
-    ffn_up: Linear,
-    ffn_down: Linear,
-}
-
-impl MossTextBlock {
-    fn load(vb: VarBuilder, dim: usize, ffn_dim: usize, num_heads: usize) -> Result<Self> {
-        let head_dim = dim / num_heads;
-        Ok(Self {
-            num_heads,
-            norm1: load_rms_norm(vb.pp("norm1"), dim)?,
-            norm2: load_rms_norm(vb.pp("norm2"), dim)?,
-            q_norm: load_rms_norm(vb.pp("q_norm"), head_dim)?,
-            k_norm: load_rms_norm(vb.pp("k_norm"), head_dim)?,
-            qkv: load_dense_linear(vb.pp("qkv"), dim, 3 * dim, true)?,
-            proj: load_dense_linear(vb.pp("proj"), dim, dim, true)?,
-            ffn_gate: load_dense_linear(vb.pp("ffn_gate"), dim, ffn_dim, true)?,
-            ffn_up: load_dense_linear(vb.pp("ffn_up"), dim, ffn_dim, true)?,
-            ffn_down: load_dense_linear(vb.pp("ffn_down"), ffn_dim, dim, true)?,
-        })
-    }
-
-    fn forward(&self, x: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
-        let h = rms_norm_weight(x, self.norm1.weight(), EPS)?;
-        let qkv = apply_linear_3d(&self.qkv, &h)?;
-        let dim = h.dims()[2];
-        let q = qkv.narrow(2, 0, dim)?;
-        let k = qkv.narrow(2, dim, dim)?;
-        let v = qkv.narrow(2, 2 * dim, dim)?;
-        let attn = run_moss_attention(
-            &q,
-            &k,
-            &v,
-            &self.q_norm,
-            &self.k_norm,
-            cos,
-            sin,
-            self.num_heads,
-        )?;
-        let x = (x + apply_linear_3d(&self.proj, &attn)?)?;
-        let y = rms_norm_weight(&x, self.norm2.weight(), EPS)?;
-        let g = apply_linear_3d(&self.ffn_gate, &y)?;
-        let u = apply_linear_3d(&self.ffn_up, &y)?;
-        let act = situ(&u, &g)?;
-        Ok((x + apply_linear_3d(&self.ffn_down, &act)?)?)
-    }
-
-    fn move_to_device(&mut self, dev: &Device) -> Result<()> {
-        rms_to_device(&mut self.norm1, dev)?;
-        rms_to_device(&mut self.norm2, dev)?;
-        rms_to_device(&mut self.q_norm, dev)?;
-        rms_to_device(&mut self.k_norm, dev)?;
-        linear_to_device(&mut self.qkv, dev)?;
-        linear_to_device(&mut self.proj, dev)?;
-        linear_to_device(&mut self.ffn_gate, dev)?;
-        linear_to_device(&mut self.ffn_up, dev)?;
-        linear_to_device(&mut self.ffn_down, dev)?;
-        Ok(())
-    }
-
-    fn estimated_bytes(&self) -> usize {
-        rms_bytes(&self.norm1)
-            + rms_bytes(&self.norm2)
-            + rms_bytes(&self.q_norm)
-            + rms_bytes(&self.k_norm)
-            + lin_bytes(&self.qkv)
-            + lin_bytes(&self.proj)
-            + lin_bytes(&self.ffn_gate)
-            + lin_bytes(&self.ffn_up)
-            + lin_bytes(&self.ffn_down)
-    }
-}
-
-#[derive(Debug, Clone)]
-struct MossTextEmbedder {
-    proj: Linear,
-    blocks: Vec<MossTextBlock>,
-}
-
-impl MossTextEmbedder {
-    fn load(
-        vb: VarBuilder,
-        text_dim: usize,
-        dim: usize,
-        ffn_dim: usize,
-        num_heads: usize,
-    ) -> Result<Self> {
-        let proj = load_dense_linear(vb.pp("proj"), text_dim, dim, true)?;
-        let b0 = MossTextBlock::load(vb.pp("blocks.0"), dim, ffn_dim, num_heads)?;
-        let b1 = MossTextBlock::load(vb.pp("blocks.1"), dim, ffn_dim, num_heads)?;
-        Ok(Self {
-            proj,
-            blocks: vec![b0, b1],
-        })
-    }
-
-    fn forward(&self, context: &Tensor, cos_txt: &Tensor, sin_txt: &Tensor) -> Result<Tensor> {
-        let mut x = apply_linear_3d(&self.proj, context)?;
-        for b in &self.blocks {
-            x = b.forward(&x, cos_txt, sin_txt)?;
-        }
-        Ok(x)
-    }
-
-    fn move_to_device(&mut self, dev: &Device) -> Result<()> {
-        linear_to_device(&mut self.proj, dev)?;
-        for b in &mut self.blocks {
-            b.move_to_device(dev)?;
-        }
-        Ok(())
-    }
-
-    fn estimated_bytes(&self) -> usize {
-        lin_bytes(&self.proj)
-            + self
-                .blocks
-                .iter()
-                .map(MossTextBlock::estimated_bytes)
-                .sum::<usize>()
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -274,6 +149,13 @@ impl MossQkv {
             MossQkv::Separate { q, .. } => q.is_on_gpu(),
         }
     }
+}
+
+#[cfg(feature = "cuda")]
+fn is_moss_int8_fused_ok(k: usize, n: usize, gs: usize) -> bool {
+    k.is_multiple_of(4)
+        && n.is_multiple_of(4)
+        && (gs == 0 || (gs == 256 && k.is_multiple_of(256) && k <= 12288))
 }
 
 #[derive(Debug, Clone)]
@@ -364,15 +246,49 @@ impl MossBlock {
         })
     }
 
-    fn forward(
+    fn forward_attn_qkv(
         &self,
         x: &Tensor,
         mods: &[Tensor; 6],
         cos: &Tensor,
         sin: &Tensor,
     ) -> Result<Tensor> {
+        #[cfg(feature = "cuda")]
+        if let MossQkv::Fused(LinearLayer::Int8Rowwise {
+            weight,
+            scale,
+            convrot_groupsize,
+        }) = &self.qkv
+        {
+            let d = x.dims()[2];
+            let n = weight.dims()[0];
+            if x.device().is_cuda()
+                && x.dtype() == DType::BF16
+                && anima_cuda_ops::cuda_available()
+                && is_moss_int8_fused_ok(d, n, *convrot_groupsize)
+            {
+                let qkv = anima_cuda_ops::moss_adaln_int8_convrot_linear_bf16(
+                    x,
+                    self.norm1.weight(),
+                    &mods[1],
+                    &mods[0],
+                    weight,
+                    scale,
+                    *convrot_groupsize,
+                    EPS as f32,
+                )?;
+                return run_moss_attention_fused_qkv(
+                    &qkv,
+                    &self.q_norm,
+                    &self.k_norm,
+                    cos,
+                    sin,
+                    self.num_heads,
+                );
+            }
+        }
         let y = modulated_rms_norm(x, &self.norm1, &mods[1], &mods[0])?;
-        let attn_out = match &self.qkv {
+        match &self.qkv {
             MossQkv::Fused(l) => {
                 let qkv = l.forward(&y)?;
                 run_moss_attention_fused_qkv(
@@ -382,7 +298,7 @@ impl MossBlock {
                     cos,
                     sin,
                     self.num_heads,
-                )?
+                )
             }
             MossQkv::Separate { q, k, v } => {
                 let (q, k, v) = (q.forward(&y)?, k.forward(&y)?, v.forward(&y)?);
@@ -395,16 +311,95 @@ impl MossBlock {
                     cos,
                     sin,
                     self.num_heads,
-                )?
+                )
             }
-        };
-        let o_out = self.o.forward(&attn_out)?;
-        let x = residual_gate(x, &o_out, &mods[2])?;
+        }
+    }
 
-        let y2 = modulated_rms_norm(&x, &self.norm2, &mods[4], &mods[3])?;
+    fn forward_o_res_gate(&self, attn_out: &Tensor, x: &Tensor, gate: &Tensor) -> Result<Tensor> {
+        #[cfg(feature = "cuda")]
+        if let LinearLayer::Int8Rowwise {
+            weight,
+            scale,
+            convrot_groupsize,
+        } = &self.o
+        {
+            let k = attn_out.dims()[2];
+            let n = weight.dims()[0];
+            if x.device().is_cuda()
+                && x.dtype() == DType::BF16
+                && anima_cuda_ops::cuda_available()
+                && is_moss_int8_fused_ok(k, n, *convrot_groupsize)
+            {
+                return Ok(anima_cuda_ops::moss_int8_convrot_linear_res_gate_bf16(
+                    attn_out,
+                    x,
+                    gate,
+                    weight,
+                    scale,
+                    *convrot_groupsize,
+                )?);
+            }
+        }
+        let o_out = self.o.forward(attn_out)?;
+        residual_gate(x, &o_out, gate)
+    }
+
+    fn forward_ffn_res_gate(&self, x: &Tensor, mods: &[Tensor; 6]) -> Result<Tensor> {
+        #[cfg(feature = "cuda")]
+        if let (
+            LinearLayer::Int8Rowwise {
+                weight: w_up,
+                scale: s_up,
+                convrot_groupsize: gs_up,
+            },
+            LinearLayer::Int8Rowwise {
+                weight: w_dn,
+                scale: s_dn,
+                convrot_groupsize: gs_dn,
+            },
+        ) = (&self.ffn_up_gate, &self.ffn_down)
+        {
+            let d = x.dims()[2];
+            let ffn_dim = w_dn.dims()[1];
+            if x.device().is_cuda()
+                && x.dtype() == DType::BF16
+                && anima_cuda_ops::cuda_available()
+                && is_moss_int8_fused_ok(d, w_up.dims()[0], *gs_up)
+                && is_moss_int8_fused_ok(ffn_dim, w_dn.dims()[0], *gs_dn)
+            {
+                return Ok(anima_cuda_ops::moss_ffn_int8_res_gate_bf16(
+                    x,
+                    self.norm2.weight(),
+                    &mods[4],
+                    &mods[3],
+                    &mods[5],
+                    w_up,
+                    s_up,
+                    *gs_up,
+                    w_dn,
+                    s_dn,
+                    *gs_dn,
+                    EPS as f32,
+                )?);
+            }
+        }
+        let y2 = modulated_rms_norm(x, &self.norm2, &mods[4], &mods[3])?;
         let ug = self.ffn_up_gate.forward(&y2)?;
         let ffn_out = self.ffn_down.forward_after_situ(&ug)?;
-        residual_gate(&x, &ffn_out, &mods[5])
+        residual_gate(x, &ffn_out, &mods[5])
+    }
+
+    fn forward(
+        &self,
+        x: &Tensor,
+        mods: &[Tensor; 6],
+        cos: &Tensor,
+        sin: &Tensor,
+    ) -> Result<Tensor> {
+        let attn_out = self.forward_attn_qkv(x, mods, cos, sin)?;
+        let x = self.forward_o_res_gate(&attn_out, x, &mods[2])?;
+        self.forward_ffn_res_gate(&x, mods)
     }
 
     fn move_to_device(&mut self, dev: &Device) -> Result<()> {
@@ -587,18 +582,12 @@ impl MossImageDiT {
         Ok(())
     }
 
-    /// Forward pass matching `MOSSImage._forward(x, timestep, context)`:
-    /// - `x`: `[B, 128, H, W]`
-    /// - `timestep`: `[B]` (flow sigma in `[0, 1]`; multiplied by 1000 inside `timestep_embedding`)
-    /// - `context`: `[B, text_len, text_dim]`
-    /// - `skip_layers`: optional layer indices to skip (e.g. `&[22]` for SLG)
-    pub fn forward_image(
+    pub(crate) fn prepare_forward(
         &self,
         x: &Tensor,
         timestep: &Tensor,
         context: &Tensor,
-        skip_layers: &[usize],
-    ) -> Result<Tensor> {
+    ) -> Result<MossPreparedForward> {
         let (b, c, h, w) = x.dims4()?;
         let img_len = h * w;
         let text_len = context.dims()[1];
@@ -633,31 +622,110 @@ impl MossImageDiT {
             .contiguous()?;
         let img_tok = apply_linear_3d(&self.video_embedder, &img_seq)?;
         let txt_tok = self.text_embedder.forward(&ctx_in, &cos_txt, &sin_txt)?;
-        let mut hidden = Tensor::cat(&[&img_tok, &txt_tok], 1)?;
+        let h_in = Tensor::cat(&[&img_tok, &txt_tok], 1)?;
 
+        Ok(MossPreparedForward {
+            h_in,
+            mods,
+            head_shift,
+            head_scale,
+            cos,
+            sin,
+            b,
+            c,
+            h,
+            w,
+            img_len,
+        })
+    }
+
+    pub(crate) fn teacache_probe(&self, prep: &MossPreparedForward) -> Result<Tensor> {
+        let Some(first) = self.layers.first() else {
+            return Ok(prep.h_in.clone());
+        };
+        if !first.is_on_gpu() && self.compute_device.is_cuda() {
+            let mut norm_w = first.norm1.clone();
+            rms_to_device(&mut norm_w, &self.compute_device)?;
+            return modulated_rms_norm(&prep.h_in, &norm_w, &prep.mods[1], &prep.mods[0]);
+        }
+        modulated_rms_norm(&prep.h_in, &first.norm1, &prep.mods[1], &prep.mods[0])
+    }
+
+    pub(crate) fn run_block_range(
+        &self,
+        h_start: &Tensor,
+        prep: &MossPreparedForward,
+        range: std::ops::Range<usize>,
+        skip_layers: &[usize],
+    ) -> Result<Tensor> {
+        let mut hidden = h_start.clone();
+        let end = range.end.min(self.layers.len());
         let needs_stream = !self.all_blocks_on_gpu() && self.compute_device.is_cuda();
-        for (i, layer) in self.layers.iter().enumerate() {
+        for i in range.start..end {
             if skip_layers.contains(&i) {
                 continue;
             }
+            let layer = &self.layers[i];
             if needs_stream && !layer.is_on_gpu() {
                 let mut temp = layer.clone();
                 temp.move_to_device(&self.compute_device)?;
-                hidden = temp.forward(&hidden, &mods, &cos, &sin)?;
+                hidden = temp.forward(&hidden, &prep.mods, &prep.cos, &prep.sin)?;
             } else {
-                hidden = layer.forward(&hidden, &mods, &cos, &sin)?;
+                hidden = layer.forward(&hidden, &prep.mods, &prep.cos, &prep.sin)?;
             }
         }
+        Ok(hidden)
+    }
 
-        let img_out = hidden.narrow(1, 0, img_len)?;
-        let normed =
-            modulated_rms_norm(&img_out, &self.final_norm_video, &head_scale, &head_shift)?;
+    pub(crate) fn finish_forward(
+        &self,
+        h_last: &Tensor,
+        prep: &MossPreparedForward,
+    ) -> Result<Tensor> {
+        let img_out = h_last.narrow(1, 0, prep.img_len)?;
+        let normed = modulated_rms_norm(
+            &img_out,
+            &self.final_norm_video,
+            &prep.head_scale,
+            &prep.head_shift,
+        )?;
         let out_seq = apply_linear_3d(&self.final_linear_video, &normed)?;
         Ok(out_seq
             .permute([0, 2, 1])?
             .contiguous()?
-            .reshape((b, c, h, w))?)
+            .reshape((prep.b, prep.c, prep.h, prep.w))?)
     }
+
+    /// Forward pass matching `MOSSImage._forward(x, timestep, context)`:
+    /// - `x`: `[B, 128, H, W]`
+    /// - `timestep`: `[B]` (flow sigma in `[0, 1]`; multiplied by 1000 inside `timestep_embedding`)
+    /// - `context`: `[B, text_len, text_dim]`
+    /// - `skip_layers`: optional layer indices to skip (e.g. `&[22]` for SLG)
+    pub fn forward_image(
+        &self,
+        x: &Tensor,
+        timestep: &Tensor,
+        context: &Tensor,
+        skip_layers: &[usize],
+    ) -> Result<Tensor> {
+        let prep = self.prepare_forward(x, timestep, context)?;
+        let h_last = self.run_block_range(&prep.h_in, &prep, 0..self.layers.len(), skip_layers)?;
+        self.finish_forward(&h_last, &prep)
+    }
+}
+
+pub(crate) struct MossPreparedForward {
+    pub(crate) h_in: Tensor,
+    mods: [Tensor; 6],
+    head_shift: Tensor,
+    head_scale: Tensor,
+    cos: Tensor,
+    sin: Tensor,
+    b: usize,
+    c: usize,
+    h: usize,
+    w: usize,
+    img_len: usize,
 }
 
 impl Offloadable for MossImageDiT {

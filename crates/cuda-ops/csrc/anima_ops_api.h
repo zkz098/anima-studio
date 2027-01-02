@@ -230,6 +230,22 @@ int anima_situ_int8_convrot_linear_bf16(const void* up_gate_bf16, const void* w_
                                         void* y_bf16, int M, int N, int K, int w_scale_len, int convrot_groupsize,
                                         void* stream_ptr);
 
+/* bw_moss_fused.cu */
+int anima_moss_adaln_int8_convrot_linear_bf16(const void* x_bf16, const void* norm_w_bf16, const void* scale_bf16,
+                                              const void* shift_bf16, const void* w_i8, const void* w_scale_f32,
+                                              void* y_bf16, int B, int S, int D, int N, int w_scale_len,
+                                              int convrot_groupsize, float eps, void* stream_ptr);
+int anima_moss_int8_convrot_linear_res_gate_bf16(const void* x_in_bf16, const void* res_bf16, const void* gate_bf16,
+                                                 const void* w_i8, const void* w_scale_f32, void* out_bf16, int B,
+                                                 int S, int K, int N, int w_scale_len, int convrot_groupsize,
+                                                 void* stream_ptr);
+int anima_moss_ffn_int8_res_gate_bf16(const void* x_bf16, const void* norm_w_bf16, const void* scale_bf16,
+                                      const void* shift_bf16, const void* gate_bf16, const void* w_up_i8,
+                                      const void* w_up_scale_f32, int w_up_scale_len, int up_convrot_groupsize,
+                                      const void* w_down_i8, const void* w_down_scale_f32, int w_down_scale_len,
+                                      int down_convrot_groupsize, void* out_bf16, int B, int S, int D, int ffn_dim,
+                                      float eps, void* stream_ptr);
+
 #ifdef __cplusplus
 }
 #endif

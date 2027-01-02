@@ -6,10 +6,12 @@ use rand::rngs::StdRng;
 use rand_distr::{Distribution, StandardNormal};
 
 use crate::anima::sampler::{
-    MaskedBlend, SamplerKind, integrate_flow_matching_masked, integrate_flow_matching_with_seed,
+    FBCacheConfig, MaskedBlend, SamplerKind, TeaCacheConfig, integrate_flow_matching_masked,
+    integrate_flow_matching_with_seed,
 };
 use crate::common::{FlowMatchingSchedule, SchedulerKind};
 use crate::moss::MossImageDiT;
+use crate::moss::cache::MossStepCache;
 
 /// Options controlling MOSS-Image flow-matching sampling.
 #[derive(Debug, Clone)]
@@ -24,6 +26,10 @@ pub struct MossSamplerOptions {
     pub scheduler: SchedulerKind,
     /// Optional Skip Layer Guidance layer index (e.g. `Some(22)` on the negative branch).
     pub slg_layer: Option<usize>,
+    /// Optional First-Block Cache configuration (`None` disables caching).
+    pub fbcache: Option<FBCacheConfig>,
+    /// Optional TeaCache configuration (takes precedence over `fbcache`).
+    pub teacache: Option<TeaCacheConfig>,
     /// Denoising strength in `[0.0, 1.0]`.
     pub denoise: f32,
     /// Optional clean initial latent `[1, 128, H/16, W/16]`.
@@ -44,6 +50,8 @@ impl Default for MossSamplerOptions {
             sampler: SamplerKind::Euler,
             scheduler: SchedulerKind::Simple,
             slg_layer: Some(22),
+            fbcache: None,
+            teacache: None,
             denoise: 1.0,
             init_latent: None,
             noise_mask: None,
@@ -129,15 +137,27 @@ where
         .map(|n| n.embeds.to_device(device)?.to_dtype(dtype))
         .transpose()?;
     let slg_vec: Vec<usize> = opts.slg_layer.into_iter().collect();
+    let total_steps = sigmas.len().saturating_sub(1);
+    let mut step_cache = MossStepCache::new(opts.fbcache, opts.teacache);
 
-    let mut eval_v = |x_cur: &Tensor, sigma_val: f32, _step_idx: usize| -> Result<Tensor> {
+    let mut eval_v = |x_cur: &Tensor, sigma_val: f32, step_idx: usize| -> Result<Tensor> {
         let t = Tensor::from_slice(&[sigma_val], (1,), device)?.to_dtype(dtype)?;
         let x_m = x_cur.to_dtype(dtype)?;
-        let v_pos = dit.forward_image(&x_m, &t, &pos_ctx, &[])?;
+        let v_pos =
+            step_cache.eval_branch(true, dit, &x_m, &t, &pos_ctx, &[], step_idx, total_steps)?;
         if let Some(neg_c) = &neg_ctx
             && (opts.cfg - 1.0).abs() > 1e-4
         {
-            let v_neg = dit.forward_image(&x_m, &t, neg_c, &slg_vec)?;
+            let v_neg = step_cache.eval_branch(
+                false,
+                dit,
+                &x_m,
+                &t,
+                neg_c,
+                &slg_vec,
+                step_idx,
+                total_steps,
+            )?;
             let diff = (&v_pos - &v_neg)?;
             let guided = (&v_neg + (diff * (opts.cfg as f64))?)?;
             return Ok(guided.to_dtype(DType::F32)?);
@@ -145,7 +165,7 @@ where
         Ok(v_pos.to_dtype(DType::F32)?)
     };
 
-    if let Some(blend) = masked_blend.as_ref() {
+    let result = if let Some(blend) = masked_blend.as_ref() {
         integrate_flow_matching_masked(
             x_init.to_dtype(DType::F32)?,
             &sigmas,
@@ -164,5 +184,14 @@ where
             &mut eval_v,
             |step, total, ips, x_cur| on_step(step, total, ips, x_cur),
         )
+    };
+    if let Some((hits, total_evals)) = step_cache.summary()
+        && hits > 0
+    {
+        #[cfg(feature = "cuda")]
+        tracing::info!("MOSS step cache hits: {hits}/{total_evals}");
+        #[cfg(not(feature = "cuda"))]
+        let _ = (hits, total_evals);
     }
+    result
 }

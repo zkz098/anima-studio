@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anima_core::{AutoEncoder, ConditioningEntry, ParsedPrompt, TextEncoder};
-use anima_models::anima::SamplerKind;
+use anima_models::anima::{FBCacheConfig, SamplerKind, TeaCacheConfig};
 use anima_models::common::{SchedulerKind, view_to_tensor};
 use anima_models::moss::{
     Flux2Vae, MossImageDiT, MossSamplerOptions, Qwen35Config, Qwen35TextEncoder,
@@ -363,6 +363,15 @@ fn main() -> Result<()> {
     let dit = MossImageDiT::load(&dit_path, &[], &device, dtype, None)?;
     println!("Loaded MOSS DiT in {:.2}s", t0.elapsed().as_secs_f32());
 
+    let fbcache = parse_arg(&args, "--fbcache")
+        .and_then(|s| s.parse::<f32>().ok())
+        .filter(|&v| v > 0.0)
+        .map(FBCacheConfig::new);
+    let teacache = parse_arg(&args, "--teacache")
+        .and_then(|s| s.parse::<f32>().ok())
+        .filter(|&v| v > 0.0)
+        .map(TeaCacheConfig::identity);
+
     let opts = MossSamplerOptions {
         width,
         height,
@@ -373,6 +382,8 @@ fn main() -> Result<()> {
         sampler: SamplerKind::Euler,
         scheduler: SchedulerKind::Simple,
         slg_layer: Some(22),
+        fbcache,
+        teacache,
         denoise: 1.0,
         init_latent: None,
         noise_mask: None,

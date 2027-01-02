@@ -117,3 +117,126 @@ pub fn situ_int8_convrot_linear_bf16(
         candle_core::bail!("anima-cuda-ops compiled without `cuda` feature")
     }
 }
+
+/// Fused Modulated RMSNorm + ConvRot-256 + INT8 quant + `cublasLt` INT8 GEMM + dual-scale BF16.
+#[allow(clippy::too_many_arguments)]
+pub fn moss_adaln_int8_convrot_linear_bf16(
+    x: &Tensor,
+    norm_w: &Tensor,
+    scale: &Tensor,
+    shift: &Tensor,
+    w_u8: &Tensor,
+    w_scale: &Tensor,
+    convrot_groupsize: usize,
+    eps: f32,
+) -> Result<Tensor> {
+    #[cfg(feature = "cuda")]
+    {
+        crate::cuda_impl::moss_adaln_int8_convrot_linear_bf16(
+            x,
+            norm_w,
+            scale,
+            shift,
+            w_u8,
+            w_scale,
+            convrot_groupsize,
+            eps,
+        )
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (
+            x,
+            norm_w,
+            scale,
+            shift,
+            w_u8,
+            w_scale,
+            convrot_groupsize,
+            eps,
+        );
+        candle_core::bail!("anima-cuda-ops compiled without `cuda` feature")
+    }
+}
+
+/// Fused ConvRot-256 + INT8 quant + `cublasLt` INT8 GEMM + dual-scale + residual gate add.
+#[allow(clippy::too_many_arguments)]
+pub fn moss_int8_convrot_linear_res_gate_bf16(
+    x_in: &Tensor,
+    res: &Tensor,
+    gate: &Tensor,
+    w_u8: &Tensor,
+    w_scale: &Tensor,
+    convrot_groupsize: usize,
+) -> Result<Tensor> {
+    #[cfg(feature = "cuda")]
+    {
+        crate::cuda_impl::moss_int8_convrot_linear_res_gate_bf16(
+            x_in,
+            res,
+            gate,
+            w_u8,
+            w_scale,
+            convrot_groupsize,
+        )
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (x_in, res, gate, w_u8, w_scale, convrot_groupsize);
+        candle_core::bail!("anima-cuda-ops compiled without `cuda` feature")
+    }
+}
+
+/// Full fused MOSS FFN super-op:
+/// `norm2 -> ConvRot -> INT8 -> ffn_up_gate(INT32) -> SiTU -> ConvRot -> INT8 -> ffn_down(INT32) -> res_gate`.
+#[allow(clippy::too_many_arguments)]
+pub fn moss_ffn_int8_res_gate_bf16(
+    x: &Tensor,
+    norm_w: &Tensor,
+    scale: &Tensor,
+    shift: &Tensor,
+    gate: &Tensor,
+    w_up_u8: &Tensor,
+    w_up_scale: &Tensor,
+    up_convrot_groupsize: usize,
+    w_down_u8: &Tensor,
+    w_down_scale: &Tensor,
+    down_convrot_groupsize: usize,
+    eps: f32,
+) -> Result<Tensor> {
+    #[cfg(feature = "cuda")]
+    {
+        crate::cuda_impl::moss_ffn_int8_res_gate_bf16(
+            x,
+            norm_w,
+            scale,
+            shift,
+            gate,
+            w_up_u8,
+            w_up_scale,
+            up_convrot_groupsize,
+            w_down_u8,
+            w_down_scale,
+            down_convrot_groupsize,
+            eps,
+        )
+    }
+    #[cfg(not(feature = "cuda"))]
+    {
+        let _ = (
+            x,
+            norm_w,
+            scale,
+            shift,
+            gate,
+            w_up_u8,
+            w_up_scale,
+            up_convrot_groupsize,
+            w_down_u8,
+            w_down_scale,
+            down_convrot_groupsize,
+            eps,
+        );
+        candle_core::bail!("anima-cuda-ops compiled without `cuda` feature")
+    }
+}
