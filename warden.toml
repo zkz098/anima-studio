@@ -8,10 +8,11 @@ roots = [
     "crates/models/src",
     "crates/graph/src",
     "crates/desktop/src",
+    "crates/launcher/src",
 ]
 
 [dag.workspace]
-forbid_deps = ["anima-desktop"]
+forbid_deps = ["anima-desktop", "anima-launcher"]
 
 [[dag.workspace.layers]]
 name = "foundation"
@@ -37,6 +38,11 @@ allow = ["foundation", "weights", "models"]
 name = "desktop"
 crates = ["anima-desktop"]
 allow = ["foundation", "weights", "models", "graph"]
+
+[[dag.workspace.layers]]
+name = "launcher"
+crates = ["anima-launcher"]
+allow = []
 
 [file_length]
 max_lines = 800

@@ -1,19 +1,26 @@
 # Packaging & Self-Update Guide
 
-Anima Studio uses **Inno Setup 6** to package the Windows CUDA desktop application and **sigilup** (hybrid `Ed25519 + ML-DSA-65`) to sign releases and verify self-updates hosted on **GitHub Releases**.
+Anima Studio uses **Inno Setup 6** to package a slim Windows desktop installer (no bundled CUDA DLLs) and **sigilup** (hybrid `Ed25519 + ML-DSA-65`) to sign releases and verify self-updates hosted on **GitHub Releases**.
 
-On Windows, updates use **silent Inno Setup upgrades**: `anima-desktop` downloads and cryptographically verifies the signed installer, then launches it silently with `/SP- /VERYSILENT /SUPPRESSMSGBOXES /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS` and exits so Inno Setup updates the binaries, runtime files, shortcuts, and Add/Remove Programs version cleanly.
+On Windows, updates use **silent Inno Setup upgrades**: `anima-desktop` downloads and cryptographically verifies the signed installer, then launches it silently with `/SP- /VERYSILENT /SUPPRESSMSGBOXES /CLOSEAPPLICATIONS /RESTARTAPPLICATIONS` and exits so Inno Setup updates the binaries, manifest, shortcuts, and Add/Remove Programs version cleanly.
 
-Two Windows installer variants are published from a single compiled `anima-desktop.exe` binary and share the same `latest.hsig.json` manifest via `sigilup` channels:
+## Slim Installer & On-Demand CUDA Runtime (Option 1 + Option 2A)
 
-| Variant | Installer filename | `sigilup` asset key | Runtime requirement |
-| --- | --- | --- | --- |
-| Bundled CUDA (default) | `AnimaStudio-<version>-windows-x86_64-setup.exe` | `windows-x86_64` | Self-contained CUDA runtime DLLs |
-| No CUDA DLLs (`nocuda`) | `AnimaStudio-<version>-windows-x86_64-nocuda-setup.exe` | `windows-x86_64-nocuda` | Matching system CUDA Toolkit installed with its `bin` directory on `PATH` |
+Releases publish one slim installer plus one versioned CUDA runtime archive:
 
-The `nocuda` installer writes `{app}\install-channel.txt` containing `nocuda`. At update time, `anima-desktop` reads that file from the executable's directory and requests the `nocuda` channel from `sigilup` so users stay on the same installer variant. Missing `install-channel.txt` (including upgrades from older releases) defaults to the bundled CUDA variant (`windows-x86_64`). Switching between variants removes the opposite variant's artifacts (`[InstallDelete]`).
+| Artifact | Purpose |
+| --- | --- |
+| `AnimaStudio-<version>-windows-x86_64-setup.exe` | Slim installer containing `anima-studio.exe` (launcher), `anima-desktop.exe`, and `cuda-runtime.json` |
+| `AnimaStudio-cuda-runtime-<cuda_version>-windows-x86_64.zip` | Redistributable CUDA runtime DLL archive downloaded once on demand |
 
-User model weights in `%LOCALAPPDATA%\anima-studio\models` (or `ANIMA_MODELS_DIR`) are kept outside the install directory and are never touched during upgrades or uninstallation.
+Two complementary layers ensure the matching CUDA DLLs are available without bundling hundreds of MB into every update:
+
+1. **Install-time check & download (Inno Setup `[Code]`)**: During interactive installation, Setup checks `%LOCALAPPDATA%\anima-studio\cuda-runtime\<cuda_version>`, `CUDA_PATH`/`CUDA_HOME`, the standard CUDA Toolkit install path, and `PATH` for the exact required DLL filenames. If missing, it downloads the runtime zip from GitHub Releases, verifies its SHA-256 checksum, and extracts it to `%LOCALAPPDATA%\anima-studio\cuda-runtime\<cuda_version>`.
+2. **Runtime launcher self-healing (`anima-studio.exe` / `crates/launcher`)**: Shortcuts launch `anima-studio.exe` (a tiny pure-Rust binary with no CUDA link dependencies). It reads `cuda-runtime.json`, checks the same locations in priority order, downloads + SHA-256-verifies + extracts the runtime zip on demand if missing, prepends the resolved DLL directory to the child process `PATH`, and launches `anima-desktop.exe`.
+
+For backward compatibility with older installs, `latest.hsig.json` publishes both `windows-x86_64` and `windows-x86_64-nocuda` asset keys pointing to the unified slim installer, and `[InstallDelete]` removes legacy bundled CUDA DLLs and `install-channel.txt` from `{app}`.
+
+User model weights in `%LOCALAPPDATA%\anima-studio\models` (or `ANIMA_MODELS_DIR`) and downloaded CUDA runtime DLLs in `%LOCALAPPDATA%\anima-studio\cuda-runtime\<cuda_version>` live outside `{app}` and are preserved across upgrades and uninstallation.
 
 ## 1. One-Time Key Generation
 
@@ -66,42 +73,35 @@ git push origin v0.2.0
 ```
 
 `.github/workflows/release.yml` will:
-1. Download and cache the official `MiSansVF.ttf` font (from Xiaomi's `MiSans.zip`) and embed it directly into `anima-desktop.exe` via `ANIMA_MISANS_FONT` (so both installer variants ship with MiSans VF by default).
-2. Build `anima-desktop.exe` with CUDA on `windows-latest`.
-3. Stage both variants via `packaging/scripts/stage-windows-cuda.ps1` (bundled CUDA DLLs in `dist/stage`, and `-SkipCudaDlls` in `dist/stage-nocuda`).
-4. Compile `packaging/inno/anima-studio.iss` twice with Inno Setup (`ISCC.exe`) for both installers.
-5. Sign both installers (`<installer>.hsig`) and generate `latest.hsig.json` containing `windows-x86_64` and `windows-x86_64-nocuda` assets with `sigilup`.
-6. Run `sigilup guard` against `packaging/sigilup-pins.json` for the manifest and both installers.
-7. Publish both installers, their `.hsig` signatures, and `latest.hsig.json` to GitHub Releases.
-
-You can also trigger the workflow manually with `workflow_dispatch` and specify `tag`, `cuda_version`, `cuda_arch`, `renderer`, and `security_epoch`.
+1. Download and cache the official `MiSansVF.ttf` font (from Xiaomi's `MiSans.zip`) and embed it directly into `anima-desktop.exe` via `ANIMA_MISANS_FONT`.
+2. Build `anima-desktop.exe` with CUDA and `anima-studio.exe` (`anima-launcher`) on `windows-latest`.
+3. Run `packaging/scripts/stage-windows-cuda.ps1` to stage `anima-studio.exe`, `anima-desktop.exe`, and `cuda-runtime.json`, and produce `AnimaStudio-cuda-runtime-<cuda_version>-windows-x86_64.zip` + `dist/cuda-runtime-meta.json`.
+4. Compile `packaging/inno/anima-studio.iss` with Inno Setup (`ISCC.exe`), embedding the CUDA runtime URL, SHA-256, and required DLL list.
+5. Sign the installer and runtime archive (`.hsig`) and generate `latest.hsig.json` containing both `windows-x86_64` and `windows-x86_64-nocuda` pointing to the slim installer.
+6. Run `sigilup guard` against `packaging/sigilup-pins.json` for the manifest and installer.
+7. Publish the slim installer, CUDA runtime zip, their `.hsig` signatures, and `latest.hsig.json` to GitHub Releases.
 
 ## 5. Local Inno Setup Test (Windows)
 
 ```powershell
 cargo build --release -p anima-desktop --features cuda
-# Bundled CUDA installer
+cargo build --release -p anima-launcher
+
 .\packaging\scripts\stage-windows-cuda.ps1 `
   -BinaryPath target\release\anima-desktop.exe `
+  -LauncherBinaryPath target\release\anima-studio.exe `
   -CudaRoot "C:\Program Files\NVIDIA GPU Computing Toolkit\CUDA\v13.5" `
-  -StageDir dist\stage
+  -CudaVersion "13.5.1" `
+  -StageDir dist\stage `
+  -RuntimeZipOut dist\AnimaStudio-cuda-runtime-13.5.1-windows-x86_64.zip `
+  -MetaOut dist\cuda-runtime-meta.json
+
+$meta = Get-Content dist\cuda-runtime-meta.json -Raw | ConvertFrom-Json
 & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" `
   /DAppVersion=0.1.0 `
   /DSourceDir="$((Resolve-Path dist\stage).Path)" `
   /DOutputDir="$((Resolve-Path dist).Path)" `
-  /DInstallChannel= `
-  packaging\inno\anima-studio.iss
-
-# No-CUDA-DLL installer (requires matching system CUDA Toolkit on PATH)
-.\packaging\scripts\stage-windows-cuda.ps1 `
-  -BinaryPath target\release\anima-desktop.exe `
-  -StageDir dist\stage-nocuda `
-  -SkipCudaDlls
-& "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" `
-  /DAppVersion=0.1.0 `
-  /DSourceDir="$((Resolve-Path dist\stage-nocuda).Path)" `
-  /DOutputDir="$((Resolve-Path dist).Path)" `
-  /DOutputBaseFilename=AnimaStudio-0.1.0-windows-x86_64-nocuda-setup `
-  /DInstallChannel=nocuda `
+  /DCudaVersion="$($meta.cuda_version)" `
+  /DCudaRequiredDlls="$($meta.required_dlls_semicolon)" `
   packaging\inno\anima-studio.iss
 ```
