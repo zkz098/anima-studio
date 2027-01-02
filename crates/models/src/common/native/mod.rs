@@ -1,6 +1,7 @@
 pub mod embed;
 pub mod linear;
 pub mod qwen3;
+pub mod sampler;
 pub mod vae;
 pub mod vae_nhwc;
 
@@ -12,6 +13,10 @@ use anyhow::{Result, anyhow};
 pub use self::embed::{native_embed_nd_rope, native_timestep_embedding};
 pub use self::linear::NativeLinearLayer;
 pub use self::qwen3::{NativeQwen3Attn, NativeQwen3Backbone, NativeQwen3Block};
+pub use self::sampler::{
+    NativeMaskedBlend, NativeSamplerKind, NativeSamplerOptions, native_cfg_blend,
+    native_integrate_flow_matching, native_seeded_latent, prepare_native_flow_init,
+};
 pub use self::vae::{
     NativeFlux1VaeDecoder, NativeVaeAttnBlock, NativeVaeMidBlock, NativeVaeResnetBlock,
     NativeVaeUpStage,

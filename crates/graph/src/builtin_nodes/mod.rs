@@ -2,6 +2,8 @@ mod flux3_node;
 mod image_nodes;
 mod image_schemas;
 mod moss_node;
+#[cfg(feature = "cuda")]
+pub mod native_nodes;
 mod nodes;
 mod pool;
 mod pool_budget;
