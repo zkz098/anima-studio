@@ -1,6 +1,5 @@
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::UNIX_EPOCH;
 
 use anima_core::WorkflowGraph;
 use egui::{
@@ -8,33 +7,15 @@ use egui::{
     TextureOptions, Ui, Vec2,
 };
 use foldhash::{HashMap, HashMapExt, HashSet, HashSetExt};
-use image::imageops::FilterType;
 
+pub use crate::gallery_helpers::GalleryItem;
+use crate::gallery_helpers::{
+    WorkflowMetaSummary, decode_thumb_image, extract_workflow_summary, prompt_save_image_as,
+    render_workflow_summary_card, reveal_in_file_manager, scan_output_dir,
+};
 use crate::i18n::{Language, tr, tr_fmt};
 use crate::theme::Palette;
 use crate::workflow_io;
-
-#[derive(Debug, Clone)]
-pub struct GalleryItem {
-    pub path: PathBuf,
-    pub filename: String,
-    pub width: u32,
-    pub height: u32,
-    pub size_bytes: u64,
-    pub modified_secs: u64,
-    pub has_workflow: bool,
-}
-
-#[derive(Debug, Clone, Default)]
-struct WorkflowMetaSummary {
-    prompt: Option<String>,
-    negative_prompt: Option<String>,
-    model: Option<String>,
-    sampler: Option<String>,
-    steps: Option<i64>,
-    cfg: Option<f64>,
-    seed: Option<i64>,
-}
 
 pub enum GalleryAction {
     RestoreWorkflow(WorkflowGraph, String),
@@ -42,6 +23,18 @@ pub enum GalleryAction {
     SendToQualityCand(PathBuf),
     UseAsImg2Img(PathBuf),
     OpenLightbox(String, TextureHandle),
+    SavedImage(PathBuf),
+}
+
+enum GalleryItemCmd {
+    Zoom(GalleryItem),
+    SaveAs(PathBuf),
+    RevealInFolder(PathBuf),
+    RestoreWorkflow(GalleryItem),
+    UseAsImg2Img(PathBuf),
+    SendToQualityRef(PathBuf),
+    SendToQualityCand(PathBuf),
+    Delete(PathBuf),
 }
 
 struct ThumbRequest {
@@ -273,12 +266,122 @@ impl GalleryPanelState {
         self.confirm_delete_path = None;
     }
 
+    fn execute_item_cmd(
+        &mut self,
+        ctx: &egui::Context,
+        cmd: GalleryItemCmd,
+    ) -> Option<GalleryAction> {
+        match cmd {
+            GalleryItemCmd::Zoom(item) => self
+                .ensure_preview(ctx, &item)
+                .map(|tex| GalleryAction::OpenLightbox(item.filename, tex)),
+            GalleryItemCmd::SaveAs(path) => match prompt_save_image_as(&path) {
+                Some(Ok(dest)) => {
+                    self.last_error = None;
+                    self.dirty = true;
+                    Some(GalleryAction::SavedImage(dest))
+                }
+                Some(Err(err)) => {
+                    self.last_error = Some(err);
+                    None
+                }
+                None => None,
+            },
+            GalleryItemCmd::RevealInFolder(path) => {
+                reveal_in_file_manager(&path);
+                None
+            }
+            GalleryItemCmd::RestoreWorkflow(item) => {
+                match workflow_io::load_workflow_from_image(&item.path) {
+                    Ok(wf) => Some(GalleryAction::RestoreWorkflow(wf, item.filename)),
+                    Err(err) => {
+                        self.last_error = Some(err.to_string());
+                        None
+                    }
+                }
+            }
+            GalleryItemCmd::UseAsImg2Img(path) => Some(GalleryAction::UseAsImg2Img(path)),
+            GalleryItemCmd::SendToQualityRef(path) => Some(GalleryAction::SendToQualityRef(path)),
+            GalleryItemCmd::SendToQualityCand(path) => Some(GalleryAction::SendToQualityCand(path)),
+            GalleryItemCmd::Delete(path) => {
+                if let Err(err) = std::fs::remove_file(&path) {
+                    self.last_error = Some(err.to_string());
+                } else {
+                    self.confirm_delete_path = None;
+                    self.dirty = true;
+                }
+                None
+            }
+        }
+    }
+
+    fn render_image_context_menu(
+        &mut self,
+        ui: &mut Ui,
+        item: &GalleryItem,
+        p: &Palette,
+        lang: Language,
+    ) -> Option<GalleryItemCmd> {
+        let mut cmd = None;
+        if ui.button(tr("Zoom", lang)).clicked() {
+            cmd = Some(GalleryItemCmd::Zoom(item.clone()));
+            ui.close();
+        }
+        if ui.button(tr("Save As...", lang)).clicked() {
+            cmd = Some(GalleryItemCmd::SaveAs(item.path.clone()));
+            ui.close();
+        }
+        if ui.button(tr("Reveal in Folder", lang)).clicked() {
+            cmd = Some(GalleryItemCmd::RevealInFolder(item.path.clone()));
+            ui.close();
+        }
+        ui.separator();
+        let restore_btn = ui.add_enabled(
+            item.has_workflow,
+            egui::Button::new(tr("Restore Workflow", lang)),
+        );
+        if restore_btn.clicked() {
+            cmd = Some(GalleryItemCmd::RestoreWorkflow(item.clone()));
+            ui.close();
+        }
+        if ui.button(tr("Use for Img2Img", lang)).clicked() {
+            cmd = Some(GalleryItemCmd::UseAsImg2Img(item.path.clone()));
+            ui.close();
+        }
+        if ui.button(tr("Quality Reference", lang)).clicked() {
+            cmd = Some(GalleryItemCmd::SendToQualityRef(item.path.clone()));
+            ui.close();
+        }
+        if ui.button(tr("Quality Candidate", lang)).clicked() {
+            cmd = Some(GalleryItemCmd::SendToQualityCand(item.path.clone()));
+            ui.close();
+        }
+        ui.separator();
+        let confirming = self.confirm_delete_path.as_ref() == Some(&item.path);
+        if confirming {
+            ui.horizontal(|ui| {
+                if ui
+                    .button(egui::RichText::new(tr("Confirm", lang)).color(p.error))
+                    .clicked()
+                {
+                    cmd = Some(GalleryItemCmd::Delete(item.path.clone()));
+                    ui.close();
+                }
+                if ui.button(tr("Cancel", lang)).clicked() {
+                    self.confirm_delete_path = None;
+                }
+            });
+        } else if ui.button(tr("Delete", lang)).clicked() {
+            self.confirm_delete_path = Some(item.path.clone());
+        }
+        cmd
+    }
+
     pub fn ui(&mut self, ui: &mut Ui, lang: Language) -> Option<GalleryAction> {
         self.poll_thumbs(ui.ctx());
         if self.dirty {
             self.refresh();
         }
-        let mut action = None;
         let mut do_refresh = false;
 
         ui.horizontal(|ui| {
@@ -330,24 +433,36 @@ impl GalleryPanelState {
         let avail_w = ui.available_width();
         let inspector_w = (avail_w * 0.36).clamp(280.0, 460.0);
         let grid_w = (avail_w - inspector_w - 16.0).max(260.0);
+        let mut pending_cmd = None;
 
         ui.horizontal_top(|ui| {
             ui.allocate_ui(Vec2::new(grid_w, ui.available_height()), |ui| {
-                self.render_grid(ui, &filtered, grid_w, lang);
+                if let Some(cmd) = self.render_grid(ui, &filtered, grid_w, lang) {
+                    pending_cmd = Some(cmd);
+                }
             });
             ui.separator();
             ui.allocate_ui(Vec2::new(inspector_w, ui.available_height()), |ui| {
-                action = self.render_inspector(ui, lang);
+                if let Some(cmd) = self.render_inspector(ui, lang) {
+                    pending_cmd = Some(cmd);
+                }
             });
         });
 
-        action
+        pending_cmd.and_then(|cmd| self.execute_item_cmd(ui.ctx(), cmd))
     }
 
-    fn render_grid(&mut self, ui: &mut Ui, items: &[GalleryItem], grid_w: f32, lang: Language) {
+    fn render_grid(
+        &mut self,
+        ui: &mut Ui,
+        items: &[GalleryItem],
+        grid_w: f32,
+        lang: Language,
+    ) -> Option<GalleryItemCmd> {
         let cell_w = 152.0;
         let cols = ((grid_w / (cell_w + 8.0)).floor() as usize).max(1);
         let ctx = ui.ctx().clone();
+        let mut pending_cmd = None;
 
         egui::ScrollArea::vertical()
             .id_salt("gallery-grid-scroll")
@@ -356,9 +471,8 @@ impl GalleryPanelState {
                     .spacing([8.0, 8.0])
                     .show(ui, |ui| {
                         for (idx, item) in items.iter().enumerate() {
-                            if self.render_grid_cell(ui, &ctx, item, cell_w, lang) {
-                                self.selected_path = Some(item.path.clone());
-                                self.confirm_delete_path = None;
+                            if let Some(cmd) = self.render_grid_cell(ui, &ctx, item, cell_w, lang) {
+                                pending_cmd = Some(cmd);
                             }
                             if (idx + 1) % cols == 0 {
                                 ui.end_row();
@@ -366,6 +480,8 @@ impl GalleryPanelState {
                         }
                     });
             });
+
+        pending_cmd
     }
 
     fn render_grid_cell(
@@ -375,7 +491,7 @@ impl GalleryPanelState {
         item: &GalleryItem,
         cell_w: f32,
         lang: Language,
-    ) -> bool {
+    ) -> Option<GalleryItemCmd> {
         let is_sel = self.selected_path.as_ref() == Some(&item.path);
         let p = Palette::from_ui(ui);
         let cell_id = ui.make_persistent_id(("gallery-cell", &item.path));
@@ -460,15 +576,25 @@ impl GalleryPanelState {
                 egui::StrokeKind::Outside,
             );
         }
-        resp.response.interact(Sense::click()).clicked()
+        let cell_resp = resp.response.interact(Sense::click());
+        if cell_resp.clicked()
+            || (cell_resp.secondary_clicked() && self.selected_path.as_ref() != Some(&item.path))
+        {
+            self.selected_path = Some(item.path.clone());
+            self.confirm_delete_path = None;
+        }
+        let mut pending_cmd = None;
+        cell_resp.context_menu(|ui| {
+            pending_cmd = self.render_image_context_menu(ui, item, &p, lang);
+        });
+        pending_cmd
     }
 
-    fn render_inspector(&mut self, ui: &mut Ui, lang: Language) -> Option<GalleryAction> {
+    fn render_inspector(&mut self, ui: &mut Ui, lang: Language) -> Option<GalleryItemCmd> {
         let selected = self.selected_path.clone()?;
         let item = self.items.iter().find(|i| i.path == selected)?.clone();
         let ctx = ui.ctx().clone();
-        let mut action = None;
-        let mut delete_path: Option<PathBuf> = None;
+        let mut pending_cmd = None;
         let preview_tex = self.ensure_preview(&ctx, &item);
         let summary = self.ensure_summary(&item).cloned();
         let p = Palette::from_ui(ui);
@@ -503,84 +629,63 @@ impl GalleryPanelState {
                         .on_hover_cursor(CursorIcon::ZoomIn)
                         .on_hover_text(tr("Click to zoom", lang));
                     if img_resp.clicked() {
-                        action = Some(GalleryAction::OpenLightbox(
-                            item.filename.clone(),
-                            tex.clone(),
-                        ));
+                        pending_cmd = Some(GalleryItemCmd::Zoom(item.clone()));
                     }
+                    img_resp.context_menu(|ui| {
+                        if let Some(cmd) = self.render_image_context_menu(ui, &item, &p, lang) {
+                            pending_cmd = Some(cmd);
+                        }
+                    });
                 }
                 ui.add_space(8.0);
-                self.render_inspector_actions(
-                    ui,
-                    &item,
-                    preview_tex.as_ref(),
-                    &p,
-                    lang,
-                    &mut action,
-                    &mut delete_path,
-                );
+                if let Some(cmd) =
+                    self.render_inspector_actions(ui, &item, preview_tex.is_some(), &p, lang)
+                {
+                    pending_cmd = Some(cmd);
+                }
                 if let Some(meta) = &summary {
                     ui.add_space(8.0);
                     render_workflow_summary_card(ui, meta, &p, lang);
                 }
             });
 
-        if let Some(path) = delete_path {
-            if let Err(err) = std::fs::remove_file(&path) {
-                self.last_error = Some(err.to_string());
-            } else {
-                self.confirm_delete_path = None;
-                self.dirty = true;
-            }
-        }
-        action
+        pending_cmd
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn render_inspector_actions(
         &mut self,
         ui: &mut Ui,
         item: &GalleryItem,
-        preview_tex: Option<&TextureHandle>,
+        has_preview: bool,
         p: &Palette,
         lang: Language,
-        action: &mut Option<GalleryAction>,
-        delete_path: &mut Option<PathBuf>,
-    ) {
+    ) -> Option<GalleryItemCmd> {
+        let mut cmd = None;
         ui.horizontal_wrapped(|ui| {
             let restore_btn = ui.add_enabled(
                 item.has_workflow,
                 egui::Button::new(tr("Restore Workflow", lang)),
             );
             if restore_btn.clicked() {
-                match workflow_io::load_workflow_from_image(&item.path) {
-                    Ok(wf) => {
-                        *action = Some(GalleryAction::RestoreWorkflow(wf, item.filename.clone()));
-                    }
-                    Err(err) => {
-                        self.last_error = Some(err.to_string());
-                    }
-                }
+                cmd = Some(GalleryItemCmd::RestoreWorkflow(item.clone()));
             }
-            if let Some(tex) = preview_tex
-                && ui.button(tr("Zoom", lang)).clicked()
-            {
-                *action = Some(GalleryAction::OpenLightbox(
-                    item.filename.clone(),
-                    tex.clone(),
-                ));
+            if has_preview && ui.button(tr("Zoom", lang)).clicked() {
+                cmd = Some(GalleryItemCmd::Zoom(item.clone()));
             }
             if ui.button(tr("Use for Img2Img", lang)).clicked() {
-                *action = Some(GalleryAction::UseAsImg2Img(item.path.clone()));
+                cmd = Some(GalleryItemCmd::UseAsImg2Img(item.path.clone()));
             }
             if ui.button(tr("Quality Reference", lang)).clicked() {
-                *action = Some(GalleryAction::SendToQualityRef(item.path.clone()));
+                cmd = Some(GalleryItemCmd::SendToQualityRef(item.path.clone()));
             }
             if ui.button(tr("Quality Candidate", lang)).clicked() {
-                *action = Some(GalleryAction::SendToQualityCand(item.path.clone()));
+                cmd = Some(GalleryItemCmd::SendToQualityCand(item.path.clone()));
+            }
+            if ui.button(tr("Save As...", lang)).clicked() {
+                cmd = Some(GalleryItemCmd::SaveAs(item.path.clone()));
             }
             if ui.button(tr("Reveal in Folder", lang)).clicked() {
-                reveal_in_file_manager(&item.path);
+                cmd = Some(GalleryItemCmd::RevealInFolder(item.path.clone()));
             }
             let confirming = self.confirm_delete_path.as_ref() == Some(&item.path);
             if confirming {
@@ -588,7 +693,7 @@ impl GalleryPanelState {
                     .button(egui::RichText::new(tr("Confirm", lang)).color(p.error))
                     .clicked()
                 {
-                    *delete_path = Some(item.path.clone());
+                    cmd = Some(GalleryItemCmd::Delete(item.path.clone()));
                 }
                 if ui.button(tr("Cancel", lang)).clicked() {
                     self.confirm_delete_path = None;
@@ -597,201 +702,6 @@ impl GalleryPanelState {
                 self.confirm_delete_path = Some(item.path.clone());
             }
         });
+        cmd
     }
-}
-
-fn render_workflow_summary_card(
-    ui: &mut Ui,
-    meta: &WorkflowMetaSummary,
-    p: &Palette,
-    lang: Language,
-) {
-    let has_any = meta.prompt.is_some()
-        || meta.model.is_some()
-        || meta.seed.is_some()
-        || meta.steps.is_some();
-    if !has_any {
-        return;
-    }
-    let frame = egui::Frame::new()
-        .fill(p.surface_recessed)
-        .stroke(Stroke::new(1.0, p.border_subtle))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(egui::Margin::same(8));
-    frame.show(ui, |ui| {
-        ui.label(
-            egui::RichText::new(tr("Generation Parameters", lang))
-                .strong()
-                .size(11.5)
-                .color(p.text_secondary),
-        );
-        let mut chips = Vec::new();
-        if let Some(m) = &meta.model {
-            chips.push(format!("Model: {m}"));
-        }
-        if let Some(s) = &meta.sampler {
-            chips.push(format!("Sampler: {s}"));
-        }
-        if let Some(st) = meta.steps {
-            chips.push(format!("Steps: {st}"));
-        }
-        if let Some(cfg) = meta.cfg {
-            chips.push(format!("CFG: {cfg:.1}"));
-        }
-        if let Some(seed) = meta.seed {
-            chips.push(format!("Seed: {seed}"));
-        }
-        if !chips.is_empty() {
-            ui.add_space(4.0);
-            ui.label(
-                egui::RichText::new(chips.join(" · "))
-                    .size(11.0)
-                    .color(p.text_muted),
-            );
-        }
-        if let Some(prompt) = &meta.prompt {
-            ui.add_space(4.0);
-            ui.label(egui::RichText::new(prompt).size(11.5).color(p.text_primary));
-        }
-        if let Some(neg) = &meta.negative_prompt
-            && !neg.trim().is_empty()
-        {
-            ui.add_space(3.0);
-            ui.label(
-                egui::RichText::new(format!("Negative: {neg}"))
-                    .size(11.0)
-                    .color(p.text_muted),
-            );
-        }
-    });
-}
-
-fn extract_workflow_summary(wf: &WorkflowGraph) -> WorkflowMetaSummary {
-    let mut out = WorkflowMetaSummary::default();
-    for node in &wf.nodes {
-        if out.prompt.is_none()
-            && let Some(val) = node
-                .params
-                .get("prompt")
-                .or_else(|| node.params.get("text"))
-                .and_then(|v| v.as_str())
-            && !val.trim().is_empty()
-        {
-            out.prompt = Some(val.trim().to_string());
-        }
-        if out.negative_prompt.is_none()
-            && let Some(val) = node.params.get("negative_prompt").and_then(|v| v.as_str())
-            && !val.trim().is_empty()
-        {
-            out.negative_prompt = Some(val.trim().to_string());
-        }
-        if out.model.is_none()
-            && let Some(val) = node
-                .params
-                .get("model_name")
-                .or_else(|| node.params.get("checkpoint"))
-                .and_then(|v| v.as_str())
-            && !val.trim().is_empty()
-        {
-            out.model = Some(val.trim().to_string());
-        }
-        if out.sampler.is_none()
-            && let Some(val) = node
-                .params
-                .get("sampler_name")
-                .or_else(|| node.params.get("sampler"))
-                .and_then(|v| v.as_str())
-            && !val.trim().is_empty()
-        {
-            out.sampler = Some(val.trim().to_string());
-        }
-        if out.steps.is_none() {
-            out.steps = node.params.get("steps").and_then(|v| v.as_i64());
-        }
-        if out.cfg.is_none() {
-            out.cfg = node.params.get("cfg").and_then(|v| v.as_f64());
-        }
-        if out.seed.is_none() {
-            out.seed = node.params.get("seed").and_then(|v| v.as_i64());
-        }
-    }
-    out
-}
-
-fn decode_thumb_image(path: &Path) -> Option<ColorImage> {
-    let img = image::open(path).ok()?;
-    let thumb = img.resize(220, 220, FilterType::Triangle).to_rgba8();
-    let size = [thumb.width() as usize, thumb.height() as usize];
-    Some(ColorImage::from_rgba_unmultiplied(size, thumb.as_raw()))
-}
-
-fn reveal_in_file_manager(path: &Path) {
-    let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    #[cfg(target_os = "windows")]
-    {
-        let _ = std::process::Command::new("explorer")
-            .arg(format!("/select,{}", abs.display()))
-            .spawn();
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let _ = std::process::Command::new("open")
-            .arg("-R")
-            .arg(&abs)
-            .spawn();
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        let target = abs.parent().unwrap_or(&abs);
-        let _ = std::process::Command::new("xdg-open").arg(target).spawn();
-    }
-}
-
-fn scan_output_dir(dir: &Path) -> Vec<GalleryItem> {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut items: Vec<GalleryItem> = entries
-        .flatten()
-        .filter_map(|entry| {
-            let path = entry.path();
-            let ext = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .unwrap_or_default()
-                .to_ascii_lowercase();
-            if !matches!(ext.as_str(), "png" | "webp" | "jpg" | "jpeg") || !path.is_file() {
-                return None;
-            }
-            let meta = entry.metadata().ok()?;
-            let modified_secs = meta
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            let (width, height) = image::image_dimensions(&path).unwrap_or((0, 0));
-            let filename = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .map(str::to_string)
-                .unwrap_or_default();
-            let has_workflow = workflow_io::has_embedded_workflow(&path);
-            Some(GalleryItem {
-                path,
-                filename,
-                width,
-                height,
-                size_bytes: meta.len(),
-                modified_secs,
-                has_workflow,
-            })
-        })
-        .collect();
-    items.sort_by(|a, b| {
-        b.modified_secs
-            .cmp(&a.modified_secs)
-            .then_with(|| a.filename.cmp(&b.filename))
-    });
-    items
 }

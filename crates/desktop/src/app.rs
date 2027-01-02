@@ -747,6 +747,12 @@ impl eframe::App for AnimaDesktopApp {
                 }
                 GalleryAction::UseAsImg2Img(path) => self.set_or_spawn_load_image(&path),
                 GalleryAction::OpenLightbox(title, tex) => self.lightbox.open(title, tex),
+                GalleryAction::SavedImage(path) => {
+                    let label = path.display().to_string();
+                    let msg = tr_fmt("Saved {}", self.lang, &[&label]);
+                    self.toasts.push(ToastKind::Success, msg.clone());
+                    self.status_text = msg;
+                }
             }
         }
         let cmd = self.command_palette.ui(

@@ -217,6 +217,7 @@ pub(crate) static CATALOG: &[Entry] = &[
     Entry { msgid: "Sage QKV + RoPE (ANIMA_NO_SAGE_QKV_ROPE)", translations: ["Sage QKV + RoPE (ANIMA_NO_SAGE_QKV_ROPE)", "Sage QKV + RoPE (ANIMA_NO_SAGE_QKV_ROPE)"] },
     Entry { msgid: "Sampling {}/{} ({} it/s)", translations: ["采样 {}/{}（{} it/s）", "Sampling {}/{} ({} it/s)"] },
     Entry { msgid: "Save / Load", translations: ["保存 / 加载", "Save / Load"] },
+    Entry { msgid: "Save As...", translations: ["另存为...", "Save As..."] },
     Entry { msgid: "Save File", translations: ["保存文件", "Save File"] },
     Entry { msgid: "Save JSON Report", translations: ["保存 JSON 报告", "Save JSON Report"] },
     Entry { msgid: "Save Profile", translations: ["保存配置", "Save Profile"] },

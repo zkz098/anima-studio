@@ -859,5 +859,8 @@ msgstr "工作流库 (Ctrl+S)"
 msgid "Workflow reset (Ctrl+Z to undo)"
 msgstr "工作流已重置（Ctrl+Z 可撤销）"
 
+msgid "Save As..."
+msgstr "另存为..."
+
 msgid "Zoom"
 msgstr "放大"

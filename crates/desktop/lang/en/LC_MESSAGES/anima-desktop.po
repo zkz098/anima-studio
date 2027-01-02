@@ -859,5 +859,8 @@ msgstr "Workflow Library (Ctrl+S)"
 msgid "Workflow reset (Ctrl+Z to undo)"
 msgstr "Workflow reset (Ctrl+Z to undo)"
 
+msgid "Save As..."
+msgstr "Save As..."
+
 msgid "Zoom"
 msgstr "Zoom"

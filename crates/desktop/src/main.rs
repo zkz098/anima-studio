@@ -9,6 +9,7 @@ mod canvas_shader;
 mod command_palette;
 mod file_dialog;
 mod fonts;
+mod gallery_helpers;
 mod gallery_panel;
 mod graph;
 mod history;
