@@ -1,5 +1,10 @@
 mod encoder;
+#[cfg(feature = "cuda")]
+pub mod native_vae;
 mod tiling;
+
+#[cfg(feature = "cuda")]
+pub use native_vae::NativeWan21VaeDecoder;
 
 use std::path::Path;
 

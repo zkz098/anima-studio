@@ -1,7 +1,9 @@
 use anima_tensor::{DType, Error, Result, Tensor};
 
 use super::{alloc_uninit, check_rc, require_cuda_contig, require_same_ctx};
-use crate::cuda_impl::ffi::{anima_conv2d_nhwc_bf16, anima_fused_nhwc_groupnorm_bf16};
+use crate::cuda_impl::ffi::{
+    anima_conv2d_nhwc_bf16, anima_fused_nhwc_groupnorm_bf16, anima_fused_nhwc_rmsnorm_bf16,
+};
 
 /// NHWC BF16 Conv2d (`kh=1, pad=0` or `kh=3, pad=1`) using cuDNN 9 when available,
 /// otherwise pure CUDA row-tiled vectorized im2col + cached cuBLASLt BF16 Tensor Core GEMM.
@@ -110,5 +112,36 @@ pub fn fused_nhwc_groupnorm_bf16(
         )
     };
     check_rc("anima_fused_nhwc_groupnorm_bf16", rc)?;
+    Ok(out)
+}
+
+/// Fused NHWC BF16 channel RMSNorm (+ optional SiLU) matching `ChannelRmsNorm` in Wan2.1 VAE.
+pub fn fused_nhwc_rmsnorm_bf16(x: &Tensor, gamma: &Tensor, apply_silu: bool) -> Result<Tensor> {
+    let (b, h, w, c) = x.dims4()?;
+    if gamma.elem_count() != c {
+        return Err(Error::ShapeMismatch(format!(
+            "fused_nhwc_rmsnorm_bf16 expects gamma len {c}, got {}",
+            gamma.elem_count()
+        )));
+    }
+    let ctx = require_cuda_contig(x, DType::BF16, "x")?;
+    require_cuda_contig(gamma, DType::BF16, "gamma")?;
+    require_same_ctx(ctx, gamma, "gamma")?;
+
+    let b_hw = b * h * w;
+    let out = alloc_uninit(ctx, (b, h, w, c), DType::BF16)?;
+    // SAFETY: All device pointers come from validated contiguous CUDA tensors on `ctx.compute_stream()`.
+    let rc = unsafe {
+        anima_fused_nhwc_rmsnorm_bf16(
+            x.cuda_ptr()?,
+            gamma.cuda_ptr()?,
+            out.cuda_mut_ptr()?,
+            b_hw as i32,
+            c as i32,
+            i32::from(apply_silu),
+            ctx.compute_stream(),
+        )
+    };
+    check_rc("anima_fused_nhwc_rmsnorm_bf16", rc)?;
     Ok(out)
 }

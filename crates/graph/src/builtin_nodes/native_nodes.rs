@@ -320,6 +320,9 @@ impl super::ModelPool {
             ModelArchitecture::Flux2Vae => Arc::new(
                 anima_models::moss::NativeFlux2VaeDecoder::load(path, device, dtype)?,
             ),
+            ModelArchitecture::Wan21Vae => Arc::new(
+                anima_models::anima::NativeWan21VaeDecoder::load(path, device, dtype)?,
+            ),
             _ => Arc::new(NativeFlux1VaeDecoder::load(path, device, dtype)?),
         };
         *slot = Some((path.to_path_buf(), Arc::clone(&vae)));
