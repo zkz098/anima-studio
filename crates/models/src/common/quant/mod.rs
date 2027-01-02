@@ -7,7 +7,7 @@ mod loader;
 mod lora;
 mod lora_bypass;
 mod lycoris;
-mod quantize;
+pub(crate) mod quantize;
 #[cfg(feature = "cuda")]
 mod quantize_gpu;
 mod quantize_ops;

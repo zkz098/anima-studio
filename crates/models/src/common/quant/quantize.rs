@@ -314,7 +314,7 @@ impl View for OutputTensor<'_> {
     }
 }
 
-pub(super) enum QuantizedEntry {
+pub(crate) enum QuantizedEntry {
     Mxfp8(Mxfp8QuantizedWeight),
     Nvfp4(Nvfp4QuantizedWeight, Option<Box<SvdBranch>>),
 }
@@ -536,7 +536,7 @@ impl QuantStats {
     }
 }
 
-pub(super) type QuantChoice = (Option<(QuantizedEntry, QuantFormat)>, (f32, f32, f32));
+pub(crate) type QuantChoice = (Option<(QuantizedEntry, QuantFormat)>, (f32, f32, f32));
 
 fn quantize_with_fallback(
     weights_f32: &[f32],
@@ -713,9 +713,11 @@ where
 
         let layer_calib = calibration.and_then(|ds| ds.lookup(&base));
         #[cfg(feature = "cuda")]
-        let (choice, metrics) = if quant_device.is_cuda() {
-            let w_gpu = super::quantize_gpu::view_to_gpu_f32(&view, &quant_device)?;
-            super::quantize_gpu::quantize_with_fallback_gpu(
+        let (choice, metrics) = if quant_device.is_cuda()
+            && let Ok(ndev) = crate::common::native::default_cuda_device()
+        {
+            let w_gpu = crate::common::native::quantize_gpu::view_to_native_gpu_f32(&view, &ndev)?;
+            crate::common::native::quantize_gpu::native_quantize_with_fallback_gpu(
                 &w_gpu,
                 rows,
                 cols,

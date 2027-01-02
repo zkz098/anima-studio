@@ -41,6 +41,77 @@ impl LayerCalibration {
         }
     }
 
+    pub fn from_native_tensor(x: &anima_tensor::Tensor) -> Result<Self> {
+        let dims = x.dims();
+        let k = *dims.last().context("calibration tensor has rank 0")?;
+        let n: usize = dims[..dims.len() - 1].iter().product();
+        if n == 0 || k == 0 {
+            bail!("calibration tensor must be non-empty, got shape {dims:?}");
+        }
+        let mut cal = Self::new(k);
+        cal.accumulate_native_tensor(x)?;
+        Ok(cal)
+    }
+
+    pub fn accumulate_native_tensor(&mut self, x: &anima_tensor::Tensor) -> Result<()> {
+        let dims = x.dims();
+        let k = *dims.last().context("calibration tensor has rank 0")?;
+        let n: usize = dims[..dims.len() - 1].iter().product();
+        if n == 0 {
+            return Ok(());
+        }
+        let data = x
+            .contiguous()?
+            .to_dtype(anima_tensor::DType::F32)?
+            .to_vec1::<f32>()?;
+        self.accumulate_f32_slice(&data, n, k)
+    }
+
+    /// Accumulate `[n, k]` row-major F32 activations without requiring Candle.
+    pub fn accumulate_f32_slice(&mut self, data: &[f32], n: usize, k: usize) -> Result<()> {
+        if k != self.in_features {
+            bail!(
+                "calibration feature mismatch: expected {}, got {k}",
+                self.in_features
+            );
+        }
+        if data.len() != n * k {
+            bail!(
+                "calibration slice length mismatch: expected {}, got {}",
+                n * k,
+                data.len()
+            );
+        }
+        if n == 0 {
+            return Ok(());
+        }
+        for row in data.chunks_exact(k) {
+            for (dst, &v) in self.diag_sum_sq.iter_mut().zip(row.iter()) {
+                let vf = v as f64;
+                *dst += vf * vf;
+            }
+        }
+        if let Some(n_tiles) = k.checked_div(self.tile_size) {
+            let ts = self.tile_size;
+            let t2 = ts * ts;
+            for row in data.chunks_exact(k) {
+                for t in 0..n_tiles {
+                    let xr = &row[t * ts..(t + 1) * ts];
+                    let h = &mut self.tile_h[t * t2..(t + 1) * t2];
+                    for r in 0..ts {
+                        let a = xr[r] as f64;
+                        let h_row = &mut h[r * ts..(r + 1) * ts];
+                        for (dst, &b) in h_row.iter_mut().zip(xr.iter()) {
+                            *dst += a * (b as f64);
+                        }
+                    }
+                }
+            }
+        }
+        self.n_samples += n as u64;
+        Ok(())
+    }
+
     pub fn from_tensor(x: &Tensor) -> Result<Self> {
         let dims = x.dims();
         let k = *dims.last().context("calibration tensor has rank 0")?;

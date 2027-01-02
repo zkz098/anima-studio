@@ -6,10 +6,13 @@ use rand::{Rng, SeedableRng};
 use crate::common::quant::gptq::{
     cholesky_lower, invert_lower, precompute_tile_factors, tempered_channel_importance,
 };
+use crate::common::quant::quantize::{QuantChoice, QuantFormat, QuantizeConfig, QuantizedEntry};
 use crate::common::quant::svdquant::{jacobi_eigen_desc, tempered_diag_weights};
 use crate::common::quant::{
     LayerCalibration, Mxfp8QuantizedWeight, Nvfp4QuantizedWeight, ScaleCalibration, SvdBranch,
 };
+use safetensors::Dtype as StDtype;
+use safetensors::tensor::TensorView;
 
 struct NativeGpuCalibPrep {
     imp_gpu: Tensor,
@@ -297,6 +300,131 @@ fn native_decompose_svd_branch_gpu(
     Ok((down_bf16, up_bf16, approx, r))
 }
 
+/// Convert a safetensors tensor view directly into a GPU F32 `anima_tensor::Tensor`.
+pub(crate) fn view_to_native_gpu_f32(view: &TensorView<'_>, device: &Device) -> Result<Tensor> {
+    let dt = match view.dtype() {
+        StDtype::BF16 => DType::BF16,
+        StDtype::F16 => DType::F16,
+        StDtype::F32 => DType::F32,
+        other => bail!("unsupported floating-point dtype for quantization: {other:?}"),
+    };
+    let cpu = Tensor::from_bytes(
+        view.data().to_vec(),
+        anima_tensor::Shape::from_dims(view.shape()),
+        dt,
+        &Device::Cpu,
+    )?;
+    let gpu = cpu.to_device(device)?;
+    if dt == DType::F32 {
+        Ok(gpu)
+    } else {
+        Ok(gpu.to_dtype(DType::F32)?)
+    }
+}
+
+fn native_quantize_mxfp8_tensor_gpu(
+    w_gpu: &Tensor,
+    rows: usize,
+    cols: usize,
+    cal: ScaleCalibration,
+    calib: Option<&LayerCalibration>,
+) -> Result<(Mxfp8QuantizedWeight, (f32, f32, f32))> {
+    let dev = w_gpu.device();
+    let prep = prepare_gpu_calib(cols, 32, cal, calib, &dev)?;
+    let res = match &prep {
+        Some(NativeGpuCalibPrep {
+            imp_gpu,
+            gptq: Some((u_tiles, u_valid, tile_size)),
+        }) => anima_cuda_ops::native::quantize_weight_mxfp8_gptq_f32_gpu(
+            w_gpu, imp_gpu, u_tiles, u_valid, *tile_size, true,
+        )?,
+        Some(NativeGpuCalibPrep { imp_gpu, .. }) => {
+            anima_cuda_ops::native::quantize_weight_mxfp8_f32_gpu(w_gpu, Some(imp_gpu), 2, true)?
+        }
+        None => anima_cuda_ops::native::quantize_weight_mxfp8_f32_gpu(
+            w_gpu,
+            None,
+            fallback_mode(cal),
+            true,
+        )?,
+    };
+    let metrics = res.metrics.unwrap_or((0.0, 0.0, 0.0));
+    Ok((
+        Mxfp8QuantizedWeight {
+            weight: res.weight.to_vec1::<u8>()?,
+            scale_blocked: res.scale_blocked.to_vec1::<u8>()?,
+            rows,
+            cols,
+            scale_shape: res.scale_shape,
+        },
+        metrics,
+    ))
+}
+
+fn native_quantize_and_eval_gpu(
+    w_gpu: &Tensor,
+    rows: usize,
+    cols: usize,
+    format: QuantFormat,
+    cfg: &QuantizeConfig,
+    calib: Option<&LayerCalibration>,
+) -> Result<(QuantizedEntry, (f32, f32, f32))> {
+    let cal = cfg.scale_calibration;
+    match format {
+        QuantFormat::Mxfp8 => {
+            let (q, metrics) = native_quantize_mxfp8_tensor_gpu(w_gpu, rows, cols, cal, calib)?;
+            Ok((QuantizedEntry::Mxfp8(q), metrics))
+        }
+        QuantFormat::Nvfp4 if cfg.svd_rank > 0 && rows >= 32 && cols >= 32 => {
+            let (q, branch, metrics) = native_decompose_svd_alternating_nvfp4_gpu(
+                w_gpu,
+                cfg.svd_rank,
+                cfg.svd_iters,
+                cal,
+                calib,
+            )?;
+            Ok((QuantizedEntry::Nvfp4(q, Some(Box::new(branch))), metrics))
+        }
+        QuantFormat::Nvfp4 => {
+            let dev = w_gpu.device();
+            let prep = prepare_gpu_calib(cols, 16, cal, calib, &dev)?;
+            let res = native_quantize_nvfp4_with_prep(w_gpu, cal, prep.as_ref(), false, true)?;
+            let metrics = res.metrics.unwrap_or((0.0, 0.0, 0.0));
+            let q = download_nvfp4_gpu(&res, rows, cols)?;
+            Ok((QuantizedEntry::Nvfp4(q, None), metrics))
+        }
+    }
+}
+
+/// Zero-Candle GPU quantization with optional SQNR threshold fallback to MXFP8 or dense.
+pub(crate) fn native_quantize_with_fallback_gpu(
+    w_gpu: &Tensor,
+    rows: usize,
+    cols: usize,
+    initial_fmt: QuantFormat,
+    cfg: &QuantizeConfig,
+    calib: Option<&LayerCalibration>,
+) -> Result<QuantChoice> {
+    let (entry, metrics) =
+        native_quantize_and_eval_gpu(w_gpu, rows, cols, initial_fmt, cfg, calib)?;
+    let Some(min_sqnr) = cfg.min_sqnr_db else {
+        return Ok((Some((entry, initial_fmt)), metrics));
+    };
+    if metrics.0 >= min_sqnr {
+        return Ok((Some((entry, initial_fmt)), metrics));
+    }
+    if initial_fmt == QuantFormat::Nvfp4 && cfg.fallback_to_mxfp8 && cols.is_multiple_of(32) {
+        let (m8_entry, m8_metrics) =
+            native_quantize_and_eval_gpu(w_gpu, rows, cols, QuantFormat::Mxfp8, cfg, calib)?;
+        return if m8_metrics.0 >= min_sqnr {
+            Ok((Some((m8_entry, QuantFormat::Mxfp8)), m8_metrics))
+        } else {
+            Ok((None, m8_metrics))
+        };
+    }
+    Ok((None, metrics))
+}
+
 /// Zero-Candle GPU helper to quantize a row-major `[rows, cols]` f32 slice to MXFP8 on CUDA.
 pub fn native_quantize_mxfp8_f32_gpu(
     weights_f32: &[f32],
@@ -421,7 +549,7 @@ pub fn native_decompose_svd_alternating_nvfp4_gpu(
 
 #[cfg(all(test, feature = "cuda"))]
 mod tests {
-    use candle_core::{Device as CDevice, Tensor as CTensor};
+    use candle_core::Device as CDevice;
 
     use super::*;
     use crate::common::native::default_cuda_device;
@@ -449,8 +577,8 @@ mod tests {
         let (rows, cols) = (130usize, 256usize);
         let weights = make_vals(rows * cols, 2027);
         let x_data = make_vals(640 * cols, 9001);
-        let x_t = CTensor::from_vec(x_data, (640, cols), &CDevice::Cpu)?;
-        let calib = LayerCalibration::from_tensor(&x_t)?;
+        let x_a = Tensor::from_slice(&x_data, (640, cols), &Device::Cpu)?;
+        let calib = LayerCalibration::from_native_tensor(&x_a)?;
 
         for cal in [ScaleCalibration::MseSearch, ScaleCalibration::Gptq] {
             let cal_ref = (cal == ScaleCalibration::Gptq).then_some(&calib);

@@ -67,6 +67,7 @@ fn fallback_mode(cal: ScaleCalibration) -> i32 {
     if cal == ScaleCalibration::Amax { 0 } else { 1 }
 }
 
+#[allow(dead_code)]
 pub(super) fn view_to_gpu_f32(view: &TensorView<'_>, device: &Device) -> Result<Tensor> {
     let dtype = match view.dtype() {
         StDtype::BF16 => DType::BF16,
@@ -347,6 +348,7 @@ pub(super) fn decompose_svd_alternating_nvfp4_gpu(
     Ok((q_host, branch, best_metrics))
 }
 
+#[allow(dead_code)]
 fn quantize_and_eval_gpu(
     w_gpu: &Tensor,
     rows: usize,
@@ -378,6 +380,7 @@ fn quantize_and_eval_gpu(
     }
 }
 
+#[allow(dead_code)]
 pub(super) fn quantize_with_fallback_gpu(
     w_gpu: &Tensor,
     rows: usize,
