@@ -11,16 +11,16 @@ members = [
 ]
 
 [workspace.package]
-version = "0.0.1-alpha12"
+version = "0.0.1-alpha13"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
-anima-core = { path = "crates/core", version = "0.0.1-alpha12" }
-anima-cuda-ops = { path = "crates/cuda-ops", version = "0.0.1-alpha12" }
-anima-weights = { path = "crates/weights", version = "0.0.1-alpha12" }
-anima-models = { path = "crates/models", version = "0.0.1-alpha12" }
-anima-graph = { path = "crates/graph", version = "0.0.1-alpha12" }
+anima-core = { path = "crates/core", version = "0.0.1-alpha13" }
+anima-cuda-ops = { path = "crates/cuda-ops", version = "0.0.1-alpha13" }
+anima-weights = { path = "crates/weights", version = "0.0.1-alpha13" }
+anima-models = { path = "crates/models", version = "0.0.1-alpha13" }
+anima-graph = { path = "crates/graph", version = "0.0.1-alpha13" }
 
 candle-core = "0.11"
 candle-nn = "0.11"

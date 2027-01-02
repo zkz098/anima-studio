@@ -181,7 +181,7 @@ dependencies = [
 
 [[package]]
 name = "anima-core"
-version = "0.0.1-alpha12"
+version = "0.0.1-alpha13"
 dependencies = [
  "anyhow",
  "candle-core",
@@ -191,7 +191,7 @@ dependencies = [
 
 [[package]]
 name = "anima-cuda-ops"
-version = "0.0.1-alpha12"
+version = "0.0.1-alpha13"
 dependencies = [
  "bindgen 0.71.1",
  "candle-core",
@@ -203,7 +203,7 @@ dependencies = [
 
 [[package]]
 name = "anima-desktop"
-version = "0.0.1-alpha12"
+version = "0.0.1-alpha13"
 dependencies = [
  "anima-core",
  "anima-cuda-ops",
@@ -236,7 +236,7 @@ dependencies = [
 
 [[package]]
 name = "anima-graph"
-version = "0.0.1-alpha12"
+version = "0.0.1-alpha13"
 dependencies = [
  "anima-core",
  "anima-models",
@@ -255,7 +255,7 @@ dependencies = [
 
 [[package]]
 name = "anima-launcher"
-version = "0.0.1-alpha12"
+version = "0.0.1-alpha13"
 dependencies = [
  "anyhow",
  "serde",
@@ -267,7 +267,7 @@ dependencies = [
 
 [[package]]
 name = "anima-models"
-version = "0.0.1-alpha12"
+version = "0.0.1-alpha13"
 dependencies = [
  "anima-core",
  "anima-cuda-ops",
@@ -290,7 +290,7 @@ dependencies = [
 
 [[package]]
 name = "anima-weights"
-version = "0.0.1-alpha12"
+version = "0.0.1-alpha13"
 dependencies = [
  "anima-core",
  "anyhow",
