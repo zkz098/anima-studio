@@ -163,23 +163,40 @@ impl NodeExecutor for LoadLoraNode {
 }
 
 #[cfg(feature = "cuda")]
-struct PooledNativeTe(super::native_nodes::LoadedNativeTe);
+struct PooledNativeTe {
+    inner: super::native_nodes::LoadedNativeTe,
+    anima_tok: Option<Arc<anima_models::anima::AnimaTokenizer>>,
+}
 
 #[cfg(feature = "cuda")]
 impl TextEncoder for PooledNativeTe {
     fn name(&self) -> &str {
-        match &self.0 {
+        match &self.inner {
             super::native_nodes::LoadedNativeTe::Qwen3(_) => "qwen3-native",
             super::native_nodes::LoadedNativeTe::Qwen35(_) => "qwen3.5-native",
         }
     }
 
     fn encode(&self, prompt: &ParsedPrompt, device: &Device) -> Result<Vec<ConditioningEntry>> {
-        match &self.0 {
+        match &self.inner {
             super::native_nodes::LoadedNativeTe::Qwen3(m) => {
                 let te = m.read().unwrap_or_else(|e| e.into_inner());
-                let embeds = te.encode_text(&prompt.raw, device)?;
-                Ok(vec![ConditioningEntry::new(embeds)])
+                if let Some(tok) = &self.anima_tok {
+                    let (qwen_ids, t5_ids, t5_weights) = tok.encode(&prompt.raw)?;
+                    let embeds = te.encode_token_ids(&qwen_ids, device)?;
+                    let mut entry = ConditioningEntry::new(embeds);
+                    entry.t5xxl_ids =
+                        Some(Tensor::from_slice(&t5_ids, (t5_ids.len(),), &Device::Cpu)?);
+                    entry.t5xxl_weights = Some(Tensor::from_slice(
+                        &t5_weights,
+                        (t5_weights.len(),),
+                        &Device::Cpu,
+                    )?);
+                    Ok(vec![entry])
+                } else {
+                    let embeds = te.encode_text(&prompt.raw, device)?;
+                    Ok(vec![ConditioningEntry::new(embeds)])
+                }
             }
             super::native_nodes::LoadedNativeTe::Qwen35(m) => {
                 let te = m.read().unwrap_or_else(|e| e.into_inner());
@@ -188,6 +205,29 @@ impl TextEncoder for PooledNativeTe {
             }
         }
     }
+}
+
+#[cfg(feature = "cuda")]
+fn prepare_anima_context(
+    dit: &anima_models::anima::dit::native_dit::NativeAnimaDiT,
+    entry: &ConditioningEntry,
+    device: &Device,
+) -> Result<Tensor> {
+    let embeds = entry.embeds.to_device(device)?.to_dtype(DType::BF16)?;
+    if let Some(ids_t) = &entry.t5xxl_ids {
+        let t5_ids = ids_t.to_device(&Device::Cpu)?.to_vec1::<u32>()?;
+        let t5_weights = entry
+            .t5xxl_weights
+            .as_ref()
+            .map(|w| -> Result<Vec<f32>> {
+                Ok(w.to_device(&Device::Cpu)?
+                    .to_dtype(DType::F32)?
+                    .to_vec1::<f32>()?)
+            })
+            .transpose()?;
+        return dit.preprocess_text_embeds(&embeds, &t5_ids, t5_weights.as_deref());
+    }
+    Ok(embeds)
 }
 
 pub(super) struct LoadTextEncoderNode {
@@ -265,7 +305,15 @@ impl NodeExecutor for LoadTextEncoderNode {
                 &self.device,
                 self.dtype,
             )?;
-            let te: Arc<dyn TextEncoder> = Arc::new(PooledNativeTe(loaded));
+            let anima_tok = if arch == ModelArchitecture::Qwen3TextEncoder {
+                Some(Arc::new(AnimaTokenizer::from_dir(&tok_dir)?))
+            } else {
+                None
+            };
+            let te: Arc<dyn TextEncoder> = Arc::new(PooledNativeTe {
+                inner: loaded,
+                anima_tok,
+            });
             Ok(HashMap::from([(
                 "text_encoder".into(),
                 Value::TextEncoder(te),
@@ -552,14 +600,38 @@ impl NodeExecutor for KSamplerNode {
                     if done {
                         LatentTensor::new(x_init, 16, 8)
                     } else {
-                        let pos_ctx = positive
-                            .embeds
-                            .to_device(&self.device)?
-                            .to_dtype(DType::BF16)?;
+                        let pos_ctx = prepare_anima_context(&guard, positive, &self.device)?;
                         let neg_ctx = negative
-                            .map(|n| n.embeds.to_device(&self.device)?.to_dtype(DType::BF16))
+                            .map(|n| prepare_anima_context(&guard, n, &self.device))
                             .transpose()?;
                         let use_cfg = neg_ctx.is_some() && (opts.cfg - 1.0).abs() > 1e-4;
+                        let pos_cache = guard.prepare_run_cache(
+                            1,
+                            1,
+                            lh,
+                            lw,
+                            None,
+                            Some(&pos_ctx),
+                            &self.device,
+                        )?;
+                        let neg_cache = if use_cfg {
+                            neg_ctx
+                                .as_ref()
+                                .map(|nc| {
+                                    guard.prepare_run_cache(
+                                        1,
+                                        1,
+                                        lh,
+                                        lw,
+                                        None,
+                                        Some(nc),
+                                        &self.device,
+                                    )
+                                })
+                                .transpose()?
+                        } else {
+                            None
+                        };
                         let sampled = native_integrate_flow_matching(
                             x_init,
                             &sigmas,
@@ -568,11 +640,14 @@ impl NodeExecutor for KSamplerNode {
                             |x_cur, sigma_val, _| {
                                 let x5 = x_cur.to_dtype(DType::BF16)?.unsqueeze(2)?;
                                 let v_pos = guard
-                                    .forward_video(&x5, &[sigma_val], &pos_ctx, None)?
+                                    .forward_video_cached(&x5, &[sigma_val], &pos_ctx, &pos_cache)?
                                     .squeeze(2)?;
-                                if use_cfg && let Some(neg_c) = &neg_ctx {
+                                if use_cfg
+                                    && let Some(neg_c) = &neg_ctx
+                                    && let Some(nc) = &neg_cache
+                                {
                                     let v_neg = guard
-                                        .forward_video(&x5, &[sigma_val], neg_c, None)?
+                                        .forward_video_cached(&x5, &[sigma_val], neg_c, nc)?
                                         .squeeze(2)?;
                                     return native_cfg_blend(&v_pos, &v_neg, opts.cfg);
                                 }
