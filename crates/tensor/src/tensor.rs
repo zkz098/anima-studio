@@ -127,6 +127,30 @@ impl Tensor {
     }
 
     /// # Safety
+    /// `ptr` must be null (if `capacity_bytes == 0`) or an owned CUDA allocation covering at least
+    /// `capacity_bytes.max(dtype.byte_len(shape.elem_count()))` bytes on `ctx`'s device that can be
+    /// freed with `cudaFreeAsync`.
+    // SAFETY: Enforced by caller preconditions documented in `# Safety`.
+    #[cfg(feature = "cuda")]
+    pub unsafe fn from_raw_cuda_owned_with_capacity<S: Into<Shape>>(
+        ctx: Arc<CudaContext>,
+        ptr: *mut c_void,
+        shape: S,
+        dtype: DType,
+        capacity_bytes: usize,
+    ) -> Self {
+        let shape = shape.into();
+        let nbytes = capacity_bytes.max(dtype.byte_len(shape.elem_count()));
+        // SAFETY: Caller guarantees `ptr` is an owned device allocation of at least `nbytes` bytes on `ctx`.
+        let buf = unsafe { CudaBuffer::from_raw_owned(ctx, ptr, nbytes) };
+        Self {
+            storage: Storage::Cuda(Arc::new(buf)),
+            layout: Layout::contiguous(shape),
+            dtype,
+        }
+    }
+
+    /// # Safety
     /// `ptr` must be null (if `elem_count == 0`) or an owned CUDA allocation covering the tensor's
     /// byte length on `ctx`'s device that can be freed with `cudaFreeAsync`.
     // SAFETY: Enforced by caller preconditions documented in `# Safety`.
@@ -140,12 +164,7 @@ impl Tensor {
         let shape = shape.into();
         let nbytes = dtype.byte_len(shape.elem_count());
         // SAFETY: Caller guarantees `ptr` is an owned device allocation of `nbytes` bytes on `ctx`.
-        let buf = unsafe { CudaBuffer::from_raw_owned(ctx, ptr, nbytes) };
-        Self {
-            storage: Storage::Cuda(Arc::new(buf)),
-            layout: Layout::contiguous(shape),
-            dtype,
-        }
+        unsafe { Self::from_raw_cuda_owned_with_capacity(ctx, ptr, shape, dtype, nbytes) }
     }
 
     /// # Safety
@@ -480,12 +499,14 @@ impl Tensor {
         match (&self.storage, target) {
             (Storage::Cpu(_), Device::Cpu) => Ok(self.clone()),
             #[cfg(feature = "cuda")]
-            (Storage::Cpu(_), Device::Cuda(ctx)) => {
+            (Storage::Cpu(cpu_buf), Device::Cuda(ctx)) => {
                 let bytes = self.cpu_contiguous_bytes()?;
                 let nbytes = bytes.len();
                 let dst = CudaBuffer::alloc(ctx, nbytes)?;
                 if nbytes > 0 {
-                    // SAFETY: `dst` and `bytes` span `nbytes`; stream is synced before `bytes` drops.
+                    // SAFETY: `dst` and `bytes` span `nbytes`. Pinned host memory requires syncing before
+                    // host bytes may be reused/dropped; for pageable host memory CUDA Runtime guarantees
+                    // `cudaMemcpyAsync` completes staging into its internal buffer before returning.
                     unsafe {
                         ctx.memcpy_h2d_async(
                             dst.as_mut_ptr()?,
@@ -494,7 +515,9 @@ impl Tensor {
                             false,
                         )?;
                     }
-                    ctx.sync_compute()?;
+                    if cpu_buf.is_pinned() {
+                        ctx.sync_compute()?;
+                    }
                 }
                 Ok(Self {
                     storage: Storage::Cuda(Arc::new(dst)),

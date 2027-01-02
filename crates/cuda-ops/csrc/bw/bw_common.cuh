@@ -288,7 +288,8 @@ DeviceState& anima_bw_get_state();
 int run_block_scaled_matmul(DeviceState& st, cudaDataType_t ab_type, cublasLtMatmulMatrixScale_t scale_mode,
                             const void* w_ptr, const void* w_scale_ptr, const void* x_q_ptr, const void* x_scale_ptr,
                             void* y_ptr, int M, int M_pad, int N, int K, const void* alpha_ptr,
-                            cublasLtPointerMode_t ptr_mode, cudaStream_t stream, float beta_val = 0.0f);
+                            cublasLtPointerMode_t ptr_mode, cudaStream_t stream, float beta_val = 0.0f,
+                            bool y_is_padded = false);
 
 // Shared NVFP4 quantization kernels defined in bw_common.cu.
 __global__ void compute_amax_bf16_kernel(const __nv_bfloat16* __restrict__ x, size_t n_elems,

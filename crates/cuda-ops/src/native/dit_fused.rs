@@ -1,6 +1,6 @@
 use anima_tensor::{DType, Error, Result, Shape, Tensor};
 
-use super::{alloc_uninit, check_rc, require_cuda_contig, require_same_ctx};
+use super::{alloc_uninit, alloc_uninit_padded, check_rc, require_cuda_contig, require_same_ctx};
 use crate::cuda_impl::ffi::{
     anima_fused_rmsnorm_rope_interleaved_bshd_bf16, anima_fused_rmsnorm_tanh_gate_res_bf16,
     anima_fused_swiglu_bf16, anima_fused_swiglu_split_bf16, anima_swiglu_nvfp4_linear_bf16,
@@ -213,8 +213,15 @@ pub fn swiglu_nvfp4_linear(
 
     let mut out_dims = dims[..dims.len() - 1].to_vec();
     out_dims.push(n);
-    let out = alloc_uninit(ctx, Shape::from_dims(&out_dims), DType::BF16)?;
-    // SAFETY: All pointers come from validated contiguous CUDA tensors on `ctx.compute_stream()`.
+    let m_pad = m.div_ceil(128) * 128;
+    let out = alloc_uninit_padded(
+        ctx,
+        Shape::from_dims(&out_dims),
+        DType::BF16,
+        DType::BF16.byte_len(m_pad * n),
+    )?;
+    // SAFETY: All pointers come from validated contiguous CUDA tensors on `ctx.compute_stream()`,
+    // and `out` has capacity for `m_pad * n` BF16 elements so `y_padded = 1` writes in bounds.
     let rc = unsafe {
         anima_swiglu_nvfp4_linear_bf16(
             up_gate.cuda_ptr()?,
@@ -225,6 +232,7 @@ pub fn swiglu_nvfp4_linear(
             m as i32,
             n as i32,
             k as i32,
+            1,
             ctx.compute_stream(),
         )
     };
@@ -266,8 +274,15 @@ pub fn swiglu_split_nvfp4_linear(
 
     let mut out_dims = dims[..dims.len() - 1].to_vec();
     out_dims.push(n);
-    let out = alloc_uninit(ctx, Shape::from_dims(&out_dims), DType::BF16)?;
-    // SAFETY: All pointers come from validated contiguous CUDA tensors on `ctx.compute_stream()`.
+    let m_pad = m.div_ceil(128) * 128;
+    let out = alloc_uninit_padded(
+        ctx,
+        Shape::from_dims(&out_dims),
+        DType::BF16,
+        DType::BF16.byte_len(m_pad * n),
+    )?;
+    // SAFETY: All pointers come from validated contiguous CUDA tensors on `ctx.compute_stream()`,
+    // and `out` has capacity for `m_pad * n` BF16 elements so `y_padded = 1` writes in bounds.
     let rc = unsafe {
         anima_swiglu_split_nvfp4_linear_bf16(
             x1.cuda_ptr()?,
@@ -279,6 +294,7 @@ pub fn swiglu_split_nvfp4_linear(
             m as i32,
             n as i32,
             k as i32,
+            1,
             ctx.compute_stream(),
         )
     };

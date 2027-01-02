@@ -128,19 +128,16 @@ impl NativeMossTextBlock {
             dim,
             EPS,
         )?;
-        let v_b = qkv.narrow(2, 2 * dim, dim)?.contiguous()?.reshape((
-            b,
-            s,
-            self.num_heads,
-            self.head_dim,
-        ))?;
-        let q_h = q_b.transpose(1, 2)?.contiguous()?;
-        let k_h = k_b.transpose(1, 2)?.contiguous()?;
-        let v_h = v_b.transpose(1, 2)?.contiguous()?;
-        let attn = anima_cuda_ops::native::flash_attn_bf16(&q_h, &k_h, &v_h, scale, false)?
-            .transpose(1, 2)?
-            .contiguous()?
-            .reshape((b, s, dim))?;
+        let attn = anima_cuda_ops::native::attn_bshd_strided_v_auto(
+            &q_b,
+            &k_b,
+            &qkv,
+            stride,
+            2 * dim,
+            scale,
+            false,
+        )?
+        .reshape((b, s, dim))?;
         let x = x.add(&self.proj.forward(&attn)?)?;
 
         let y = anima_cuda_ops::native::fused_modulated_rmsnorm_bf16(

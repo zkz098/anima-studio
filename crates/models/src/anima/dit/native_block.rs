@@ -291,12 +291,7 @@ impl NativeAnimaAttention {
             (q, k, v)
         };
 
-        let qt = q.transpose(1, 2)?.contiguous()?;
-        let kt = k.transpose(1, 2)?.contiguous()?;
-        let vt = v.transpose(1, 2)?.contiguous()?;
-        let out = anima_cuda_ops::native::flash_attn_bf16(&qt, &kt, &vt, scale, false)?
-            .transpose(1, 2)?
-            .contiguous()?
+        let out = anima_cuda_ops::native::attn_bshd_auto(&q, &k, &v, scale, false)?
             .reshape((b, sq, inner))?;
         self.output_proj.forward(&out)
     }

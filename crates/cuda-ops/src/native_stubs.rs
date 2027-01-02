@@ -59,6 +59,27 @@ pub fn sage2pp_qkv_rope_bshd_bf16(
 ) -> Result<Tensor> {
     Err(no_cuda())
 }
+pub fn attn_bshd_auto(
+    _q: &Tensor,
+    _k: &Tensor,
+    _v: &Tensor,
+    _sm_scale: f32,
+    _is_causal: bool,
+) -> Result<Tensor> {
+    Err(no_cuda())
+}
+#[allow(clippy::too_many_arguments)]
+pub fn attn_bshd_strided_v_auto(
+    _q: &Tensor,
+    _k: &Tensor,
+    _v_packed: &Tensor,
+    _v_row_stride: usize,
+    _v_col_offset: usize,
+    _sm_scale: f32,
+    _is_causal: bool,
+) -> Result<Tensor> {
+    Err(no_cuda())
+}
 #[allow(clippy::too_many_arguments)]
 pub fn fused_rmsnorm_rope_interleaved_bshd_bf16(
     _x: &Tensor,

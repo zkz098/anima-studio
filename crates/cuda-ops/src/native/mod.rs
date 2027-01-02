@@ -83,6 +83,21 @@ pub(super) fn alloc_uninit<S: Into<Shape>>(
     Ok(unsafe { Tensor::from_raw_cuda_owned(Arc::clone(ctx), ptr, shape, dtype) })
 }
 
+pub(super) fn alloc_uninit_padded<S: Into<Shape>>(
+    ctx: &Arc<CudaContext>,
+    shape: S,
+    dtype: DType,
+    min_bytes: usize,
+) -> Result<Tensor> {
+    let shape = shape.into();
+    let nbytes = dtype.byte_len(shape.elem_count()).max(min_bytes);
+    let ptr = ctx.alloc_async(nbytes)?;
+    // SAFETY: `ptr` is freshly allocated on `ctx.compute_stream()` for `nbytes` bytes and owned by the returned `Tensor`.
+    Ok(unsafe {
+        Tensor::from_raw_cuda_owned_with_capacity(Arc::clone(ctx), ptr, shape, dtype, nbytes)
+    })
+}
+
 pub(super) fn check_rc(op: &'static str, rc: i32) -> Result<()> {
     if rc == 0 {
         Ok(())

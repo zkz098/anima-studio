@@ -13,9 +13,9 @@ int anima_flash_attn_bf16(const void* q_ptr, const void* k_ptr, const void* v_pt
 
 /* bw_common.cu */
 int anima_mxfp8_linear_bf16(const void* x_bf16, const void* w_fp8, const void* w_scale_blocked, void* y_bf16, int M,
-                            int N, int K, void* stream_ptr);
+                            int N, int K, int y_padded, void* stream_ptr);
 int anima_nvfp4_linear_bf16(const void* x_bf16, const void* w_fp4, const void* w_scale_blocked, float w_scale_2,
-                            void* y_bf16, int M, int N, int K, void* stream_ptr);
+                            void* y_bf16, int M, int N, int K, int y_padded, void* stream_ptr);
 int anima_mxfp8_linear_add_bf16(const void* x_bf16, const void* w_fp8, const void* w_scale_blocked, void* y_inout_bf16,
                                 int M, int N, int K, void* stream_ptr);
 int anima_nvfp4_linear_add_bf16(const void* x_bf16, const void* w_fp4, const void* w_scale_blocked, float w_scale_2,
@@ -258,10 +258,10 @@ int anima_fused_swiglu_bf16(const void* up_gate_ptr, void* out_ptr, int M, int K
 int anima_fused_swiglu_split_bf16(const void* x1_ptr, const void* x3_ptr, void* out_ptr, size_t n_elems,
                                   void* stream_ptr);
 int anima_swiglu_nvfp4_linear_bf16(const void* up_gate_bf16, const void* w_fp4, const void* w_scale_blocked,
-                                   float w_scale_2, void* y_bf16, int M, int N, int K, void* stream_ptr);
+                                   float w_scale_2, void* y_bf16, int M, int N, int K, int y_padded, void* stream_ptr);
 int anima_swiglu_split_nvfp4_linear_bf16(const void* x1_bf16, const void* x3_bf16, const void* w_fp4,
                                          const void* w_scale_blocked, float w_scale_2, void* y_bf16, int M, int N,
-                                         int K, void* stream_ptr);
+                                         int K, int y_padded, void* stream_ptr);
 
 /* bw_vae_nhwc.cu */
 int anima_conv2d_nhwc_bf16(const void* x, const void* w_nhwc, const void* bias_or_null, const void* skip_or_null,

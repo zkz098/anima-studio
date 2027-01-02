@@ -1,8 +1,11 @@
 #include "tensor_ops.h"
 #include "tensor_ops_common.cuh"
 
+#include <cstdlib>
 #include <cublasLt.h>
+#include <map>
 #include <mutex>
+#include <tuple>
 
 namespace {
 
@@ -99,10 +102,21 @@ __global__ void groupnorm_nchw_kernel(const T* __restrict__ x, const T* __restri
     }
 }
 
+using LtPlanKey = std::tuple<int, int, int, int, int, int, int64_t, int64_t, int64_t>;
+
+struct CachedLtPlan {
+    cublasLtMatmulDesc_t op = nullptr;
+    cublasLtMatrixLayout_t a = nullptr;
+    cublasLtMatrixLayout_t b = nullptr;
+    cublasLtMatrixLayout_t c = nullptr;
+    cublasLtMatmulAlgo_t algo{};
+};
+
 struct LtState {
     std::mutex mu;
     cublasLtHandle_t handle = nullptr;
     void* workspace = nullptr;
+    std::map<LtPlanKey, CachedLtPlan> plan_cache;
 
     bool ensure() {
         if (!handle && cublasLtCreate(&handle) != CUBLAS_STATUS_SUCCESS) {
@@ -121,66 +135,88 @@ LtState& get_lt_state() {
     return st;
 }
 
-struct GemmDescs {
-    cublasLtMatmulDesc_t op = nullptr;
-    cublasLtMatrixLayout_t a = nullptr;
-    cublasLtMatrixLayout_t b = nullptr;
-    cublasLtMatrixLayout_t c = nullptr;
-    cublasLtMatmulPreference_t pref = nullptr;
-
-    ~GemmDescs() {
-        if (pref) {
-            cublasLtMatmulPreferenceDestroy(pref);
-        }
-        if (c) {
-            cublasLtMatrixLayoutDestroy(c);
-        }
-        if (b) {
-            cublasLtMatrixLayoutDestroy(b);
-        }
-        if (a) {
-            cublasLtMatrixLayoutDestroy(a);
-        }
-        if (op) {
-            cublasLtMatmulDescDestroy(op);
-        }
-    }
-};
+void destroy_lt_plan(CachedLtPlan& p) {
+    if (p.c) cublasLtMatrixLayoutDestroy(p.c);
+    if (p.b) cublasLtMatrixLayoutDestroy(p.b);
+    if (p.a) cublasLtMatrixLayoutDestroy(p.a);
+    if (p.op) cublasLtMatmulDescDestroy(p.op);
+    p = CachedLtPlan{};
+}
 
 void set_batch_attrs(cublasLtMatrixLayout_t desc, int32_t batch, int64_t stride) {
     cublasLtMatrixLayoutSetAttribute(desc, CUBLASLT_MATRIX_LAYOUT_BATCH_COUNT, &batch, sizeof(batch));
     cublasLtMatrixLayoutSetAttribute(desc, CUBLASLT_MATRIX_LAYOUT_STRIDED_BATCH_OFFSET, &stride, sizeof(stride));
 }
 
-int init_gemm_descs(GemmDescs& d, cudaDataType_t dtype, int batch, int m, int n, int k, int trans_b, int64_t stride_a,
-                    int64_t stride_b, int64_t stride_c) {
-    if (cublasLtMatmulDescCreate(&d.op, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) {
+int init_gemm_plan(CachedLtPlan& p, cudaDataType_t dtype, int batch, int m, int n, int k, int trans_b,
+                   int64_t stride_a, int64_t stride_b, int64_t stride_c, cublasLtMatmulPreference_t* out_pref) {
+    if (cublasLtMatmulDescCreate(&p.op, CUBLAS_COMPUTE_32F, CUDA_R_32F) != CUBLAS_STATUS_SUCCESS) {
         return -2;
     }
     cublasOperation_t op_a = trans_b ? CUBLAS_OP_T : CUBLAS_OP_N;
     cublasOperation_t op_b = CUBLAS_OP_N;
-    cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_TRANSA, &op_a, sizeof(op_a));
-    cublasLtMatmulDescSetAttribute(d.op, CUBLASLT_MATMUL_DESC_TRANSB, &op_b, sizeof(op_b));
+    cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_TRANSA, &op_a, sizeof(op_a));
+    cublasLtMatmulDescSetAttribute(p.op, CUBLASLT_MATMUL_DESC_TRANSB, &op_b, sizeof(op_b));
 
     uint64_t a_rows = trans_b ? static_cast<uint64_t>(k) : static_cast<uint64_t>(n);
     uint64_t a_cols = trans_b ? static_cast<uint64_t>(n) : static_cast<uint64_t>(k);
-    if (cublasLtMatrixLayoutCreate(&d.a, dtype, a_rows, a_cols, static_cast<int64_t>(a_rows)) !=
-            CUBLAS_STATUS_SUCCESS ||
-        cublasLtMatrixLayoutCreate(&d.b, dtype, k, m, k) != CUBLAS_STATUS_SUCCESS ||
-        cublasLtMatrixLayoutCreate(&d.c, dtype, n, m, n) != CUBLAS_STATUS_SUCCESS) {
+    if (cublasLtMatrixLayoutCreate(&p.a, dtype, a_rows, a_cols, static_cast<int64_t>(a_rows)) != CUBLAS_STATUS_SUCCESS ||
+        cublasLtMatrixLayoutCreate(&p.b, dtype, k, m, k) != CUBLAS_STATUS_SUCCESS ||
+        cublasLtMatrixLayoutCreate(&p.c, dtype, n, m, n) != CUBLAS_STATUS_SUCCESS) {
         return -3;
     }
     if (batch > 1) {
-        set_batch_attrs(d.a, batch, stride_b);
-        set_batch_attrs(d.b, batch, stride_a);
-        set_batch_attrs(d.c, batch, stride_c);
+        set_batch_attrs(p.a, batch, stride_b);
+        set_batch_attrs(p.b, batch, stride_a);
+        set_batch_attrs(p.c, batch, stride_c);
     }
-    if (cublasLtMatmulPreferenceCreate(&d.pref) != CUBLAS_STATUS_SUCCESS) {
+    if (cublasLtMatmulPreferenceCreate(out_pref) != CUBLAS_STATUS_SUCCESS) {
         return -4;
     }
     size_t ws_bytes = LT_WORKSPACE_BYTES;
-    cublasLtMatmulPreferenceSetAttribute(d.pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes, sizeof(ws_bytes));
+    cublasLtMatmulPreferenceSetAttribute(*out_pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes,
+                                         sizeof(ws_bytes));
     return 0;
+}
+
+void autotune_lt_algo(LtState& st, CachedLtPlan& plan, const cublasLtMatmulHeuristicResult_t* heurs, int returned,
+                      const void* a, const void* b, void* c, cudaStream_t stream) {
+    cudaEvent_t start = nullptr;
+    cudaEvent_t stop = nullptr;
+    if (cudaEventCreate(&start) != cudaSuccess || cudaEventCreate(&stop) != cudaSuccess) {
+        if (start) cudaEventDestroy(start);
+        if (stop) cudaEventDestroy(stop);
+        return;
+    }
+    float alpha = 1.0f;
+    float beta = 0.0f;
+    float best_ms = 1e30f;
+    for (int i = 0; i < returned; ++i) {
+        cublasStatus_t warm = cublasLtMatmul(st.handle, plan.op, &alpha, b, plan.a, a, plan.b, &beta, c, plan.c, c,
+                                             plan.c, &heurs[i].algo, st.workspace, LT_WORKSPACE_BYTES, stream);
+        if (warm != CUBLAS_STATUS_SUCCESS) {
+            continue;
+        }
+        cudaEventRecord(start, stream);
+        cublasStatus_t r0 = cublasLtMatmul(st.handle, plan.op, &alpha, b, plan.a, a, plan.b, &beta, c, plan.c, c,
+                                           plan.c, &heurs[i].algo, st.workspace, LT_WORKSPACE_BYTES, stream);
+        cublasStatus_t r1 = cublasLtMatmul(st.handle, plan.op, &alpha, b, plan.a, a, plan.b, &beta, c, plan.c, c,
+                                           plan.c, &heurs[i].algo, st.workspace, LT_WORKSPACE_BYTES, stream);
+        cudaEventRecord(stop, stream);
+        if (r0 != CUBLAS_STATUS_SUCCESS || r1 != CUBLAS_STATUS_SUCCESS) {
+            continue;
+        }
+        if (cudaEventSynchronize(stop) != cudaSuccess) {
+            continue;
+        }
+        float ms = 1e30f;
+        if (cudaEventElapsedTime(&ms, start, stop) == cudaSuccess && ms < best_ms) {
+            best_ms = ms;
+            plan.algo = heurs[i].algo;
+        }
+    }
+    cudaEventDestroy(stop);
+    cudaEventDestroy(start);
 }
 
 template <typename T>
@@ -195,22 +231,43 @@ int run_gemm_lt(cudaDataType_t dtype, const void* a, const void* b, const void* 
     if (!st.ensure()) {
         return -1;
     }
-    GemmDescs d;
-    int init_rc = init_gemm_descs(d, dtype, batch, m, n, k, trans_b, stride_a, stride_b, stride_c);
-    if (init_rc != 0) {
-        return init_rc;
+    LtPlanKey key =
+        std::make_tuple(static_cast<int>(dtype), batch, m, n, k, trans_b, stride_a, stride_b, stride_c);
+    auto it = st.plan_cache.find(key);
+    if (it == st.plan_cache.end()) {
+        CachedLtPlan plan;
+        cublasLtMatmulPreference_t pref = nullptr;
+        int init_rc = init_gemm_plan(plan, dtype, batch, m, n, k, trans_b, stride_a, stride_b, stride_c, &pref);
+        if (init_rc != 0) {
+            if (pref) cublasLtMatmulPreferenceDestroy(pref);
+            destroy_lt_plan(plan);
+            return init_rc;
+        }
+        constexpr int MAX_ALGOS = 16;
+        cublasLtMatmulHeuristicResult_t heurs[MAX_ALGOS];
+        int returned = 0;
+        cublasStatus_t hs =
+            cublasLtMatmulAlgoGetHeuristic(st.handle, plan.op, plan.a, plan.b, plan.c, plan.c, pref, MAX_ALGOS, heurs,
+                                           &returned);
+        cublasLtMatmulPreferenceDestroy(pref);
+        if (hs != CUBLAS_STATUS_SUCCESS || returned == 0) {
+            destroy_lt_plan(plan);
+            return hs != CUBLAS_STATUS_SUCCESS ? static_cast<int>(hs) : -5;
+        }
+        plan.algo = heurs[0].algo;
+        static const bool no_autotune = (std::getenv("ANIMA_NO_AUTOTUNE") != nullptr);
+        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+        if (!no_autotune && returned > 1 && cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
+            cap_status == cudaStreamCaptureStatusNone) {
+            autotune_lt_algo(st, plan, heurs, returned, a, b, c, stream);
+        }
+        it = st.plan_cache.emplace(key, plan).first;
     }
-    cublasLtMatmulHeuristicResult_t heur{};
-    int returned = 0;
-    cublasStatus_t hs =
-        cublasLtMatmulAlgoGetHeuristic(st.handle, d.op, d.a, d.b, d.c, d.c, d.pref, 1, &heur, &returned);
-    if (hs != CUBLAS_STATUS_SUCCESS || returned == 0) {
-        return hs != CUBLAS_STATUS_SUCCESS ? static_cast<int>(hs) : -5;
-    }
+    const CachedLtPlan& plan = it->second;
     float alpha = 1.0f;
     float beta = 0.0f;
-    cublasStatus_t ms = cublasLtMatmul(st.handle, d.op, &alpha, b, d.a, a, d.b, &beta, c, d.c, c, d.c, &heur.algo,
-                                       st.workspace, LT_WORKSPACE_BYTES, stream);
+    cublasStatus_t ms = cublasLtMatmul(st.handle, plan.op, &alpha, b, plan.a, a, plan.b, &beta, c, plan.c, c, plan.c,
+                                       &plan.algo, st.workspace, LT_WORKSPACE_BYTES, stream);
     if (ms != CUBLAS_STATUS_SUCCESS) {
         return static_cast<int>(ms);
     }

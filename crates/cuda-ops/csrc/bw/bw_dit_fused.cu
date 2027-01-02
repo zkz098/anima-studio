@@ -381,7 +381,7 @@ __global__ void swiglu_to_nvfp4_blocked_kernel(const __nv_bfloat16* __restrict__
 
 int run_swiglu_nvfp4_linear_impl(const void* x1_bf16, const void* x3_or_null, const void* w_fp4,
                                  const void* w_scale_blocked, float w_scale_2, void* y_bf16, int M, int N, int K,
-                                 void* stream_ptr) {
+                                 int y_padded, void* stream_ptr) {
     if ((K % 16) != 0 || (N % 16) != 0) return -1;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     DeviceState& st = anima_bw_get_state();
@@ -432,7 +432,7 @@ int run_swiglu_nvfp4_linear_impl(const void* x1_bf16, const void* x3_or_null, co
 
     return run_block_scaled_matmul(st, CUDA_R_4F_E2M1, CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3, w_fp4, w_scale_blocked,
                                    st.x_q, st.x_scale, y_bf16, M, M_pad, N, K, st.alpha_buf,
-                                   CUBLASLT_POINTER_MODE_DEVICE, stream);
+                                   CUBLASLT_POINTER_MODE_DEVICE, stream, 0.0f, y_padded != 0);
 }
 
 } // namespace
@@ -526,15 +526,15 @@ int anima_fused_swiglu_split_bf16(const void* x1_ptr, const void* x3_ptr, void* 
 }
 
 int anima_swiglu_nvfp4_linear_bf16(const void* up_gate_bf16, const void* w_fp4, const void* w_scale_blocked,
-                                   float w_scale_2, void* y_bf16, int M, int N, int K, void* stream_ptr) {
+                                   float w_scale_2, void* y_bf16, int M, int N, int K, int y_padded, void* stream_ptr) {
     return run_swiglu_nvfp4_linear_impl(up_gate_bf16, nullptr, w_fp4, w_scale_blocked, w_scale_2, y_bf16, M, N, K,
-                                        stream_ptr);
+                                        y_padded, stream_ptr);
 }
 
 int anima_swiglu_split_nvfp4_linear_bf16(const void* x1_bf16, const void* x3_bf16, const void* w_fp4,
                                          const void* w_scale_blocked, float w_scale_2, void* y_bf16, int M, int N,
-                                         int K, void* stream_ptr) {
-    return run_swiglu_nvfp4_linear_impl(x1_bf16, x3_bf16, w_fp4, w_scale_blocked, w_scale_2, y_bf16, M, N, K,
+                                         int K, int y_padded, void* stream_ptr) {
+    return run_swiglu_nvfp4_linear_impl(x1_bf16, x3_bf16, w_fp4, w_scale_blocked, w_scale_2, y_bf16, M, N, K, y_padded,
                                         stream_ptr);
 }
 

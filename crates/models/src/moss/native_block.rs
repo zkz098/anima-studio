@@ -171,7 +171,7 @@ impl NativeMossBlock {
     fn run_attention(&self, y: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor> {
         let (b, s, dim) = y.dims3()?;
         let scale = 1.0f32 / (self.head_dim as f32).sqrt();
-        let (q_b, k_b, v_b) = match &self.qkv {
+        let attn = match &self.qkv {
             NativeMossQkv::Fused(l) => {
                 let qkv = l.forward(y)?;
                 let stride = 3 * dim;
@@ -197,13 +197,15 @@ impl NativeMossBlock {
                     dim,
                     EPS,
                 )?;
-                let v_b = qkv.narrow(2, 2 * dim, dim)?.contiguous()?.reshape((
-                    b,
-                    s,
-                    self.num_heads,
-                    self.head_dim,
-                ))?;
-                (q_b, k_b, v_b)
+                anima_cuda_ops::native::attn_bshd_strided_v_auto(
+                    &q_b,
+                    &k_b,
+                    &qkv,
+                    stride,
+                    2 * dim,
+                    scale,
+                    false,
+                )?
             }
             NativeMossQkv::Separate(qkv) => {
                 let qt = qkv[0].forward(y)?;
@@ -234,14 +236,10 @@ impl NativeMossBlock {
                 let v_b = vt
                     .contiguous()?
                     .reshape((b, s, self.num_heads, self.head_dim))?;
-                (q_b, k_b, v_b)
+                anima_cuda_ops::native::attn_bshd_auto(&q_b, &k_b, &v_b, scale, false)?
             }
         };
-        let q_h = q_b.transpose(1, 2)?.contiguous()?;
-        let k_h = k_b.transpose(1, 2)?.contiguous()?;
-        let v_h = v_b.transpose(1, 2)?.contiguous()?;
-        let attn = anima_cuda_ops::native::flash_attn_bf16(&q_h, &k_h, &v_h, scale, false)?;
-        Ok(attn.transpose(1, 2)?.contiguous()?.reshape((b, s, dim))?)
+        Ok(attn.reshape((b, s, dim))?)
     }
 
     pub fn forward(

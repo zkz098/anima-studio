@@ -161,3 +161,81 @@ pub fn sage2pp_qkv_rope_bshd_bf16(
     check_rc("anima_sage2pp_qkv_rope_bshd_bf16", rc)?;
     Ok(out)
 }
+
+fn flash_attn_bshd_fallback(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    sm_scale: f32,
+    is_causal: bool,
+) -> Result<Tensor> {
+    let (_b, _sq, h, _d) = q.dims4()?;
+    let (_bk, _sk, h_k, _dk) = k.dims4()?;
+    if h != h_k {
+        return Err(Error::ShapeMismatch(format!(
+            "flash_attn_bf16 fallback requires h == h_k, got {h} vs {h_k}"
+        )));
+    }
+    let qt = q.transpose(1, 2)?.contiguous()?;
+    let kt = k.transpose(1, 2)?.contiguous()?;
+    let vt = v.transpose(1, 2)?.contiguous()?;
+    flash_attn_bf16(&qt, &kt, &vt, sm_scale, is_causal)?
+        .transpose(1, 2)?
+        .contiguous()
+}
+
+/// BSHD attention dispatcher selecting SageAttention2++ when enabled and falling back to BHSD `flash_attn_bf16`.
+pub fn attn_bshd_auto(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    sm_scale: f32,
+    is_causal: bool,
+) -> Result<Tensor> {
+    let (_b, _sq, h, d) = q.dims4()?;
+    let (_bk, _sk, h_k, _dk) = k.dims4()?;
+    if crate::selected_attn_backend() == crate::AttnBackend::Sage
+        && (d == 64 || d == 128)
+        && h_k > 0
+        && h.is_multiple_of(h_k)
+        && q.dtype() == DType::BF16
+    {
+        return sage2pp_bshd_bf16(q, k, v, h_k * d, 0, sm_scale, is_causal);
+    }
+    flash_attn_bshd_fallback(q, k, v, sm_scale, is_causal)
+}
+
+/// BSHD attention dispatcher with strided V (`v_packed` shaped `[B, Sk, >= v_col_offset + H_k*D]`).
+pub fn attn_bshd_strided_v_auto(
+    q: &Tensor,
+    k: &Tensor,
+    v_packed: &Tensor,
+    v_row_stride: usize,
+    v_col_offset: usize,
+    sm_scale: f32,
+    is_causal: bool,
+) -> Result<Tensor> {
+    let (_b, _sq, h, d) = q.dims4()?;
+    let (bk, sk, h_k, dk) = k.dims4()?;
+    if crate::selected_attn_backend() == crate::AttnBackend::Sage
+        && (d == 64 || d == 128)
+        && h_k > 0
+        && h.is_multiple_of(h_k)
+        && q.dtype() == DType::BF16
+    {
+        return sage2pp_bshd_bf16(
+            q,
+            k,
+            v_packed,
+            v_row_stride,
+            v_col_offset,
+            sm_scale,
+            is_causal,
+        );
+    }
+    let v = v_packed
+        .narrow(2, v_col_offset, h_k * dk)?
+        .contiguous()?
+        .reshape((bk, sk, h_k, dk))?;
+    flash_attn_bshd_fallback(q, k, &v, sm_scale, is_causal)
+}

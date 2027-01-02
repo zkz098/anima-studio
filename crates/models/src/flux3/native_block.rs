@@ -236,7 +236,7 @@ impl NativeFlux3Block {
         n: usize,
     ) -> Result<Tensor> {
         let scale = 1.0f32 / (self.head_dim as f32).sqrt();
-        let (q_b, k_b, v_b) = match qkv {
+        let attn = match qkv {
             NativeQkvOut::Fused(qkv) => {
                 let stride = 3 * self.hidden_size;
                 let q_b = anima_cuda_ops::native::fused_rmsnorm_rope_interleaved_bshd_bf16(
@@ -261,11 +261,15 @@ impl NativeFlux3Block {
                     self.hidden_size,
                     EPS,
                 )?;
-                let v_b = qkv
-                    .narrow(2, 2 * self.hidden_size, self.hidden_size)?
-                    .contiguous()?
-                    .reshape((b, n, self.num_heads, self.head_dim))?;
-                (q_b, k_b, v_b)
+                anima_cuda_ops::native::attn_bshd_strided_v_auto(
+                    &q_b,
+                    &k_b,
+                    &qkv,
+                    stride,
+                    2 * self.hidden_size,
+                    scale,
+                    false,
+                )?
             }
             NativeQkvOut::Split(q, k, v) => {
                 let q_b = anima_cuda_ops::native::fused_rmsnorm_rope_interleaved_bshd_bf16(
@@ -293,17 +297,10 @@ impl NativeFlux3Block {
                 let v_b = v
                     .contiguous()?
                     .reshape((b, n, self.num_heads, self.head_dim))?;
-                (q_b, k_b, v_b)
+                anima_cuda_ops::native::attn_bshd_auto(&q_b, &k_b, &v_b, scale, false)?
             }
         };
-        let q_h = q_b.transpose(1, 2)?.contiguous()?;
-        let k_h = k_b.transpose(1, 2)?.contiguous()?;
-        let v_h = v_b.transpose(1, 2)?.contiguous()?;
-        let attn = anima_cuda_ops::native::flash_attn_bf16(&q_h, &k_h, &v_h, scale, false)?;
-        let ctx = attn
-            .transpose(1, 2)?
-            .contiguous()?
-            .reshape((b, n, self.hidden_size))?;
+        let ctx = attn.reshape((b, n, self.hidden_size))?;
         self.attn_out.forward(&ctx)
     }
 

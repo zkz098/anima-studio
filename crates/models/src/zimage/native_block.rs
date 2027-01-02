@@ -148,20 +148,16 @@ impl NativeZImageBlock {
             q_dim,
             eps,
         )?;
-        let v_bshd = qkv
-            .narrow(2, q_dim + kv_dim, kv_dim)?
-            .contiguous()?
-            .reshape((b, seq, self.n_kv_heads, self.head_dim))?;
-
-        let q_bhsd = q_bshd.transpose(1, 2)?.contiguous()?;
-        let k_bhsd = k_bshd.transpose(1, 2)?.contiguous()?;
-        let v_bhsd = v_bshd.transpose(1, 2)?.contiguous()?;
-        let attn =
-            anima_cuda_ops::native::flash_attn_bf16(&q_bhsd, &k_bhsd, &v_bhsd, scale, false)?;
-        let ctx = attn
-            .transpose(1, 2)?
-            .contiguous()?
-            .reshape((b, seq, q_dim))?;
+        let attn = anima_cuda_ops::native::attn_bshd_strided_v_auto(
+            &q_bshd,
+            &k_bshd,
+            &qkv,
+            qkv_stride,
+            q_dim + kv_dim,
+            scale,
+            false,
+        )?;
+        let ctx = attn.reshape((b, seq, q_dim))?;
         self.out.forward(&ctx)
     }
 

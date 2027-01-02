@@ -382,7 +382,7 @@ __global__ void quantize_bf16_to_nvfp4_blocked_kernel(const __nv_bfloat16* __res
 int run_block_scaled_matmul(DeviceState& st, cudaDataType_t ab_type, cublasLtMatmulMatrixScale_t scale_mode,
                             const void* w_ptr, const void* w_scale_ptr, const void* x_q_ptr, const void* x_scale_ptr,
                             void* y_ptr, int M, int M_pad, int N, int K, const void* alpha_ptr,
-                            cublasLtPointerMode_t ptr_mode, cudaStream_t stream, float beta_val) {
+                            cublasLtPointerMode_t ptr_mode, cudaStream_t stream, float beta_val, bool y_is_padded) {
     int has_beta = (beta_val != 0.0f) ? 1 : 0;
     auto key = std::make_tuple(static_cast<int>(ab_type), static_cast<int>(ptr_mode), M_pad, N, K, has_beta);
 
@@ -390,7 +390,7 @@ int run_block_scaled_matmul(DeviceState& st, cudaDataType_t ab_type, cublasLtMat
                                ? static_cast<const void*>(has_beta ? st.beta_one : st.beta_zero)
                                : &beta_val;
     void* d_out = y_ptr;
-    if (M_pad != M) {
+    if (M_pad != M && !y_is_padded) {
         if (!st.ensure_y_pad(static_cast<size_t>(M_pad) * N)) {
             return -14;
         }
@@ -475,7 +475,7 @@ int run_block_scaled_matmul(DeviceState& st, cudaDataType_t ab_type, cublasLtMat
         return -15;
     }
 
-    if (M_pad != M) {
+    if (M_pad != M && !y_is_padded) {
         cudaMemcpyAsync(y_ptr, d_out, static_cast<size_t>(M) * N * sizeof(__nv_bfloat16), cudaMemcpyDeviceToDevice,
                         stream);
     }
@@ -486,7 +486,7 @@ int run_block_scaled_matmul(DeviceState& st, cudaDataType_t ab_type, cublasLtMat
 extern "C" {
 
 int anima_mxfp8_linear_bf16(const void* x_bf16, const void* w_fp8, const void* w_scale_blocked, void* y_bf16, int M,
-                            int N, int K, void* stream_ptr) {
+                            int N, int K, int y_padded, void* stream_ptr) {
     if ((K % 32) != 0 || (N % 16) != 0) return -1;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     DeviceState& st = anima_bw_get_state();
@@ -511,11 +511,11 @@ int anima_mxfp8_linear_bf16(const void* x_bf16, const void* w_fp8, const void* w
     float alpha = 1.0f;
     return run_block_scaled_matmul(st, CUDA_R_8F_E4M3, CUBLASLT_MATMUL_MATRIX_SCALE_VEC32_UE8M0, w_fp8, w_scale_blocked,
                                    st.x_q, st.x_scale, y_bf16, M, M_pad, N, K, &alpha, CUBLASLT_POINTER_MODE_HOST,
-                                   stream);
+                                   stream, 0.0f, y_padded != 0);
 }
 
 int anima_nvfp4_linear_bf16(const void* x_bf16, const void* w_fp4, const void* w_scale_blocked, float w_scale_2,
-                            void* y_bf16, int M, int N, int K, void* stream_ptr) {
+                            void* y_bf16, int M, int N, int K, int y_padded, void* stream_ptr) {
     if ((K % 16) != 0 || (N % 16) != 0) return -1;
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     DeviceState& st = anima_bw_get_state();
@@ -562,7 +562,7 @@ int anima_nvfp4_linear_bf16(const void* x_bf16, const void* w_fp4, const void* w
 
     return run_block_scaled_matmul(st, CUDA_R_4F_E2M1, CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3, w_fp4, w_scale_blocked,
                                    st.x_q, st.x_scale, y_bf16, M, M_pad, N, K, st.alpha_buf,
-                                   CUBLASLT_POINTER_MODE_DEVICE, stream);
+                                   CUBLASLT_POINTER_MODE_DEVICE, stream, 0.0f, y_padded != 0);
 }
 
 } // extern "C"
