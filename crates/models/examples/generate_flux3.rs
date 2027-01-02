@@ -61,22 +61,46 @@ fn run() -> Result<()> {
 
     let dit = NativeFlux3DiT::load(&dit_path, &device, DType::BF16, None)?;
     let channels = dit.config.in_channels;
+    let is_flow_map = dit.config.flow_map;
+    let width = 1024usize;
+    let height = 1024usize;
     let opts = NativeSamplerOptions {
-        width: 512,
-        height: 512,
-        steps: 8,
-        cfg: 1.0,
-        shift: 3.0,
+        width,
+        height,
+        steps: if is_flow_map { 8 } else { 28 },
+        cfg: if is_flow_map { 1.0 } else { 4.0 },
+        shift: 1.93586,
         seed: 42,
         sampler: NativeSamplerKind::Euler,
         scheduler: SchedulerKind::Simple,
         ..Default::default()
     };
-    let (sigmas, x_init, blend, _done) =
-        prepare_native_flow_init(channels, 32, 32, &opts, &device)?;
-    let prep_pos = (!dit.config.flow_map)
+    let find_next_sigma = |sigmas: &[f32], cur: f32| -> f32 {
+        let mut best_i = 0usize;
+        let mut best_d = f32::INFINITY;
+        for (i, &s) in sigmas.iter().enumerate() {
+            let d = (s - cur).abs();
+            if d < best_d {
+                best_d = d;
+                best_i = i;
+            }
+        }
+        sigmas[(best_i + 1).min(sigmas.len() - 1)]
+    };
+    let (sigmas, x_init, blend, _done) = prepare_native_flow_init(
+        channels,
+        (height / 16).max(1),
+        (width / 16).max(1),
+        &opts,
+        &device,
+    )?;
+    let prep_pos = (!is_flow_map)
         .then(|| dit.preprocess_conds(&pos_ctx, &[], None))
         .transpose()?;
+    let prep_neg = (!is_flow_map && (opts.cfg - 1.0).abs() > 1e-4)
+        .then(|| dit.preprocess_conds(&neg_ctx, &[], None))
+        .transpose()?;
+    let sigmas_ref = sigmas.clone();
     let latent = native_integrate_flow_matching(
         x_init,
         &sigmas,
@@ -84,10 +108,24 @@ fn run() -> Result<()> {
         blend.as_ref(),
         |x_cur, sigma_val, _| {
             let x_bf = x_cur.to_dtype(DType::BF16)?;
-            let v_pos =
-                dit.forward_flux3(&x_bf, &[sigma_val], None, &pos_ctx, &[], prep_pos.as_ref())?;
+            let target_t = is_flow_map.then(|| [find_next_sigma(&sigmas_ref, sigma_val)]);
+            let v_pos = dit.forward_flux3(
+                &x_bf,
+                &[sigma_val],
+                target_t.as_ref().map(|a| a.as_slice()),
+                &pos_ctx,
+                &[],
+                prep_pos.as_ref(),
+            )?;
             if (opts.cfg - 1.0).abs() > 1e-4 {
-                let v_neg = dit.forward_flux3(&x_bf, &[sigma_val], None, &neg_ctx, &[], None)?;
+                let v_neg = dit.forward_flux3(
+                    &x_bf,
+                    &[sigma_val],
+                    target_t.as_ref().map(|a| a.as_slice()),
+                    &neg_ctx,
+                    &[],
+                    prep_neg.as_ref(),
+                )?;
                 return native_cfg_blend(&v_pos, &v_neg, opts.cfg);
             }
             Ok(v_pos.to_dtype(DType::F32)?)

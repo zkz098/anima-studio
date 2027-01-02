@@ -3,6 +3,7 @@ use anima_tensor::{DType, Device, Tensor, VarPrefix};
 use anyhow::{Result, bail};
 
 use super::AnimaConfig;
+use super::native_adapter::NativeLLMAdapter;
 use super::native_block::{NativeAnimaDiTBlock, NativeAnimaFinalLayer};
 use crate::common::native::NativeLinearLayer;
 
@@ -144,6 +145,7 @@ pub struct NativeAnimaRunCache {
 /// Full zero-Candle Anima DiT running 100% on `anima-tensor` + `anima_cuda_ops::native`.
 pub struct NativeAnimaDiT {
     pub cfg: AnimaConfig,
+    llm_adapter: Option<NativeLLMAdapter>,
     x_embedder: NativeLinearLayer,
     t_embedder: NativeTimestepEmbedding,
     t_embedding_norm: RmsNorm,
@@ -182,6 +184,12 @@ impl NativeAnimaDiT {
             )?);
         }
         let final_layer = NativeAnimaFinalLayer::load(&cfg, &vb.pp("final_layer"))?;
+        let adapter_vb = vb.pp("llm_adapter");
+        let llm_adapter = if adapter_vb.contains_tensor("embed.weight") {
+            Some(NativeLLMAdapter::load(cfg.adapter.clone(), &adapter_vb)?)
+        } else {
+            None
+        };
 
         let half_dim = d / 2;
         let log_10000 = -(10000.0f64.ln());
@@ -191,6 +199,7 @@ impl NativeAnimaDiT {
 
         Ok(Self {
             cfg,
+            llm_adapter,
             x_embedder,
             t_embedder,
             t_embedding_norm,
@@ -198,6 +207,22 @@ impl NativeAnimaDiT {
             final_layer,
             sin_freqs,
         })
+    }
+
+    pub fn has_llm_adapter(&self) -> bool {
+        self.llm_adapter.is_some()
+    }
+
+    pub fn preprocess_text_embeds(
+        &self,
+        qwen_embeds: &Tensor,
+        t5_ids: &[u32],
+        t5_weights: Option<&[f32]>,
+    ) -> Result<Tensor> {
+        match &self.llm_adapter {
+            Some(adapter) => adapter.preprocess_text_embeds(qwen_embeds, t5_ids, t5_weights),
+            None => Ok(qwen_embeds.clone()),
+        }
     }
 
     pub fn load(
@@ -370,6 +395,9 @@ impl NativeAnimaDiT {
     }
 
     pub fn move_to_device(&mut self, dev: &Device) -> Result<()> {
+        if let Some(adapter) = &mut self.llm_adapter {
+            adapter.move_to_device(dev)?;
+        }
         self.x_embedder.move_to_device(dev)?;
         self.t_embedder.move_to_device(dev)?;
         self.t_embedding_norm = self.t_embedding_norm.to_device(dev)?;
@@ -380,7 +408,11 @@ impl NativeAnimaDiT {
     }
 
     pub fn estimated_bytes(&self) -> usize {
-        self.x_embedder.estimated_bytes()
+        self.llm_adapter
+            .as_ref()
+            .map(NativeLLMAdapter::estimated_bytes)
+            .unwrap_or(0)
+            + self.x_embedder.estimated_bytes()
             + self.t_embedder.estimated_bytes()
             + self.t_embedding_norm.weight().nbytes()
             + self

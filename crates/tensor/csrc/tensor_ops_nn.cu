@@ -1,11 +1,18 @@
 #include "tensor_ops.h"
 #include "tensor_ops_common.cuh"
 
+#include <cstdio>
 #include <cstdlib>
 #include <cublasLt.h>
 #include <map>
 #include <mutex>
+#include <string>
 #include <tuple>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/stat.h>
+#endif
 
 namespace {
 
@@ -102,6 +109,22 @@ __global__ void groupnorm_nchw_kernel(const T* __restrict__ x, const T* __restri
     }
 }
 
+constexpr uint32_t ANIMA_LT_GEMM_CACHE_MAGIC = 0x414E474Du;
+constexpr uint32_t ANIMA_LT_GEMM_CACHE_VERSION = 1u;
+
+struct LtGemmCacheHeader {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t algo_bytes;
+    uint32_t reserved;
+};
+
+struct LtGemmCacheRecord {
+    int32_t k0, k1, k2, k3, k4, k5;
+    int64_t k6, k7, k8;
+    cublasLtMatmulAlgo_t algo;
+};
+
 using LtPlanKey = std::tuple<int, int, int, int, int, int, int64_t, int64_t, int64_t>;
 
 struct CachedLtPlan {
@@ -117,6 +140,9 @@ struct LtState {
     cublasLtHandle_t handle = nullptr;
     void* workspace = nullptr;
     std::map<LtPlanKey, CachedLtPlan> plan_cache;
+    bool disk_cache_loaded = false;
+    std::string autotune_cache_path;
+    std::map<LtPlanKey, cublasLtMatmulAlgo_t> disk_algo_cache;
 
     bool ensure() {
         if (!handle && cublasLtCreate(&handle) != CUBLAS_STATUS_SUCCESS) {
@@ -133,6 +159,120 @@ struct LtState {
 LtState& get_lt_state() {
     static LtState st;
     return st;
+}
+
+void ensure_dir_recursive_lt(const std::string& path) {
+#ifdef _WIN32
+    std::string cur;
+    for (char ch : path) {
+        cur.push_back(ch);
+        if ((ch == '\\' || ch == '/') && cur.size() > 3) {
+            CreateDirectoryA(cur.c_str(), nullptr);
+        }
+    }
+    CreateDirectoryA(path.c_str(), nullptr);
+#else
+    std::string cur;
+    for (char ch : path) {
+        cur.push_back(ch);
+        if (ch == '/' && cur.size() > 1) {
+            mkdir(cur.c_str(), 0755);
+        }
+    }
+    mkdir(path.c_str(), 0755);
+#endif
+}
+
+std::string resolve_lt_gemm_cache_path() {
+    std::string dir;
+    if (const char* env_dir = std::getenv("ANIMA_AUTOTUNE_CACHE_DIR")) {
+        if (env_dir[0] != '\0') dir = env_dir;
+    }
+#ifdef _WIN32
+    if (dir.empty()) {
+        if (const char* local = std::getenv("LOCALAPPDATA")) {
+            if (local[0] != '\0') dir = std::string(local) + "\\anima-studio\\cache";
+        }
+    }
+    const char sep = '\\';
+#else
+    if (dir.empty()) {
+        if (const char* xdg = std::getenv("XDG_CACHE_HOME")) {
+            if (xdg[0] != '\0') dir = std::string(xdg) + "/anima-studio";
+        } else if (const char* home = std::getenv("HOME")) {
+            if (home[0] != '\0') dir = std::string(home) + "/.cache/anima-studio";
+        }
+    }
+    const char sep = '/';
+#endif
+    if (dir.empty()) return {};
+    ensure_dir_recursive_lt(dir);
+
+    int dev = 0;
+    cudaGetDevice(&dev);
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess) return {};
+    size_t lt_ver = cublasLtGetVersion();
+    size_t ws_mb = LT_WORKSPACE_BYTES / (1024ULL * 1024ULL);
+    char fname[128];
+    std::snprintf(fname, sizeof(fname), "cublaslt_gemm_v1_sm%d%d_lt%zu_ws%zu.bin", prop.major, prop.minor, lt_ver,
+                  ws_mb);
+    return dir + sep + fname;
+}
+
+void ensure_disk_autotune_loaded(LtState& st) {
+    if (st.disk_cache_loaded) return;
+    st.disk_cache_loaded = true;
+    st.autotune_cache_path = resolve_lt_gemm_cache_path();
+    if (st.autotune_cache_path.empty()) return;
+
+    FILE* fp = std::fopen(st.autotune_cache_path.c_str(), "rb");
+    if (!fp) return;
+    LtGemmCacheHeader hdr{};
+    if (std::fread(&hdr, sizeof(hdr), 1, fp) == 1 && hdr.magic == ANIMA_LT_GEMM_CACHE_MAGIC &&
+        hdr.version == ANIMA_LT_GEMM_CACHE_VERSION && hdr.algo_bytes == sizeof(cublasLtMatmulAlgo_t)) {
+        LtGemmCacheRecord rec{};
+        while (std::fread(&rec, sizeof(rec), 1, fp) == 1) {
+            LtPlanKey k =
+                std::make_tuple(rec.k0, rec.k1, rec.k2, rec.k3, rec.k4, rec.k5, rec.k6, rec.k7, rec.k8);
+            st.disk_algo_cache[k] = rec.algo;
+        }
+    }
+    std::fclose(fp);
+}
+
+void append_disk_autotune_entry(const LtState& st, const LtPlanKey& key, const cublasLtMatmulAlgo_t& algo) {
+    if (st.autotune_cache_path.empty()) return;
+    FILE* check = std::fopen(st.autotune_cache_path.c_str(), "rb");
+    bool need_header = (check == nullptr);
+    if (check) {
+        LtGemmCacheHeader hdr{};
+        if (std::fread(&hdr, sizeof(hdr), 1, check) != 1 || hdr.magic != ANIMA_LT_GEMM_CACHE_MAGIC ||
+            hdr.version != ANIMA_LT_GEMM_CACHE_VERSION || hdr.algo_bytes != sizeof(cublasLtMatmulAlgo_t)) {
+            need_header = true;
+        }
+        std::fclose(check);
+    }
+    FILE* fp = std::fopen(st.autotune_cache_path.c_str(), need_header ? "wb" : "ab");
+    if (!fp) return;
+    if (need_header) {
+        LtGemmCacheHeader hdr{ANIMA_LT_GEMM_CACHE_MAGIC, ANIMA_LT_GEMM_CACHE_VERSION,
+                              static_cast<uint32_t>(sizeof(cublasLtMatmulAlgo_t)), 0u};
+        std::fwrite(&hdr, sizeof(hdr), 1, fp);
+    }
+    LtGemmCacheRecord rec{};
+    rec.k0 = std::get<0>(key);
+    rec.k1 = std::get<1>(key);
+    rec.k2 = std::get<2>(key);
+    rec.k3 = std::get<3>(key);
+    rec.k4 = std::get<4>(key);
+    rec.k5 = std::get<5>(key);
+    rec.k6 = std::get<6>(key);
+    rec.k7 = std::get<7>(key);
+    rec.k8 = std::get<8>(key);
+    rec.algo = algo;
+    std::fwrite(&rec, sizeof(rec), 1, fp);
+    std::fclose(fp);
 }
 
 void destroy_lt_plan(CachedLtPlan& p) {
@@ -219,6 +359,52 @@ void autotune_lt_algo(LtState& st, CachedLtPlan& plan, const cublasLtMatmulHeuri
     cudaEventDestroy(start);
 }
 
+int create_and_tune_lt_plan(LtState& st, const LtPlanKey& key, CachedLtPlan& plan, cudaDataType_t dtype, int batch,
+                            int m, int n, int k, int trans_b, int64_t stride_a, int64_t stride_b, int64_t stride_c,
+                            const void* a, const void* b, void* c, cudaStream_t stream) {
+    cublasLtMatmulPreference_t pref = nullptr;
+    int init_rc = init_gemm_plan(plan, dtype, batch, m, n, k, trans_b, stride_a, stride_b, stride_c, &pref);
+    if (init_rc != 0) {
+        if (pref) cublasLtMatmulPreferenceDestroy(pref);
+        destroy_lt_plan(plan);
+        return init_rc;
+    }
+    constexpr int MAX_ALGOS = 16;
+    cublasLtMatmulHeuristicResult_t heurs[MAX_ALGOS];
+    int returned = 0;
+    cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(st.handle, plan.op, plan.a, plan.b, plan.c, plan.c, pref,
+                                                       MAX_ALGOS, heurs, &returned);
+    cublasLtMatmulPreferenceDestroy(pref);
+    if (hs != CUBLAS_STATUS_SUCCESS || returned == 0) {
+        destroy_lt_plan(plan);
+        return hs != CUBLAS_STATUS_SUCCESS ? static_cast<int>(hs) : -5;
+    }
+    plan.algo = heurs[0].algo;
+    static const bool no_autotune = (std::getenv("ANIMA_NO_AUTOTUNE") != nullptr);
+    if (no_autotune) {
+        return 0;
+    }
+    ensure_disk_autotune_loaded(st);
+    auto dit = st.disk_algo_cache.find(key);
+    if (dit != st.disk_algo_cache.end()) {
+        cublasLtMatmulHeuristicResult_t check_res{};
+        if (cublasLtMatmulAlgoCheck(st.handle, plan.op, plan.a, plan.b, plan.c, plan.c, &dit->second, &check_res) ==
+                CUBLAS_STATUS_SUCCESS &&
+            check_res.workspaceSize <= LT_WORKSPACE_BYTES) {
+            plan.algo = dit->second;
+            return 0;
+        }
+    }
+    cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+    if (returned > 1 && cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
+        cap_status == cudaStreamCaptureStatusNone) {
+        autotune_lt_algo(st, plan, heurs, returned, a, b, c, stream);
+        st.disk_algo_cache[key] = plan.algo;
+        append_disk_autotune_entry(st, key, plan.algo);
+    }
+    return 0;
+}
+
 template <typename T>
 int run_gemm_lt(cudaDataType_t dtype, const void* a, const void* b, const void* bias_or_null, void* c, int batch, int m,
                 int n, int k, int trans_b, int64_t stride_a, int64_t stride_b, int64_t stride_c, void* stream_ptr) {
@@ -236,30 +422,10 @@ int run_gemm_lt(cudaDataType_t dtype, const void* a, const void* b, const void* 
     auto it = st.plan_cache.find(key);
     if (it == st.plan_cache.end()) {
         CachedLtPlan plan;
-        cublasLtMatmulPreference_t pref = nullptr;
-        int init_rc = init_gemm_plan(plan, dtype, batch, m, n, k, trans_b, stride_a, stride_b, stride_c, &pref);
-        if (init_rc != 0) {
-            if (pref) cublasLtMatmulPreferenceDestroy(pref);
-            destroy_lt_plan(plan);
-            return init_rc;
-        }
-        constexpr int MAX_ALGOS = 16;
-        cublasLtMatmulHeuristicResult_t heurs[MAX_ALGOS];
-        int returned = 0;
-        cublasStatus_t hs =
-            cublasLtMatmulAlgoGetHeuristic(st.handle, plan.op, plan.a, plan.b, plan.c, plan.c, pref, MAX_ALGOS, heurs,
-                                           &returned);
-        cublasLtMatmulPreferenceDestroy(pref);
-        if (hs != CUBLAS_STATUS_SUCCESS || returned == 0) {
-            destroy_lt_plan(plan);
-            return hs != CUBLAS_STATUS_SUCCESS ? static_cast<int>(hs) : -5;
-        }
-        plan.algo = heurs[0].algo;
-        static const bool no_autotune = (std::getenv("ANIMA_NO_AUTOTUNE") != nullptr);
-        cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
-        if (!no_autotune && returned > 1 && cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess &&
-            cap_status == cudaStreamCaptureStatusNone) {
-            autotune_lt_algo(st, plan, heurs, returned, a, b, c, stream);
+        int rc = create_and_tune_lt_plan(st, key, plan, dtype, batch, m, n, k, trans_b, stride_a, stride_b, stride_c,
+                                         a, b, c, stream);
+        if (rc != 0) {
+            return rc;
         }
         it = st.plan_cache.emplace(key, plan).first;
     }

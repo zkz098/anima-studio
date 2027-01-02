@@ -652,6 +652,12 @@ impl NativeQwen3TextEncoder {
         ))
     }
 
+    pub fn encode_token_ids(&self, ids: &[u32], device: &Device) -> Result<Tensor> {
+        let mask = vec![1u8; ids.len()];
+        let pos_ids: Vec<u32> = (0..ids.len() as u32).collect();
+        self.backbone.forward_tokens(ids, &mask, &pos_ids, device)
+    }
+
     pub fn encode_text(&self, text: &str, device: &Device) -> Result<Tensor> {
         let formatted = crate::common::qwen3::format_qwen3_prompt(text, self.prompt_profile);
         let enc = self
