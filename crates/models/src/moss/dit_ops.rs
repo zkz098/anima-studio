@@ -1,5 +1,7 @@
+use std::sync::{Mutex, OnceLock};
+
 use anyhow::Result;
-use candle_core::{DType, Device, Tensor};
+use candle_core::{DType, Device, DeviceLocation, Tensor};
 use candle_nn::RmsNorm;
 
 pub(super) const EPS: f64 = 1e-6;
@@ -18,6 +20,17 @@ pub(super) fn situ(hidden: &Tensor, gate: &Tensor) -> Result<Tensor> {
 }
 
 pub(super) fn rms_norm_weight(x: &Tensor, weight: &Tensor, eps: f64) -> Result<Tensor> {
+    #[cfg(feature = "cuda")]
+    if x.device().is_cuda()
+        && x.dtype() == DType::BF16
+        && weight.dtype() == DType::BF16
+        && x.rank() >= 2
+        && anima_cuda_ops::cuda_available()
+    {
+        return Ok(anima_cuda_ops::fused_modulated_rmsnorm_bf16(
+            x, weight, None, None, eps as f32,
+        )?);
+    }
     let dt = x.dtype();
     let x32 = x.to_dtype(DType::F32)?;
     let w32 = weight.to_dtype(DType::F32)?;
@@ -33,11 +46,64 @@ pub(super) fn modulated_rms_norm(
     scale: &Tensor,
     shift: &Tensor,
 ) -> Result<Tensor> {
+    #[cfg(feature = "cuda")]
+    if x.device().is_cuda()
+        && x.dtype() == DType::BF16
+        && norm.weight().dtype() == DType::BF16
+        && scale.dtype() == DType::BF16
+        && shift.dtype() == DType::BF16
+        && anima_cuda_ops::cuda_available()
+    {
+        return Ok(anima_cuda_ops::fused_modulated_rmsnorm_bf16(
+            x,
+            norm.weight(),
+            Some(scale),
+            Some(shift),
+            EPS as f32,
+        )?);
+    }
     let normed = rms_norm_weight(x, norm.weight(), EPS)?;
     let one_plus_scale = (scale + 1.0)?;
     Ok(normed
         .broadcast_mul(&one_plus_scale)?
         .broadcast_add(shift)?)
+}
+
+pub(super) fn residual_gate(x: &Tensor, y: &Tensor, gate: &Tensor) -> Result<Tensor> {
+    #[cfg(feature = "cuda")]
+    if x.device().is_cuda()
+        && x.dtype() == DType::BF16
+        && y.dtype() == DType::BF16
+        && gate.dtype() == DType::BF16
+        && anima_cuda_ops::cuda_available()
+    {
+        return Ok(anima_cuda_ops::moss_residual_gate_bf16(x, y, gate)?);
+    }
+    Ok((x + y.broadcast_mul(gate)?)?)
+}
+
+type RopeCacheEntry = (usize, usize, usize, usize, DeviceLocation, Tensor, Tensor);
+
+pub(super) fn cached_moss_rope(
+    h: usize,
+    w: usize,
+    text_len: usize,
+    head_dim: usize,
+    device: &Device,
+) -> Result<(Tensor, Tensor)> {
+    static CACHE: OnceLock<Mutex<Option<RopeCacheEntry>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    let loc = device.location();
+    if let Some((ch, cw, ct, cd, cloc, cos, sin)) =
+        cache.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+        && (*ch, *cw, *ct, *cd, *cloc) == (h, w, text_len, head_dim, loc)
+    {
+        return Ok((cos.clone(), sin.clone()));
+    }
+    let (cos, sin) = compute_moss_rope(h, w, text_len, head_dim, device)?;
+    *cache.lock().unwrap_or_else(|e| e.into_inner()) =
+        Some((h, w, text_len, head_dim, loc, cos.clone(), sin.clone()));
+    Ok((cos, sin))
 }
 
 /// Flux-style sinusoidal timestep embedding (`time_factor = 1000.0`, `max_period = 10000.0`).
@@ -133,6 +199,71 @@ pub(super) fn apply_rope_split_half(x: &Tensor, cos: &Tensor, sin: &Tensor) -> R
 }
 
 #[allow(clippy::too_many_arguments)]
+pub(super) fn run_moss_attention_fused_qkv(
+    qkv: &Tensor,
+    q_norm: &RmsNorm,
+    k_norm: &RmsNorm,
+    cos: &Tensor,
+    sin: &Tensor,
+    num_heads: usize,
+) -> Result<Tensor> {
+    let total_dim = qkv.dims()[2];
+    let dim = total_dim / 3;
+
+    #[cfg(feature = "cuda")]
+    {
+        let (b, n, _) = qkv.dims3()?;
+        let head_dim = dim / num_heads;
+        let scale = 1.0f32 / (head_dim as f32).sqrt();
+        if qkv.device().is_cuda()
+            && qkv.dtype() == DType::BF16
+            && matches!(head_dim, 64 | 128)
+            && anima_cuda_ops::cuda_available()
+            && anima_cuda_ops::selected_attn_backend() != anima_cuda_ops::AttnBackend::Sdpa
+        {
+            let qkv_c = qkv.contiguous()?;
+            let q_r = anima_cuda_ops::fused_rmsnorm_rope_split_half_bshd_bf16(
+                &qkv_c,
+                q_norm.weight(),
+                cos,
+                sin,
+                num_heads,
+                head_dim,
+                total_dim,
+                0,
+                EPS as f32,
+            )?;
+            let k_r = anima_cuda_ops::fused_rmsnorm_rope_split_half_bshd_bf16(
+                &qkv_c,
+                k_norm.weight(),
+                cos,
+                sin,
+                num_heads,
+                head_dim,
+                total_dim,
+                dim,
+                EPS as f32,
+            )?;
+            let out_bshd = anima_cuda_ops::attn_bshd_strided_v_auto(
+                &q_r,
+                &k_r,
+                &qkv_c,
+                total_dim,
+                2 * dim,
+                scale,
+                false,
+            )?;
+            return Ok(out_bshd.reshape((b, n, dim))?);
+        }
+    }
+
+    let q = qkv.narrow(2, 0, dim)?;
+    let k = qkv.narrow(2, dim, dim)?;
+    let v = qkv.narrow(2, 2 * dim, dim)?;
+    run_moss_attention(&q, &k, &v, q_norm, k_norm, cos, sin, num_heads)
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn run_moss_attention(
     q: &Tensor,
     k: &Tensor,
@@ -145,32 +276,49 @@ pub(super) fn run_moss_attention(
 ) -> Result<Tensor> {
     let (b, n, dim) = q.dims3()?;
     let head_dim = dim / num_heads;
+    let scale = 1.0f32 / (head_dim as f32).sqrt();
+
+    #[cfg(feature = "cuda")]
+    if q.device().is_cuda()
+        && q.dtype() == DType::BF16
+        && matches!(head_dim, 64 | 128)
+        && anima_cuda_ops::cuda_available()
+        && anima_cuda_ops::selected_attn_backend() != anima_cuda_ops::AttnBackend::Sdpa
+    {
+        let q_r = anima_cuda_ops::fused_rmsnorm_rope_split_half_bshd_bf16(
+            q,
+            q_norm.weight(),
+            cos,
+            sin,
+            num_heads,
+            head_dim,
+            dim,
+            0,
+            EPS as f32,
+        )?;
+        let k_r = anima_cuda_ops::fused_rmsnorm_rope_split_half_bshd_bf16(
+            k,
+            k_norm.weight(),
+            cos,
+            sin,
+            num_heads,
+            head_dim,
+            dim,
+            0,
+            EPS as f32,
+        )?;
+        let v4 = v.reshape((b, n, num_heads, head_dim))?.contiguous()?;
+        let out_bshd = anima_cuda_ops::attn_bshd_auto(&q_r, &k_r, &v4, scale, false)?;
+        return Ok(out_bshd.reshape((b, n, dim))?);
+    }
+
     let q4 = q.reshape((b, n, num_heads, head_dim))?;
     let k4 = k.reshape((b, n, num_heads, head_dim))?;
     let v4 = v.reshape((b, n, num_heads, head_dim))?;
-
     let q_n = rms_norm_weight(&q4, q_norm.weight(), EPS)?;
     let k_n = rms_norm_weight(&k4, k_norm.weight(), EPS)?;
     let q_r = apply_rope_split_half(&q_n, cos, sin)?;
     let k_r = apply_rope_split_half(&k_n, cos, sin)?;
-
-    let scale = 1.0f32 / (head_dim as f32).sqrt();
-
-    #[cfg(feature = "cuda")]
-    if q_r.device().is_cuda()
-        && q_r.dtype() == DType::BF16
-        && head_dim == 128
-        && anima_cuda_ops::cuda_available()
-    {
-        let q_bh = q_r.permute([0, 2, 1, 3])?.contiguous()?;
-        let k_bh = k_r.permute([0, 2, 1, 3])?.contiguous()?;
-        let v_bh = v4.permute([0, 2, 1, 3])?.contiguous()?;
-        let out_bh = anima_cuda_ops::flash_attn_bf16(&q_bh, &k_bh, &v_bh, scale, false)?;
-        return Ok(out_bh
-            .permute([0, 2, 1, 3])?
-            .contiguous()?
-            .reshape((b, n, dim))?);
-    }
 
     let q_bh = q_r
         .permute([0, 2, 1, 3])?

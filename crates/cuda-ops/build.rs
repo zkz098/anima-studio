@@ -4,12 +4,13 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::SystemTime;
 
-const BW_SOURCES: [&str; 11] = [
+const BW_SOURCES: [&str; 12] = [
     "csrc/bw/bw_attn.cu",
     "csrc/bw/bw_common.cu",
     "csrc/bw/bw_cudnn.cu",
     "csrc/bw/bw_fbcache.cu",
     "csrc/bw/bw_fused_norm.cu",
+    "csrc/bw/bw_moss.cu",
     "csrc/bw/bw_mxfp8.cu",
     "csrc/bw/bw_nvfp4_adaln.cu",
     "csrc/bw/bw_nvfp4_gelu.cu",

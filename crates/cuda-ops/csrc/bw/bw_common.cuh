@@ -52,6 +52,9 @@ struct DeviceState {
     __nv_bfloat16* y_pad = nullptr;
     size_t y_pad_cap = 0;
 
+    int32_t* y_i32 = nullptr;
+    size_t y_i32_cap = 0;
+
     float* amax_buf = nullptr;
     float* alpha_buf = nullptr;
     float* beta_zero = nullptr;
@@ -212,6 +215,20 @@ struct DeviceState {
             return false;
         }
         y_pad_cap = alloc;
+        return true;
+    }
+
+    bool ensure_y_i32(size_t elems) {
+        size_t bytes = elems * sizeof(int32_t);
+        if (bytes <= y_i32_cap) return true;
+        if (y_i32) cudaFree(y_i32);
+        size_t alloc = bytes + (bytes >> 2);
+        if (cudaMalloc(&y_i32, alloc) != cudaSuccess) {
+            y_i32 = nullptr;
+            y_i32_cap = 0;
+            return false;
+        }
+        y_i32_cap = alloc;
         return true;
     }
 

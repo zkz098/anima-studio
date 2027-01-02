@@ -38,8 +38,8 @@ impl MossImageConfig {
 }
 
 use super::dit_ops::{
-    EPS, compute_moss_rope, modulated_rms_norm, rms_norm_weight, run_moss_attention, situ,
-    timestep_embedding,
+    EPS, cached_moss_rope, modulated_rms_norm, residual_gate, rms_norm_weight, run_moss_attention,
+    run_moss_attention_fused_qkv, situ, timestep_embedding,
 };
 
 fn load_dense_linear(vb: VarBuilder, in_dim: usize, out_dim: usize, bias: bool) -> Result<Linear> {
@@ -279,8 +279,6 @@ impl MossQkv {
 #[derive(Debug, Clone)]
 struct MossBlock {
     num_heads: usize,
-    dim: usize,
-    ffn_dim: usize,
     norm1: RmsNorm,
     norm2: RmsNorm,
     q_norm: RmsNorm,
@@ -337,8 +335,6 @@ impl MossBlock {
         };
         Ok(Self {
             num_heads: cfg.num_heads,
-            dim,
-            ffn_dim,
             norm1: load_rms_norm(vb.pp("norm1"), dim)?,
             norm2: load_rms_norm(vb.pp("norm2"), dim)?,
             q_norm: load_rms_norm(vb.pp("q_norm"), head_dim)?,
@@ -376,37 +372,39 @@ impl MossBlock {
         sin: &Tensor,
     ) -> Result<Tensor> {
         let y = modulated_rms_norm(x, &self.norm1, &mods[1], &mods[0])?;
-        let (q, k, v) = match &self.qkv {
+        let attn_out = match &self.qkv {
             MossQkv::Fused(l) => {
                 let qkv = l.forward(&y)?;
-                (
-                    qkv.narrow(2, 0, self.dim)?,
-                    qkv.narrow(2, self.dim, self.dim)?,
-                    qkv.narrow(2, 2 * self.dim, self.dim)?,
-                )
+                run_moss_attention_fused_qkv(
+                    &qkv,
+                    &self.q_norm,
+                    &self.k_norm,
+                    cos,
+                    sin,
+                    self.num_heads,
+                )?
             }
-            MossQkv::Separate { q, k, v } => (q.forward(&y)?, k.forward(&y)?, v.forward(&y)?),
+            MossQkv::Separate { q, k, v } => {
+                let (q, k, v) = (q.forward(&y)?, k.forward(&y)?, v.forward(&y)?);
+                run_moss_attention(
+                    &q,
+                    &k,
+                    &v,
+                    &self.q_norm,
+                    &self.k_norm,
+                    cos,
+                    sin,
+                    self.num_heads,
+                )?
+            }
         };
-        let attn_out = run_moss_attention(
-            &q,
-            &k,
-            &v,
-            &self.q_norm,
-            &self.k_norm,
-            cos,
-            sin,
-            self.num_heads,
-        )?;
         let o_out = self.o.forward(&attn_out)?;
-        let x = (x + o_out.broadcast_mul(&mods[2])?)?;
+        let x = residual_gate(x, &o_out, &mods[2])?;
 
         let y2 = modulated_rms_norm(&x, &self.norm2, &mods[4], &mods[3])?;
         let ug = self.ffn_up_gate.forward(&y2)?;
-        let hidden = ug.narrow(2, 0, self.ffn_dim)?;
-        let gate = ug.narrow(2, self.ffn_dim, self.ffn_dim)?;
-        let act = situ(&hidden, &gate)?;
-        let ffn_out = self.ffn_down.forward(&act)?;
-        Ok((x + ffn_out.broadcast_mul(&mods[5])?)?)
+        let ffn_out = self.ffn_down.forward_after_situ(&ug)?;
+        residual_gate(&x, &ffn_out, &mods[5])
     }
 
     fn move_to_device(&mut self, dev: &Device) -> Result<()> {
@@ -608,7 +606,7 @@ impl MossImageDiT {
         let ctx_in = context.to_dtype(self.compute_dtype)?;
         let dim = self.config.dim;
 
-        let (cos, sin) = compute_moss_rope(h, w, text_len, self.config.head_dim(), x_in.device())?;
+        let (cos, sin) = cached_moss_rope(h, w, text_len, self.config.head_dim(), x_in.device())?;
         let cos_txt = cos.i((.., img_len..img_len + text_len, .., ..))?;
         let sin_txt = sin.i((.., img_len..img_len + text_len, .., ..))?;
 

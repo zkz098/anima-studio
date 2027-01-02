@@ -1,6 +1,6 @@
 use anyhow::Result;
 use candle_core::{DType, Device, IndexOp, Tensor};
-use candle_nn::{Conv1d, Conv1dConfig, Linear, Module, VarBuilder};
+use candle_nn::{Conv1d, Conv1dConfig, Linear, VarBuilder};
 
 use super::text_encoder::Qwen35Config;
 use crate::common::{LinearLayer, NativeQuantWeights};
@@ -366,9 +366,25 @@ impl GatedDeltaNet {
         let b_gate = self.in_proj_b.forward(x)?;
         let a_gate = self.in_proj_a.forward(x)?;
 
-        let mixed = proj.permute([0, 2, 1])?.contiguous()?; // [B, conv_dim, S]
-        let conv_out = self.conv1d.forward(&mixed)?.narrow(2, 0, seq_len)?.silu()?;
-        let mixed = conv_out.permute([0, 2, 1])?.contiguous()?; // [B, S, conv_dim]
+        let w = self.conv1d.weight();
+        let (conv_dim, _groups, k_size) = w.dims3()?;
+        let pad = Tensor::zeros((b, k_size - 1, conv_dim), proj.dtype(), proj.device())?;
+        let padded = Tensor::cat(&[&pad, &proj], 1)?;
+        let mut acc: Option<Tensor> = None;
+        for j in 0..k_size {
+            let slice = padded.narrow(1, j, seq_len)?;
+            let tap_w = w.narrow(2, j, 1)?.reshape((1, 1, conv_dim))?;
+            let term = slice.broadcast_mul(&tap_w)?;
+            acc = Some(match acc {
+                None => term,
+                Some(prev) => (prev + term)?,
+            });
+        }
+        let mut mixed = acc.expect("conv1d kernel size must be >= 1");
+        if let Some(bias) = self.conv1d.bias() {
+            mixed = mixed.broadcast_add(&bias.reshape((1, 1, conv_dim))?)?;
+        }
+        let mixed = mixed.silu()?; // [B, S, conv_dim]
 
         let q = mixed.narrow(2, 0, self.key_dim)?;
         let k = mixed.narrow(2, self.key_dim, self.key_dim)?;

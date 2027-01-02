@@ -214,6 +214,22 @@ int anima_sage2pp_qkv_rope_bshd_bf16(const void* qkv_ptr, const void* q_norm_w, 
                                      const void* cos_ptr, const void* sin_ptr, void* o_ptr, int B, int S, int H, int D,
                                      float eps, float sm_scale, void* stream_ptr);
 
+/* bw_moss.cu */
+int anima_fused_modulated_rmsnorm_bf16(const void* x_ptr, const void* weight_ptr, const void* scale_ptr,
+                                       const void* shift_ptr, void* out_ptr, int B, int S, int D, float eps,
+                                       void* stream_ptr);
+int anima_fused_rmsnorm_rope_split_half_bshd_bf16(const void* x_ptr, const void* weight_ptr, const void* cos_ptr,
+                                                  const void* sin_ptr, void* out_ptr, int B, int S, int H, int D,
+                                                  int x_row_stride, int x_col_offset, float eps, void* stream_ptr);
+int anima_fused_situ_bf16(const void* up_gate_ptr, void* out_ptr, int rows, int ffn_dim, void* stream_ptr);
+int anima_moss_residual_gate_bf16(const void* x_ptr, const void* y_ptr, const void* gate_ptr, void* out_ptr, int B,
+                                  int S, int D, void* stream_ptr);
+int anima_int8_convrot_linear_bf16(const void* x_bf16, const void* w_i8, const void* w_scale_f32, void* y_bf16, int M,
+                                   int N, int K, int w_scale_len, int convrot_groupsize, void* stream_ptr);
+int anima_situ_int8_convrot_linear_bf16(const void* up_gate_bf16, const void* w_i8, const void* w_scale_f32,
+                                        void* y_bf16, int M, int N, int K, int w_scale_len, int convrot_groupsize,
+                                        void* stream_ptr);
+
 #ifdef __cplusplus
 }
 #endif

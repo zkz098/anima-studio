@@ -772,6 +772,10 @@ pub struct Nvfp4Quantized {
     pub k: usize,
 }
 
+mod moss_api;
+
+pub use self::moss_api::*;
+
 /// Zero-transpose FlashAttention operating directly on `[B, S, H, D]` BF16 tensors.
 /// Dispatches to zero-dep AOT `cutile` cubins on `sm_120`, with WMMA fallback on other GPUs.
 pub fn flash_attn_fa2_bshd(
