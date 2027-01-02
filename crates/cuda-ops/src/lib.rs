@@ -2,6 +2,7 @@ mod api_dit_fused;
 mod api_fused;
 mod api_quantize;
 mod api_sampler;
+mod api_vae_nhwc;
 #[cfg(feature = "cuda")]
 mod cuda_impl;
 
@@ -11,6 +12,7 @@ pub use self::api_dit_fused::*;
 pub use self::api_fused::*;
 pub use self::api_quantize::*;
 pub use self::api_sampler::*;
+pub use self::api_vae_nhwc::*;
 
 #[cfg(feature = "cuda")]
 pub use cuda_impl::{

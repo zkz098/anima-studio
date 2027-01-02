@@ -22,6 +22,7 @@ mod runtime;
 mod sampler_ops;
 mod sampler_steps;
 mod vae;
+mod vae_nhwc_ops;
 
 use candle_core::cuda_backend::cudarc::driver::DevicePtr;
 use candle_core::{CudaStorage, Layout, Result};
@@ -50,6 +51,7 @@ pub use self::runtime::*;
 pub use self::sampler_ops::*;
 pub use self::sampler_steps::*;
 pub use self::vae::*;
+pub use self::vae_nhwc_ops::*;
 
 pub(super) fn bf16_ptr<'a>(
     s: &'a CudaStorage,

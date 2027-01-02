@@ -6,6 +6,7 @@ mod qwen35_attn;
 pub mod sampler;
 pub mod text_encoder;
 pub mod vae;
+mod vae_blocks;
 
 pub use dit::*;
 pub use dit_ops::clear_moss_rope_cache;

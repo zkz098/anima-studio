@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::SystemTime;
 
-const BW_SOURCES: [&str; 14] = [
+const BW_SOURCES: [&str; 15] = [
     "csrc/bw/bw_attn.cu",
     "csrc/bw/bw_common.cu",
     "csrc/bw/bw_cudnn.cu",
@@ -19,6 +19,7 @@ const BW_SOURCES: [&str; 14] = [
     "csrc/bw/bw_quantize.cu",
     "csrc/bw/bw_runtime.cu",
     "csrc/bw/bw_vae.cu",
+    "csrc/bw/bw_vae_nhwc.cu",
 ];
 const BW_HEADERS: [&str; 3] = [
     "csrc/bw/bw_common.cuh",

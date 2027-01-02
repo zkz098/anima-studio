@@ -263,6 +263,12 @@ int anima_swiglu_split_nvfp4_linear_bf16(const void* x1_bf16, const void* x3_bf1
                                          const void* w_scale_blocked, float w_scale_2, void* y_bf16, int M, int N,
                                          int K, void* stream_ptr);
 
+/* bw_vae_nhwc.cu */
+int anima_conv2d_nhwc_bf16(const void* x, const void* w_nhwc, const void* bias_or_null, const void* skip_or_null,
+                           void* out, int B, int H, int W, int C_in, int C_out, int kh, int pad, void* stream_ptr);
+int anima_fused_nhwc_groupnorm_bf16(const void* x, const void* weight, const void* bias, void* out, int B, int HW,
+                                    int C, int G, float eps, int apply_silu, void* stream_ptr);
+
 #ifdef __cplusplus
 }
 #endif

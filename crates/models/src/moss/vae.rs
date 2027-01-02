@@ -3,383 +3,20 @@ use std::path::Path;
 use anima_core::{AutoEncoder, Offloadable, TilingConfig};
 use anyhow::{Context, Result, bail};
 use candle_core::{DType, Device, IndexOp, Tensor};
-use candle_nn::{Conv2d, Conv2dConfig, GroupNorm, Linear, Module, VarBuilder};
+use candle_nn::{Conv2d, Module, VarBuilder};
 use memmap2::MmapOptions;
 use safetensors::SafeTensors;
 
+use super::vae_blocks::{
+    DownBlock2D, GN_EPS, GN_GROUPS, GroupNorm2D, MidBlock2D, ResnetBlock2D, UpBlock2D, conv_bytes,
+    conv2d_to_device, gn_bytes, gn_to_device, load_conv2d, load_group_norm,
+};
+use crate::common::{VaeConv2d, VaeGroupNorm};
+
 const BN_EPS: f64 = 1e-4;
-const GN_GROUPS: usize = 32;
-const GN_EPS: f64 = 1e-6;
-
-fn load_conv2d(
-    vb: VarBuilder,
-    out_c: usize,
-    in_c: usize,
-    k: usize,
-    padding: usize,
-    stride: usize,
-) -> Result<Conv2d> {
-    let w = vb.get((out_c, in_c, k, k), "weight")?;
-    let b = vb.get(out_c, "bias").ok();
-    Ok(Conv2d::new(
-        w,
-        b,
-        Conv2dConfig {
-            padding,
-            stride,
-            dilation: 1,
-            groups: 1,
-            cudnn_fwd_algo: None,
-        },
-    ))
-}
-
-#[derive(Debug, Clone)]
-struct GroupNorm2D {
-    inner: GroupNorm,
-    weight: Tensor,
-    bias: Tensor,
-    channels: usize,
-}
-
-impl GroupNorm2D {
-    fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        Ok(self.inner.forward(x)?)
-    }
-}
-
-fn load_group_norm(vb: VarBuilder, channels: usize) -> Result<GroupNorm2D> {
-    let weight = vb.get(channels, "weight")?;
-    let bias = vb.get(channels, "bias")?;
-    let inner = GroupNorm::new(weight.clone(), bias.clone(), channels, GN_GROUPS, GN_EPS)?;
-    Ok(GroupNorm2D {
-        inner,
-        weight,
-        bias,
-        channels,
-    })
-}
-
-fn load_linear_bias(vb: VarBuilder, out_dim: usize, in_dim: usize) -> Result<Linear> {
-    let w = vb.get((out_dim, in_dim), "weight")?;
-    let b = vb.get(out_dim, "bias").ok();
-    Ok(Linear::new(w, b))
-}
-
-fn conv2d_to_device(c: &mut Conv2d, dev: &Device) -> Result<()> {
-    let w = c.weight().to_device(dev)?;
-    let b = c.bias().map(|b| b.to_device(dev)).transpose()?;
-    *c = Conv2d::new(w, b, *c.config());
-    Ok(())
-}
-
-fn linear_to_device(l: &mut Linear, dev: &Device) -> Result<()> {
-    let w = l.weight().to_device(dev)?;
-    let b = l.bias().map(|b| b.to_device(dev)).transpose()?;
-    *l = Linear::new(w, b);
-    Ok(())
-}
-
-fn gn_to_device(gn: &mut GroupNorm2D, dev: &Device) -> Result<()> {
-    gn.weight = gn.weight.to_device(dev)?;
-    gn.bias = gn.bias.to_device(dev)?;
-    gn.inner = GroupNorm::new(
-        gn.weight.clone(),
-        gn.bias.clone(),
-        gn.channels,
-        GN_GROUPS,
-        GN_EPS,
-    )?;
-    Ok(())
-}
-
-fn conv_bytes(c: &Conv2d) -> usize {
-    let wb = c.weight().elem_count() * c.weight().dtype().size_in_bytes();
-    let bb = c
-        .bias()
-        .map(|b| b.elem_count() * b.dtype().size_in_bytes())
-        .unwrap_or(0);
-    wb + bb
-}
-
-fn lin_bytes(l: &Linear) -> usize {
-    let wb = l.weight().elem_count() * l.weight().dtype().size_in_bytes();
-    let bb = l
-        .bias()
-        .map(|b| b.elem_count() * b.dtype().size_in_bytes())
-        .unwrap_or(0);
-    wb + bb
-}
-
-fn gn_bytes(gn: &GroupNorm2D) -> usize {
-    gn.weight.elem_count() * gn.weight.dtype().size_in_bytes()
-        + gn.bias.elem_count() * gn.bias.dtype().size_in_bytes()
-}
 
 fn tensor_bytes(t: &Tensor) -> usize {
     t.elem_count() * t.dtype().size_in_bytes()
-}
-
-#[derive(Debug, Clone)]
-struct ResnetBlock2D {
-    norm1: GroupNorm2D,
-    conv1: Conv2d,
-    norm2: GroupNorm2D,
-    conv2: Conv2d,
-    conv_shortcut: Option<Conv2d>,
-}
-
-impl ResnetBlock2D {
-    fn load(vb: VarBuilder, in_c: usize, out_c: usize) -> Result<Self> {
-        let norm1 = load_group_norm(vb.pp("norm1"), in_c)?;
-        let conv1 = load_conv2d(vb.pp("conv1"), out_c, in_c, 3, 1, 1)?;
-        let norm2 = load_group_norm(vb.pp("norm2"), out_c)?;
-        let conv2 = load_conv2d(vb.pp("conv2"), out_c, out_c, 3, 1, 1)?;
-        let conv_shortcut = if in_c != out_c {
-            Some(load_conv2d(vb.pp("conv_shortcut"), out_c, in_c, 1, 0, 1)?)
-        } else {
-            None
-        };
-        Ok(Self {
-            norm1,
-            conv1,
-            norm2,
-            conv2,
-            conv_shortcut,
-        })
-    }
-
-    fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let h = self.norm1.forward(x)?.silu()?;
-        let h = self.conv1.forward(&h)?;
-        let h = self.norm2.forward(&h)?.silu()?;
-        let h = self.conv2.forward(&h)?;
-        let skip = match &self.conv_shortcut {
-            Some(sc) => sc.forward(x)?,
-            None => x.clone(),
-        };
-        Ok((skip + h)?)
-    }
-
-    fn move_to_device(&mut self, dev: &Device) -> Result<()> {
-        gn_to_device(&mut self.norm1, dev)?;
-        conv2d_to_device(&mut self.conv1, dev)?;
-        gn_to_device(&mut self.norm2, dev)?;
-        conv2d_to_device(&mut self.conv2, dev)?;
-        if let Some(sc) = &mut self.conv_shortcut {
-            conv2d_to_device(sc, dev)?;
-        }
-        Ok(())
-    }
-
-    fn estimated_bytes(&self) -> usize {
-        gn_bytes(&self.norm1)
-            + conv_bytes(&self.conv1)
-            + gn_bytes(&self.norm2)
-            + conv_bytes(&self.conv2)
-            + self.conv_shortcut.as_ref().map(conv_bytes).unwrap_or(0)
-    }
-}
-
-#[derive(Debug, Clone)]
-struct AttnBlock2D {
-    group_norm: GroupNorm2D,
-    to_q: Linear,
-    to_k: Linear,
-    to_v: Linear,
-    to_out: Linear,
-    channels: usize,
-}
-
-impl AttnBlock2D {
-    fn load(vb: VarBuilder, channels: usize) -> Result<Self> {
-        Ok(Self {
-            group_norm: load_group_norm(vb.pp("group_norm"), channels)?,
-            to_q: load_linear_bias(vb.pp("to_q"), channels, channels)?,
-            to_k: load_linear_bias(vb.pp("to_k"), channels, channels)?,
-            to_v: load_linear_bias(vb.pp("to_v"), channels, channels)?,
-            to_out: load_linear_bias(vb.pp("to_out.0"), channels, channels)?,
-            channels,
-        })
-    }
-
-    fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let (b, c, h, w) = x.dims4()?;
-        let hw = h * w;
-        let residual = x.clone();
-        let normed = self.group_norm.forward(x)?;
-        // [B, C, H, W] -> [B, H*W, C]
-        let seq = normed
-            .reshape((b, c, hw))?
-            .permute([0, 2, 1])?
-            .contiguous()?;
-        let q = self.to_q.forward(&seq)?;
-        let k = self.to_k.forward(&seq)?;
-        let v = self.to_v.forward(&seq)?;
-
-        let q = q.reshape((b, hw, 1, c))?;
-        let k = k.reshape((b, hw, 1, c))?;
-        let v = v.reshape((b, hw, 1, c))?;
-        let scale = 1.0f64 / (self.channels as f64).sqrt();
-
-        // Single-head attention in F32 for numerical stability across BF16/F16/F32.
-        let q32 = q
-            .permute([0, 2, 1, 3])?
-            .to_dtype(DType::F32)?
-            .contiguous()?;
-        let k32 = k
-            .permute([0, 2, 1, 3])?
-            .to_dtype(DType::F32)?
-            .contiguous()?;
-        let v32 = v
-            .permute([0, 2, 1, 3])?
-            .to_dtype(DType::F32)?
-            .contiguous()?;
-        let attn = (q32.matmul(&k32.t()?)? * scale)?;
-        let probs = candle_nn::ops::softmax_last_dim(&attn)?;
-        let out = probs
-            .matmul(&v32)?
-            .permute([0, 2, 1, 3])?
-            .contiguous()?
-            .reshape((b, hw, c))?
-            .to_dtype(x.dtype())?;
-        let out = self.to_out.forward(&out)?;
-        let out = out
-            .permute([0, 2, 1])?
-            .contiguous()?
-            .reshape((b, c, h, w))?;
-        Ok((residual + out)?)
-    }
-
-    fn move_to_device(&mut self, dev: &Device) -> Result<()> {
-        gn_to_device(&mut self.group_norm, dev)?;
-        linear_to_device(&mut self.to_q, dev)?;
-        linear_to_device(&mut self.to_k, dev)?;
-        linear_to_device(&mut self.to_v, dev)?;
-        linear_to_device(&mut self.to_out, dev)?;
-        Ok(())
-    }
-
-    fn estimated_bytes(&self) -> usize {
-        gn_bytes(&self.group_norm)
-            + lin_bytes(&self.to_q)
-            + lin_bytes(&self.to_k)
-            + lin_bytes(&self.to_v)
-            + lin_bytes(&self.to_out)
-    }
-}
-
-#[derive(Debug, Clone)]
-struct MidBlock2D {
-    res0: ResnetBlock2D,
-    attn: AttnBlock2D,
-    res1: ResnetBlock2D,
-}
-
-impl MidBlock2D {
-    fn load(vb: VarBuilder, channels: usize) -> Result<Self> {
-        Ok(Self {
-            res0: ResnetBlock2D::load(vb.pp("resnets.0"), channels, channels)?,
-            attn: AttnBlock2D::load(vb.pp("attentions.0"), channels)?,
-            res1: ResnetBlock2D::load(vb.pp("resnets.1"), channels, channels)?,
-        })
-    }
-
-    fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let h = self.res0.forward(x)?;
-        let h = self.attn.forward(&h)?;
-        self.res1.forward(&h)
-    }
-
-    fn move_to_device(&mut self, dev: &Device) -> Result<()> {
-        self.res0.move_to_device(dev)?;
-        self.attn.move_to_device(dev)?;
-        self.res1.move_to_device(dev)
-    }
-
-    fn estimated_bytes(&self) -> usize {
-        self.res0.estimated_bytes() + self.attn.estimated_bytes() + self.res1.estimated_bytes()
-    }
-}
-
-#[derive(Debug, Clone)]
-struct DownBlock2D {
-    resnets: Vec<ResnetBlock2D>,
-    downsample: Option<Conv2d>,
-}
-
-impl DownBlock2D {
-    fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let mut h = x.clone();
-        for res in &self.resnets {
-            h = res.forward(&h)?;
-        }
-        if let Some(ds) = &self.downsample {
-            // Diffusers Downsample2D asymmetric pad: (left=0, right=1, top=0, bottom=1)
-            let h_pad = h.pad_with_zeros(2, 0, 1)?.pad_with_zeros(3, 0, 1)?;
-            h = ds.forward(&h_pad)?;
-        }
-        Ok(h)
-    }
-
-    fn move_to_device(&mut self, dev: &Device) -> Result<()> {
-        for res in &mut self.resnets {
-            res.move_to_device(dev)?;
-        }
-        if let Some(ds) = &mut self.downsample {
-            conv2d_to_device(ds, dev)?;
-        }
-        Ok(())
-    }
-
-    fn estimated_bytes(&self) -> usize {
-        let rb: usize = self
-            .resnets
-            .iter()
-            .map(ResnetBlock2D::estimated_bytes)
-            .sum();
-        rb + self.downsample.as_ref().map(conv_bytes).unwrap_or(0)
-    }
-}
-
-#[derive(Debug, Clone)]
-struct UpBlock2D {
-    resnets: Vec<ResnetBlock2D>,
-    upsample: Option<Conv2d>,
-}
-
-impl UpBlock2D {
-    fn forward(&self, x: &Tensor) -> Result<Tensor> {
-        let mut h = x.clone();
-        for res in &self.resnets {
-            h = res.forward(&h)?;
-        }
-        if let Some(us) = &self.upsample {
-            let (_b, _c, hh, ww) = h.dims4()?;
-            let up = h.upsample_nearest2d(hh * 2, ww * 2)?;
-            h = us.forward(&up)?;
-        }
-        Ok(h)
-    }
-
-    fn move_to_device(&mut self, dev: &Device) -> Result<()> {
-        for res in &mut self.resnets {
-            res.move_to_device(dev)?;
-        }
-        if let Some(us) = &mut self.upsample {
-            conv2d_to_device(us, dev)?;
-        }
-        Ok(())
-    }
-
-    fn estimated_bytes(&self) -> usize {
-        let rb: usize = self
-            .resnets
-            .iter()
-            .map(ResnetBlock2D::estimated_bytes)
-            .sum();
-        rb + self.upsample.as_ref().map(conv_bytes).unwrap_or(0)
-    }
 }
 
 fn infer_block_count(st: &SafeTensors<'_>, prefix: &str) -> usize {
@@ -414,7 +51,7 @@ pub struct Flux2Vae {
     bn_mean: Tensor,
     bn_std: Tensor,
     quant_conv: Conv2d,
-    post_quant_conv: Conv2d,
+    post_quant_conv: VaeConv2d,
     // Encoder
     enc_conv_in: Conv2d,
     enc_down_blocks: Vec<DownBlock2D>,
@@ -422,11 +59,12 @@ pub struct Flux2Vae {
     enc_norm_out: GroupNorm2D,
     enc_conv_out: Conv2d,
     // Decoder
-    dec_conv_in: Conv2d,
+    dec_conv_in: VaeConv2d,
     dec_mid_block: MidBlock2D,
     dec_up_blocks: Vec<UpBlock2D>,
-    dec_norm_out: GroupNorm2D,
-    dec_conv_out: Conv2d,
+    dec_norm_out: VaeGroupNorm,
+    dec_conv_out: VaeConv2d,
+    dec_nhwc: bool,
     compute_dtype: DType,
     on_gpu: bool,
 }
@@ -545,9 +183,17 @@ impl Flux2Vae {
             .sqrt()?
             .reshape((1, z_channels * 4, 1, 1))?;
 
+        let dec_nhwc = anima_cuda_ops::cuda_available() && device.is_cuda() && dtype == DType::BF16;
         let quant_conv = load_conv2d(vb.pp("quant_conv"), z_channels * 2, z_channels * 2, 1, 0, 1)?;
-        let post_quant_conv =
-            load_conv2d(vb.pp("post_quant_conv"), z_channels, z_channels, 1, 0, 1)?;
+        let post_quant_conv = VaeConv2d::load(
+            vb.pp("post_quant_conv"),
+            z_channels,
+            z_channels,
+            1,
+            0,
+            1,
+            dec_nhwc,
+        )?;
 
         // Build encoder from tensor shapes.
         let enc_conv_in = load_conv2d(vb.pp("encoder.conv_in"), enc_bot_c, 3, 3, 1, 1)?;
@@ -566,6 +212,7 @@ impl Flux2Vae {
                     vb.pp(format!("{pfx}.resnets.{r}")),
                     in_c,
                     out_c,
+                    false,
                 )?);
                 cur_c = out_c;
             }
@@ -589,7 +236,7 @@ impl Flux2Vae {
                 downsample,
             });
         }
-        let enc_mid_block = MidBlock2D::load(vb.pp("encoder.mid_block"), enc_top_c)?;
+        let enc_mid_block = MidBlock2D::load(vb.pp("encoder.mid_block"), enc_top_c, false)?;
         let enc_norm_out = load_group_norm(vb.pp("encoder.conv_norm_out"), enc_top_c)?;
         let enc_conv_out = load_conv2d(
             vb.pp("encoder.conv_out"),
@@ -601,8 +248,16 @@ impl Flux2Vae {
         )?;
 
         // Build decoder from tensor shapes.
-        let dec_conv_in = load_conv2d(vb.pp("decoder.conv_in"), dec_top_c, z_channels, 3, 1, 1)?;
-        let dec_mid_block = MidBlock2D::load(vb.pp("decoder.mid_block"), dec_top_c)?;
+        let dec_conv_in = VaeConv2d::load(
+            vb.pp("decoder.conv_in"),
+            dec_top_c,
+            z_channels,
+            3,
+            1,
+            1,
+            dec_nhwc,
+        )?;
+        let dec_mid_block = MidBlock2D::load(vb.pp("decoder.mid_block"), dec_top_c, dec_nhwc)?;
         let mut dec_up_blocks = Vec::with_capacity(n_up);
         let mut cur_dec_c = dec_top_c;
         for i in 0..n_up {
@@ -618,6 +273,7 @@ impl Flux2Vae {
                     vb.pp(format!("{pfx}.resnets.{r}")),
                     in_c,
                     out_c,
+                    dec_nhwc,
                 )?);
                 cur_dec_c = out_c;
             }
@@ -625,21 +281,33 @@ impl Flux2Vae {
                 .tensor(&format!("{pfx}.upsamplers.0.conv.weight"))
                 .is_ok()
             {
-                Some(load_conv2d(
+                Some(VaeConv2d::load(
                     vb.pp(format!("{pfx}.upsamplers.0.conv")),
                     cur_dec_c,
                     cur_dec_c,
                     3,
                     1,
                     1,
+                    dec_nhwc,
                 )?)
             } else {
                 None
             };
-            dec_up_blocks.push(UpBlock2D { resnets, upsample });
+            dec_up_blocks.push(UpBlock2D {
+                resnets,
+                upsample,
+                use_nhwc: dec_nhwc,
+            });
         }
-        let dec_norm_out = load_group_norm(vb.pp("decoder.conv_norm_out"), dec_bot_c)?;
-        let dec_conv_out = load_conv2d(vb.pp("decoder.conv_out"), 3, dec_bot_c, 3, 1, 1)?;
+        let dec_norm_out = VaeGroupNorm::load(
+            vb.pp("decoder.conv_norm_out"),
+            dec_bot_c,
+            GN_GROUPS,
+            GN_EPS,
+            dec_nhwc,
+        )?;
+        let dec_conv_out =
+            VaeConv2d::load(vb.pp("decoder.conv_out"), 3, dec_bot_c, 3, 1, 1, dec_nhwc)?;
 
         Ok(Self {
             bn_mean,
@@ -656,6 +324,7 @@ impl Flux2Vae {
             dec_up_blocks,
             dec_norm_out,
             dec_conv_out,
+            dec_nhwc,
             compute_dtype: dtype,
             on_gpu: device.is_cuda(),
         })
@@ -679,18 +348,27 @@ impl Flux2Vae {
             .permute([0, 1, 4, 2, 5, 3])?
             .contiguous()?
             .reshape((b, 32, h * 2, w * 2))?;
+        let z_in = if self.dec_nhwc {
+            z_un.permute([0, 2, 3, 1])?.contiguous()?
+        } else {
+            z_un
+        };
 
-        let mut h = self.post_quant_conv.forward(&z_un)?;
-        h = self.dec_conv_in.forward(&h)?;
+        let mut h = self.post_quant_conv.forward(&z_in, None)?;
+        h = self.dec_conv_in.forward(&h, None)?;
         h = self.dec_mid_block.forward(&h)?;
         for up in &self.dec_up_blocks {
             h = up.forward(&h)?;
         }
-        h = self.dec_norm_out.forward(&h)?.silu()?;
-        let rgb = self.dec_conv_out.forward(&h)?;
-        // [-1, 1] -> [0, 1], [B, 3, H, W] -> [B, H, W, 3]
+        h = self.dec_norm_out.forward(&h, true)?;
+        let rgb = self.dec_conv_out.forward(&h, None)?;
+        // [-1, 1] -> [0, 1], output [B, H, W, 3]
         let rgb = ((rgb + 1.0)? * 0.5)?.clamp(0.0f32, 1.0f32)?;
-        Ok(rgb.permute([0, 2, 3, 1])?.contiguous()?)
+        if self.dec_nhwc {
+            Ok(rgb)
+        } else {
+            Ok(rgb.permute([0, 2, 3, 1])?.contiguous()?)
+        }
     }
 
     fn encode_raw(&self, image_bhwc: &Tensor) -> Result<Tensor> {
@@ -837,17 +515,17 @@ impl Offloadable for Flux2Vae {
         tensor_bytes(&self.bn_mean)
             + tensor_bytes(&self.bn_std)
             + conv_bytes(&self.quant_conv)
-            + conv_bytes(&self.post_quant_conv)
+            + self.post_quant_conv.estimated_bytes()
             + conv_bytes(&self.enc_conv_in)
             + enc_down
             + self.enc_mid_block.estimated_bytes()
             + gn_bytes(&self.enc_norm_out)
             + conv_bytes(&self.enc_conv_out)
-            + conv_bytes(&self.dec_conv_in)
+            + self.dec_conv_in.estimated_bytes()
             + self.dec_mid_block.estimated_bytes()
             + dec_up
-            + gn_bytes(&self.dec_norm_out)
-            + conv_bytes(&self.dec_conv_out)
+            + self.dec_norm_out.estimated_bytes()
+            + self.dec_conv_out.estimated_bytes()
     }
 
     fn is_on_gpu(&self) -> bool {
@@ -858,7 +536,7 @@ impl Offloadable for Flux2Vae {
         self.bn_mean = self.bn_mean.to_device(device)?;
         self.bn_std = self.bn_std.to_device(device)?;
         conv2d_to_device(&mut self.quant_conv, device)?;
-        conv2d_to_device(&mut self.post_quant_conv, device)?;
+        self.post_quant_conv.move_to_device(device)?;
         conv2d_to_device(&mut self.enc_conv_in, device)?;
         for d in &mut self.enc_down_blocks {
             d.move_to_device(device)?;
@@ -866,13 +544,13 @@ impl Offloadable for Flux2Vae {
         self.enc_mid_block.move_to_device(device)?;
         gn_to_device(&mut self.enc_norm_out, device)?;
         conv2d_to_device(&mut self.enc_conv_out, device)?;
-        conv2d_to_device(&mut self.dec_conv_in, device)?;
+        self.dec_conv_in.move_to_device(device)?;
         self.dec_mid_block.move_to_device(device)?;
         for u in &mut self.dec_up_blocks {
             u.move_to_device(device)?;
         }
-        gn_to_device(&mut self.dec_norm_out, device)?;
-        conv2d_to_device(&mut self.dec_conv_out, device)?;
+        self.dec_norm_out.move_to_device(device)?;
+        self.dec_conv_out.move_to_device(device)?;
         self.on_gpu = device.is_cuda();
         Ok(())
     }

@@ -117,6 +117,7 @@ args = [
     "crates/cuda-ops/csrc/bw/bw_quantize.cu",
     "crates/cuda-ops/csrc/bw/bw_runtime.cu",
     "crates/cuda-ops/csrc/bw/bw_vae.cu",
+    "crates/cuda-ops/csrc/bw/bw_vae_nhwc.cu",
     "crates/cuda-ops/csrc/sage/sage_api_bf16.cu",
 ]
 fix_args = [
@@ -135,6 +136,7 @@ fix_args = [
     "crates/cuda-ops/csrc/bw/bw_quantize.cu",
     "crates/cuda-ops/csrc/bw/bw_runtime.cu",
     "crates/cuda-ops/csrc/bw/bw_vae.cu",
+    "crates/cuda-ops/csrc/bw/bw_vae_nhwc.cu",
     "crates/cuda-ops/csrc/sage/sage_api_bf16.cu",
 ]
 read_only = true

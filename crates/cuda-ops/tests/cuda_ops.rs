@@ -1923,3 +1923,126 @@ fn dit_fused_swiglu_and_nvfp4_linear_match_ref() -> Result<()> {
     assert!(err_ns < 2e-2, "swiglu_split_nvfp4_linear err={err_ns}");
     Ok(())
 }
+
+#[test]
+fn vae_nhwc_conv2d_and_groupnorm_match_ref() -> Result<()> {
+    let dev = Device::new_cuda(0)?;
+
+    // Test Conv2d NHWC: (kh, pad, c_in, c_out, h, w, with_bias, with_skip)
+    let cases = [
+        (
+            1usize, 0usize, 32usize, 32usize, 16usize, 16usize, true, false,
+        ),
+        (3, 1, 32, 64, 17, 19, true, false),
+        (3, 1, 64, 64, 17, 19, true, true),
+        (3, 1, 64, 3, 16, 16, true, false),
+        (3, 1, 16, 32, 24, 24, false, false),
+    ];
+    for (kh, pad, c_in, c_out, h, w, with_bias, with_skip) in cases {
+        let x_nchw = Tensor::randn(0.0f32, 0.4, (1, c_in, h, w), &dev)?.to_dtype(DType::BF16)?;
+        let w_nchw =
+            Tensor::randn(0.0f32, 0.2, (c_out, c_in, kh, kh), &dev)?.to_dtype(DType::BF16)?;
+        let bias = with_bias
+            .then(|| Tensor::randn(0.0f32, 0.1, (c_out,), &dev)?.to_dtype(DType::BF16))
+            .transpose()?;
+        let skip_nchw = with_skip
+            .then(|| Tensor::randn(0.0f32, 0.3, (1, c_out, h, w), &dev)?.to_dtype(DType::BF16))
+            .transpose()?;
+
+        let mut ref_nchw =
+            x_nchw
+                .to_dtype(DType::F32)?
+                .conv2d(&w_nchw.to_dtype(DType::F32)?, pad, 1, 1, 1)?;
+        if let Some(bt) = &bias {
+            ref_nchw =
+                ref_nchw.broadcast_add(&bt.to_dtype(DType::F32)?.reshape((1, c_out, 1, 1))?)?;
+        }
+        if let Some(s) = &skip_nchw {
+            ref_nchw = (ref_nchw + s.to_dtype(DType::F32)?)?;
+        }
+        let ref_v = ref_nchw
+            .to_dtype(DType::BF16)?
+            .to_dtype(DType::F32)?
+            .permute([0, 2, 3, 1])?
+            .contiguous()?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+
+        let x_nhwc = x_nchw.permute([0, 2, 3, 1])?.contiguous()?;
+        let w_nhwc = w_nchw.permute([0, 2, 3, 1])?.contiguous()?;
+        let skip_nhwc = skip_nchw
+            .as_ref()
+            .map(|s| s.permute([0, 2, 3, 1])?.contiguous())
+            .transpose()?;
+        let got_v = conv2d_nhwc_bf16(&x_nhwc, &w_nhwc, bias.as_ref(), skip_nhwc.as_ref(), kh, pad)?
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let cos = cosine_sim(&got_v, &ref_v);
+        let max_err = got_v
+            .iter()
+            .zip(ref_v.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let max_abs = ref_v.iter().map(|v| v.abs()).fold(1.0f32, f32::max);
+        let max_rel = max_err / max_abs;
+        println!(
+            "conv2d_nhwc kh={kh} c_in={c_in} c_out={c_out} bias={with_bias} skip={with_skip}: cos={cos:.6} max_err={max_err:.5} max_rel={max_rel:.5}"
+        );
+        assert!(
+            cos > 0.9999 && max_rel < 2e-2,
+            "conv2d_nhwc kh={kh} c_in={c_in} c_out={c_out} bias={with_bias} skip={with_skip} cos={cos} max_err={max_err} max_rel={max_rel}"
+        );
+    }
+
+    // Test fused NHWC GroupNorm (both vec c=256/512 and scalar c=128) with/without SiLU.
+    for &(c, apply_silu) in &[(128usize, false), (128, true), (256, true), (512, false)] {
+        let (b, h, w, groups) = (1usize, 17usize, 19usize, 32usize);
+        let eps = 1e-6f32;
+        let x_nchw = Tensor::randn(0.0f32, 0.5, (b, c, h, w), &dev)?.to_dtype(DType::BF16)?;
+        let weight = Tensor::randn(1.0f32, 0.2, (c,), &dev)?.to_dtype(DType::BF16)?;
+        let bias = Tensor::randn(0.0f32, 0.1, (c,), &dev)?.to_dtype(DType::BF16)?;
+
+        let xg = x_nchw
+            .to_dtype(DType::F32)?
+            .reshape((b, groups, c / groups, h, w))?
+            .reshape((b, groups, (c / groups) * h * w))?;
+        let mean = xg.mean_keepdim(2)?;
+        let var = xg.broadcast_sub(&mean)?.sqr()?.mean_keepdim(2)?;
+        let norm = xg
+            .broadcast_sub(&mean)?
+            .broadcast_div(&(var + eps as f64)?.sqrt()?)?
+            .reshape((b, c, h, w))?;
+        let mut ref_t = norm
+            .broadcast_mul(&weight.to_dtype(DType::F32)?.reshape((1, c, 1, 1))?)?
+            .broadcast_add(&bias.to_dtype(DType::F32)?.reshape((1, c, 1, 1))?)?;
+        if apply_silu {
+            ref_t = ref_t.silu()?;
+        }
+        let ref_v = ref_t
+            .to_dtype(DType::BF16)?
+            .to_dtype(DType::F32)?
+            .permute([0, 2, 3, 1])?
+            .contiguous()?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+
+        let x_nhwc = x_nchw.permute([0, 2, 3, 1])?.contiguous()?;
+        let got_v = fused_nhwc_groupnorm_bf16(&x_nhwc, &weight, &bias, groups, eps, apply_silu)?
+            .to_dtype(DType::F32)?
+            .flatten_all()?
+            .to_vec1::<f32>()?;
+        let cos = cosine_sim(&got_v, &ref_v);
+        let max_err = got_v
+            .iter()
+            .zip(ref_v.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        println!("fused_nhwc_groupnorm c={c} silu={apply_silu}: cos={cos:.6} max_err={max_err:.5}");
+        assert!(
+            cos > 0.9999 && max_err < 2e-2,
+            "fused_nhwc_groupnorm c={c} silu={apply_silu} cos={cos} max_err={max_err}"
+        );
+    }
+    Ok(())
+}
